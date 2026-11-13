@@ -1660,14 +1660,21 @@ class CommonKVManager(BaseKVManager):
 
         local_layout = self.dsv41_spec_layout
         if local_layout is not None or info.dsv41_spec_layout is not None:
-            if local_layout != info.dsv41_spec_layout:
-                mismatched_fields = sorted(
-                    key
-                    for key in (local_layout or {}).keys()
-                    | (info.dsv41_spec_layout or {}).keys()
-                    if (local_layout or {}).get(key)
-                    != (info.dsv41_spec_layout or {}).get(key)
-                )
+            # Under PP the prefill advertises only the rank-uniform fields;
+            # the per-rank layer/state fields legitimately differ per stage.
+            if info.pp_size > 1:
+                layout_keys = ("num_draft_tokens", "compression_ratios")
+            else:
+                layout_keys = (local_layout or {}).keys() | (
+                    info.dsv41_spec_layout or {}
+                ).keys()
+            mismatched_fields = sorted(
+                key
+                for key in layout_keys
+                if (local_layout or {}).get(key)
+                != (info.dsv41_spec_layout or {}).get(key)
+            )
+            if mismatched_fields:
                 raise RuntimeError(
                     "DeepSeek-V4.1 DSpark PD layout mismatch "
                     f"({', '.join(mismatched_fields)}): both servers must "

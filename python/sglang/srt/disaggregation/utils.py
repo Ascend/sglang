@@ -38,6 +38,7 @@ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_parallel,
     get_spec,
 )
 from sglang.srt.utils import is_npu
@@ -1522,8 +1523,8 @@ def build_kv_layer_ids(
     against the same draft config and so agree on the band.
 
     Returns [] for pools that cannot report ids, leaving the peers on positional
-    pairing: only a pool wrapping one token KV view (its other layers hold
-    state), or one whose main page rows pair by layer id, reports them.
+    pairing. A pool reports them when it wraps one token KV view (its other
+    layers hold state) or when its main page rows pair by layer id.
     """
     # The owner region reports the ids its entries pair by. A unified pool's
     # owner region is one whole-envelope entry with none, yet a pool wrapping
@@ -2020,22 +2021,38 @@ def _token_kv_view(token_to_kv_pool):
 
 
 def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
-    """Describe the positional transfer layout without pool capacities or pointers."""
+    """Describe the DSpark transfer layout without pool capacities or pointers."""
     ratios = getattr(kv_args, "mla_compression_ratios", None) or []
-    if 2 not in ratios or str(get_spec().speculative_algorithm).upper() != "DSPARK":
+    if not any(ratio in (1, 2) for ratio in ratios):
+        return None
+    spec = get_spec()
+    if str(spec.speculative_algorithm).upper() != "DSPARK":
         return None
 
     from sglang.srt.disaggregation.base.conn import StateType
 
-    if kv_args.state_types.count(StateType.SWA) != 2:
+    parallel = get_parallel()
+    expected_swa = 2 if parallel.pp_size == 1 or parallel.pp_group.is_last_rank else 1
+    actual_swa = kv_args.state_types.count(StateType.SWA)
+    if actual_swa != expected_swa:
         raise RuntimeError(
-            "DeepSeek-V4.1 DSpark PD requires target and draft SWA state"
+            f"DeepSeek-V4.1 DSpark PD stage {parallel.pp_rank} registered "
+            f"{actual_swa} SWA entries, expected {expected_swa} "
+            "(target on every stage, draft on the last stage)."
         )
 
-    return {
-        "num_draft_tokens": get_spec().speculative_num_draft_tokens,
+    layout = {
+        "num_draft_tokens": spec.speculative_num_draft_tokens,
         "compression_ratios": list(ratios),
-        "kv_layer_ids": list(kv_args.kv_layer_ids),
+    }
+    # Stage-local fields are validated by each transfer peer's registration.
+    if parallel.pp_size > 1:
+        return layout
+    return {
+        **layout,
+        # NPU PP1 keeps the legacy bootstrap representation (no per-layer ids)
+        # so a mixed-version P/D pair completes; real ids ride KVArgsRegisterInfo.
+        "kv_layer_ids": [] if is_npu() else list(kv_args.kv_layer_ids),
         "kv_item_lens": list(kv_args.kv_item_lens),
         "state_types": [state_type.value for state_type in kv_args.state_types],
         "state_item_lens": [list(items) for items in kv_args.state_item_lens],

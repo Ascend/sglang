@@ -71,6 +71,11 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 
 
+# A stage with no token-scaled KV cannot bound the PP token capacity; report a
+# sentinel that the PP MIN reduce ignores rather than capping the pipeline.
+_NO_LOCAL_TOKEN_LIMIT = 1 << 62
+
+
 @dataclass
 class MemoryPoolConfig:
     """Resolved memory pool config, shared between target and draft workers."""
@@ -1286,10 +1291,7 @@ class _DSV4PoolSizes:
 
 
 class DSV4PoolConfigurator(MemoryPoolConfigurator):
-    """DSV4 compressed attention budgets, including speculative draft storage.
-
-    The bias covers request-scoped pools that do not scale with full tokens.
-    """
+    """DSV4 compressed attention budgets, including speculative draft storage."""
 
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
@@ -1297,7 +1299,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
-    _npu_dspark_draft_layers = 0
+    _draft_paged_swa_bytes_per_token = 0
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
@@ -1538,21 +1540,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             if self.encoder_replay and not self.paged_draft_layers
             else self._resolve_swa_cap_tokens()
         )
-        if (
-            self._npu_low_ratio_bf16
-            and kvc.spec_algorithm.is_dspark()
-            and not self.encoder_replay
-        ):
-            # A3 DSpark allocates a BF16 paged SWA pool for every draft stage,
-            # but no compressed KV/indexer pools. Reserve that exact footprint.
-            aux = kvc.spec_aux_config
-            self._npu_dspark_draft_layers = int(
-                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
-            )
-            assert self._npu_dspark_draft_layers > 0, (
-                "DSpark draft layer count is required"
-            )
-            self._draft_kv_priced_exactly = True
+        self._configure_draft_kv_budget(kvc)
         self.bytes_per_swa_token = self._get_bytes_per_swa_token()
         self.bytes_per_full_token = self._get_bytes_per_full_token()
         if (
@@ -1602,6 +1590,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         The Ascend NPU configurator overrides this method to use the widths
         of its allocation layouts before calculating the pool budget.
         """
+
+    def _configure_draft_kv_budget(self, kvc: KVCacheConfigurator) -> None:
+        """Allow the backend to price its draft separately from the target."""
 
     def num_layers(self, ratio: int) -> int:
         """Layers of this stage owning ratio's compressed storage."""
@@ -1704,8 +1695,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         c4_indexer_state_bytes = 2 * 2 * self.indexer_head_dim * c4_state_dtype_size
 
         c4_state_ratio = self.ring_sizes.get(4, 0) / self.page_size
-        return self._get_paged_kv_bytes_per_token() * (
-            self.num_swa_layers + self._npu_dspark_draft_layers
+        return (
+            self._get_paged_kv_bytes_per_token() * self.num_swa_layers
+            + self._draft_paged_swa_bytes_per_token
         ) + (
             c4_state_ratio
             * (c4_state_bytes + c4_indexer_state_bytes)
@@ -1998,16 +1990,33 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             + c4_state_fixed_bytes
         )
         available_bytes_for_tokens = max(available_bytes - fixed_bytes, 0)
-        full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
-        full_token = full_token // page_size * page_size
-        # The coefficient excludes reserved pages. Remove the few full pages
-        # needed to cover them, including indexer rounding at this capacity.
-        while full_token > 0 and (
-            full_token * self.bytes_per_full_token
-            + self._get_low_ratio_kv_padding_bytes(full_token)
-            > available_bytes_for_tokens
-        ):
-            full_token -= page_size
+        if self.bytes_per_full_token > 0:
+            full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
+            full_token = full_token // page_size * page_size
+            # The coefficient excludes reserved pages. Remove the few full
+            # pages needed to cover them, including indexer rounding.
+            while full_token > 0 and (
+                full_token * self.bytes_per_full_token
+                + self._get_low_ratio_kv_padding_bytes(full_token)
+                > available_bytes_for_tokens
+            ):
+                full_token -= page_size
+        else:
+            # An all-ratio-0 stage has only fixed pools: check them, then report
+            # the sentinel; NPU SWA also reserves one page per layer beyond size.
+            reserved_bytes = self._get_low_ratio_kv_padding_bytes(0)
+            required_bytes = fixed_bytes + reserved_bytes
+            if required_bytes > available_bytes:
+                raise RuntimeError(
+                    f"The DSV4 fixed pools ({required_bytes / (1 << 30):.2f} GB, "
+                    f"including {reserved_bytes / (1 << 30):.2f} GB of reserved "
+                    f"pages) exceed the available "
+                    f"{available_bytes / (1 << 30):.2f} GB on this stage. "
+                    "Reduce --max-running-requests or increase "
+                    "--mem-fraction-static."
+                )
+            full_token = get_schedule().max_total_tokens or _NO_LOCAL_TOKEN_LIMIT
+            full_token = full_token // page_size * page_size
         if full_token <= 0 and self.swa_cap_tokens is not None:
             raise RuntimeError(
                 f"The DSV4 SWA pool cap ({self.swa_cap_tokens} tokens, "

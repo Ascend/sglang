@@ -581,6 +581,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             pp_proxy_dspark_hidden_size=(
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
+            pp_proxy_mhc_pre_width=self.model_runner.get_pp_proxy_hc_pre_width(),
             aux_hidden_states_width=self.model_runner.get_aux_hidden_states_width(),
         )
         # The early verify metadata writes these slots beside the draft graph, which
@@ -1613,6 +1614,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if buf is not None and _dp_tp_moe_masks_pad_rows():
             buf.fill_(raw_num_token)
 
+    def _copy_pp_proxy_inputs(self, pp_proxy_tensors: PPProxyTensors) -> None:
+        buffers = self.buffers.pp_proxy_tensors
+        if buffers is None:
+            return
+        for name, source in pp_proxy_tensors.tensors.items():
+            buffer = buffers.get(name)
+            if buffer is not None:
+                buffer[: source.shape[0]].copy_(source)
+
     def load_batch(
         self,
         forward_batch: ForwardBatch,
@@ -1658,19 +1668,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
             self._set_dp_real_num_tokens(self.raw_num_token)
             self._copy_replay_inputs(forward_batch)
-            if (
-                pp_proxy_tensors is not None
-                and self.buffers.pp_proxy_tensors is not None
-            ):
-                # PP + spec verify: the pre-planned load ran without the proxy
-                # (eagle_prepare_for_verify has no access to it), so the
-                # graph's proxy input buffers must be refreshed here -- the
-                # captured graph reads these rows (mirrors fill_from's
-                # side-slot copy).
-                for k, v in pp_proxy_tensors.tensors.items():
-                    buf = self.buffers.pp_proxy_tensors.get(k)
-                    if buf is not None:  # skip markers like __msg_type__
-                        buf[: v.shape[0]].copy_(v)
+            # The plan stream prepares attention inputs before the PP proxy arrives.
+            if pp_proxy_tensors is not None:
+                self._copy_pp_proxy_inputs(pp_proxy_tensors)
             if (
                 not is_ragged
                 and (
@@ -2163,6 +2163,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         with self.model_context(), timer_ctx, self.backend.replay_session():
             if not self.backend.prepare_replay(forward_batch):
                 self.load_batch(forward_batch, pp_proxy_tensors)
+            elif pp_proxy_tensors is not None:
+                # Device-specific replay preparation has no access to the live proxy.
+                self._copy_pp_proxy_inputs(pp_proxy_tensors)
             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
                 logger.info(
                     "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d "

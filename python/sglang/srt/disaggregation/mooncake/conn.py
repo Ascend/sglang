@@ -1007,6 +1007,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # The MHA branch splits the entries into K/V and is not covered.
             return None
         if has_layer_ids:
+            # Layer ids pair entries exactly, so the peer's item lengths must
+            # cover every entry it registered or extras go unvalidated.
+            if len(item_lens) != num_src_entries or len(dst_item_lens) != (
+                num_dst_entries
+            ):
+                return (
+                    f"{label} item lengths do not cover every registered entry: "
+                    f"prefill {len(item_lens)}/{num_src_entries}, decode "
+                    f"{len(dst_item_lens)}/{num_dst_entries}"
+                )
             pairs = build_transfer_entry_pairs(
                 src_layer_ids or [],
                 dst_layer_ids or [],
@@ -1015,11 +1025,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 allow_positional_fallback=self.pp_size == 1,
             )
             for i, j in pairs:
-                if j >= len(dst_item_lens):
-                    return (
-                        f"{label} decode published {len(dst_item_lens)} item "
-                        f"lengths but paired entry dst[{j}] needs one"
-                    )
                 if is_elided_entry(
                     item_lens[i],
                     dst_item_lens,
@@ -1144,6 +1149,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
         pools at the same attn TP size; not for TP-sliced MHA.
         """
+        dsv41_pp = self.pp_size > 1 and any(
+            ratio in (1, 2)
+            for ratio in (getattr(self.kv_args, "mla_compression_ratios", None) or ())
+        )
+        if dsv41_pp and self.kv_args.kv_data_ptrs:
+            # Ratio groups can differ by stage. Require both registrations to
+            # identify and validate every entry before sending any pages.
+            if not self.kv_args.kv_layer_ids or not info.dst_kv_layer_ids:
+                return "DeepSeek-V4.1 PP requires main KV layer IDs from both peers"
+            if not self.kv_args.kv_item_lens or not info.dst_kv_item_lens:
+                return "DeepSeek-V4.1 PP requires main KV item lengths from both peers"
         if (
             not self.kv_args.kv_item_lens
             or not info.dst_kv_item_lens
@@ -1178,6 +1194,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             else:
                 mismatch = self._mha_kv_stride_mismatch(info)
         except Exception as e:
+            if dsv41_pp:
+                return f"DeepSeek-V4.1 PP KV layout could not be paired: {e}"
             # Same policy as the state check: never kill the bootstrap thread.
             logger.warning(
                 "Could not pre-check the KV layout for session %s: %s",
@@ -1298,6 +1316,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         for i, st in enumerate(state_types):
             if not self._is_generic_kvcache_state_type(st):
                 # Mamba, DSA tail and MiniMax send paths check their own layout.
+                continue
+            if not self.kv_args.state_data_ptrs[i]:
+                # A PP stage's empty placeholder for a full-model component
+                # moves no bytes, so there is no layout to match.
                 continue
             dst_data_ptrs = (
                 registration_info.dst_state_data_ptrs[i]
