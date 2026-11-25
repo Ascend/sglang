@@ -886,11 +886,14 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         # ring loc (state_slot * ring + pos % ring, -1 for uncommitted) so the
         # store just needs to target the bf16 ring instead of the fp8 flashmla
         # buffer. Same swa_loc/positions contract either way.
-        store_kv = (
-            pool.set_unified_key_buffer_radix_fused_norm_rope
-            if is_unified_kv_triton()
-            else pool.set_swa_key_buffer_radix_fused_norm_rope
-        )
+        if is_unified_kv_triton():
+            store_kv = pool.set_unified_key_buffer_radix_fused_norm_rope
+            store_kwargs = {}
+        else:
+            store_kv = pool.set_swa_key_buffer_radix_fused_norm_rope
+            # committed_swa_loc marks uncommitted/out-of-window rows -1; only
+            # this injection path carries dead rows.
+            store_kwargs = {"may_have_dead_rows": True}
         for stage, kv in zip(self.stages, kvs):
             attn = stage.self_attn
             store_kv(
@@ -901,6 +904,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 eps=attn.eps,
                 freqs_cis=attn.freqs_cis,
                 positions=positions,
+                **store_kwargs,
             )
 
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
