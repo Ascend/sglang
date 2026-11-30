@@ -9,6 +9,7 @@ on:
     paths:
       - ".github/workflows/full-test-npu.yml"
       - "test/manual/ascend/llm_models/test_npu_mimo_v2_5_w8a8.py"
+      - "test/registered/npu/accuracy/deepseek_v4_flash/test_npu_deepseek_v4_flash_w8a8_8p_gpqa.py"
       - ".github/patches/pr53732_product.diff"
   workflow_dispatch:
     inputs:
@@ -179,6 +180,7 @@ jobs:
           with open(src) as f:
               cfg = json.load(f)
           cfg.pop("audio_config", None)
+          cfg.pop("vision_config", None)
           with open(dst, "w") as f:
               json.dump(cfg, f, indent=2)
           PY
