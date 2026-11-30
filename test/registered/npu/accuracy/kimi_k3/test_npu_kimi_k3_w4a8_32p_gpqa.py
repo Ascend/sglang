@@ -28,6 +28,8 @@ KIMI_K3_W4A8_32P_ENVS = {
     "SGLANG_DSPARK_FOLDED_PROPOSAL": "0",
     "SGLANG_DSPARK_STACKED_CTX_KV": "0",
     "SGLANG_DSPARK_EMBED_IN_GRAPH": "0",
+    # TEMPORARY (validation PR): use the AIV async mamba state transfer.
+    "SGLANG_NPU_HICACHE_MAMBA_IO": "async",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
