@@ -26,9 +26,10 @@ KIMI_K3_W4A8_32P_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_RAGGED_VERIFY_MODE": "static",
     "SGLANG_DSPARK_FOLDED_PROPOSAL": "0",
-    "SGLANG_DSPARK_FOLDED_SAMPLING": "0",
     "SGLANG_DSPARK_STACKED_CTX_KV": "0",
     "SGLANG_DSPARK_EMBED_IN_GRAPH": "0",
+    # TEMPORARY (validation PR): use the AIV async mamba state transfer.
+    "SGLANG_NPU_HICACHE_MAMBA_IO": "async",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
@@ -60,8 +61,7 @@ KIMI_K3_W4A8_32P_OTHER_ARGS = [
     "bfloat16",
     "--tp-size",
     64,
-    "--enable-dp-attention",
-    "--dp-size",
+    "--attn-dp-size",
     4,
     "--enable-dp-lm-head",
     "--enable-shared-experts-attn-tp",
@@ -99,6 +99,15 @@ KIMI_K3_W4A8_32P_OTHER_ARGS = [
     "--disable-custom-all-reduce",
     "--watchdog-timeout",
     9000,
+    # TEMPORARY (validation PR): enable L2 host HiCache so the server exercises
+    # the mamba state write-back path on the B060 image.
+    "--enable-hierarchical-cache",
+    "--hicache-io-backend",
+    "kernel_ascend",
+    "--hicache-ratio",
+    2,
+    "--hicache-write-policy",
+    "write_through",
 ]
 
 KIMI_K3_W4A8_32P_MODEL_CONFIG = {
