@@ -60,8 +60,7 @@ KIMI_K3_W4A8_32P_OTHER_ARGS = [
     "bfloat16",
     "--tp-size",
     64,
-    "--enable-dp-attention",
-    "--dp-size",
+    "--attn-dp-size",
     4,
     "--enable-dp-lm-head",
     "--enable-shared-experts-attn-tp",
@@ -99,6 +98,15 @@ KIMI_K3_W4A8_32P_OTHER_ARGS = [
     "--disable-custom-all-reduce",
     "--watchdog-timeout",
     9000,
+    # TEMPORARY (validation PR): enable L2 host HiCache so the server exercises
+    # the mamba state write-back path on the B060 image.
+    "--enable-hierarchical-cache",
+    "--hicache-io-backend",
+    "kernel_ascend",
+    "--hicache-ratio",
+    2,
+    "--hicache-write-policy",
+    "write_through",
 ]
 
 KIMI_K3_W4A8_32P_MODEL_CONFIG = {
