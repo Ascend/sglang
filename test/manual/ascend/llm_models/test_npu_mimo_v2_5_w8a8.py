@@ -43,6 +43,10 @@ class TestMiMoV25W8A8GraphWithMTP(GSM8KAscendMixin, CustomTestCase):
         "modelslim",
         "--speculative-draft-model-quantization",
         "unquant",
+        "--attn-dp-size",
+        "2",
+        "--enable-dp-lm-head",
+        "--mm-enable-dp-encoder",
     ]
 
 
