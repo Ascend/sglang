@@ -160,43 +160,29 @@ jobs:
           raise SystemExit(0 if os.path.isdir(MIMO_V2_5_W8A8_WEIGHTS_PATH) else 1)
           PY
           echo "weight_present=$?" >> $GITHUB_OUTPUT
-      - name: Prepare MiMo text-only runtime config
+      - name: Ensure MiMo audio tokenizer
         if: steps.probe.outputs.weight_present == '0'
         shell: bash
         run: |
           MODEL_DIR=/root/.cache/modelscope/hub/models/solinliu/MiMo-V2___5-W8A8
-          RUNTIME_DIR=/root/.cache/mimo_runtime/MiMo-V2.5-W8A8-text
-          rm -rf "${RUNTIME_DIR}"
-          mkdir -p "${RUNTIME_DIR}"
-          for f in "${MODEL_DIR}"/*; do
-            base=$(basename "${f}")
-            [ "${base}" = "config.json" ] && continue
-            ln -sfn "${f}" "${RUNTIME_DIR}/${base}"
-          done
-          python - <<'PY'
-          import json
-          src = "/root/.cache/modelscope/hub/models/solinliu/MiMo-V2___5-W8A8/config.json"
-          dst = "/root/.cache/mimo_runtime/MiMo-V2.5-W8A8-text/config.json"
-          with open(src) as f:
-              cfg = json.load(f)
-          cfg.pop("audio_config", None)
-          cfg.pop("vision_config", None)
-          with open(dst, "w") as f:
-              json.dump(cfg, f, indent=2)
+          if [ ! -f "${MODEL_DIR}/audio_tokenizer/config.json" ]; then
+            python -c "import modelscope" 2>/dev/null || pip install modelscope==1.37.0
+            python - <<'PY'
+          from modelscope import snapshot_download
+          snapshot_download(
+              "XiaomiMiMo/MiMo-V2.5",
+              allow_patterns=["audio_tokenizer/*"],
+              local_dir="/root/.cache/modelscope/hub/models/solinliu/MiMo-V2___5-W8A8",
+          )
           PY
-          python - <<'PY'
-          import json
-          p = "/root/.cache/mimo_runtime/MiMo-V2.5-W8A8-text/config.json"
-          cfg = json.load(open(p))
-          print("audio_config present:", "audio_config" in cfg)
-          PY
+          fi
+          ls "${MODEL_DIR}/audio_tokenizer/config.json"
       - name: Run MiMo MultiLayer
         if: steps.probe.outputs.weight_present == '0'
         shell: bash
         env:
           # Let GSM8KAscendMixin run the full GSM8K instead of the PR smoke.
           SGLANG_NPU_FULL_ACCURACY: "1"
-          MIMO_RUNTIME_MODEL_PATH: /root/.cache/mimo_runtime/MiMo-V2.5-W8A8-text
         run: |
           python -u test/manual/ascend/llm_models/test_npu_mimo_v2_5_w8a8.py
 

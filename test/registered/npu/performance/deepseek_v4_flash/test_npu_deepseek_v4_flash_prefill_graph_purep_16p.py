@@ -58,7 +58,7 @@ OTHER_ARGS = [
     "--watchdog-timeout",
     9000,
     "--mem-fraction-static",
-    0.80,
+    0.70,
     "--prefill-max-requests",
     32,
     "--max-prefill-tokens",

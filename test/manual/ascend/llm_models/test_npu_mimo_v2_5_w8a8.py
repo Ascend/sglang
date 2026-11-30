@@ -19,9 +19,7 @@ class TestMiMoV25W8A8GraphWithMTP(GSM8KAscendMixin, CustomTestCase):
     [Test Config] Prefill+Decode, cuda graph enabled, EAGLE speculative decoding, modelslim quantization
     """
 
-    model = os.environ.get(
-        "MIMO_RUNTIME_MODEL_PATH", MIMO_V2_5_W8A8_WEIGHTS_PATH
-    )
+    model = MIMO_V2_5_W8A8_WEIGHTS_PATH
     accuracy = 0.9
     other_args = [
         "--trust-remote-code",
@@ -49,6 +47,7 @@ class TestMiMoV25W8A8GraphWithMTP(GSM8KAscendMixin, CustomTestCase):
         "--attn-dp-size",
         "2",
         "--enable-dp-lm-head",
+        "--mm-enable-dp-encoder",
     ]
 
     def test_gsm8k(self):
