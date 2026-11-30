@@ -13,7 +13,7 @@ from unittest.mock import patch
 from sglang.srt.environ import EnvField, _DeprecatedEnv, envs, validate_env_values
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=18, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 NV_MEGA_RUNTIME_CHILDREN = (
