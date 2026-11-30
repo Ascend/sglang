@@ -379,6 +379,15 @@ jobs:
           cp -r ${sglang_source_path}/python/sglang/test/ascend ${ascend_test_util_path}
           cp ${sglang_source_path}/python/sglang/test/sgl_eval_utils.py ${sglang_pkg_path}/sglang/test/sgl_eval_utils.py
 
+          # TEMP (validation only): apply the dev B060 prefill-graph fix (PR 53732)
+          # to the image's product code. Remove once the fix is in the image.
+          pushd /sgl-workspace/sglang >/dev/null
+          if ! grep -q "Every producer has its own fixed ABI width" \
+              python/sglang/srt/hardware_backend/npu/attention/dsv4_prefill_graph.py; then
+            patch -p1 --forward < "${sglang_source_path}/.github/patches/pr53732_product.diff"
+          fi
+          popd >/dev/null
+
           # External env scripts may reference unset shell vars (e.g. ZSH_VERSION),
           # which abort the whole script under `set -u`. Temporarily disable -u.
           set +u

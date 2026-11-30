@@ -1,3 +1,4 @@
+import os
 import unittest
 
 from sglang.test.ascend.gsm8k_ascend_mixin import GSM8KAscendMixin
@@ -48,6 +49,14 @@ class TestMiMoV25W8A8GraphWithMTP(GSM8KAscendMixin, CustomTestCase):
         "--enable-dp-lm-head",
         "--mm-enable-dp-encoder",
     ]
+
+    def test_gsm8k(self):
+        if os.environ.get("SGLANG_NPU_FULL_ACCURACY") == "1":
+            # TEMP: the PR pipeline guard defaults to a one-prompt smoke.
+            import sglang.test.ascend.npu_eval_accuracy_kit as kit
+
+            kit._is_pr_pipeline = False
+        super().test_gsm8k()
 
 
 if __name__ == "__main__":
