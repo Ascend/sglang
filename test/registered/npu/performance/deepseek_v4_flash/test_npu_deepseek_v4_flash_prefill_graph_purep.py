@@ -67,7 +67,7 @@ def _args(tp_size: int, dp_size: int):
         "--watchdog-timeout",
         9000,
         "--mem-fraction-static",
-        0.70,
+        0.65,
         "--prefill-max-requests",
         32,
         "--max-prefill-tokens",
@@ -99,8 +99,6 @@ def _args(tp_size: int, dp_size: int):
         "--cuda-graph-backend-prefill",
         "breakable",
         "--cuda-graph-bs-prefill",
-        128,
-        512,
         1024,
     ]
 

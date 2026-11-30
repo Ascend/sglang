@@ -21,6 +21,9 @@ class TestMiMoV25W8A8GraphWithMTP(GSM8KAscendMixin, CustomTestCase):
 
     model = MIMO_V2_5_W8A8_WEIGHTS_PATH
     accuracy = 0.9
+    # The 294GB W8A8 checkpoint plus the 16-batch decode-graph capture needs
+    # well over the default 10-minute server-launch timeout on A3.
+    timeout_for_server_launch = 2400
     other_args = [
         "--trust-remote-code",
         "--mem-fraction-static",

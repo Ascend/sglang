@@ -98,7 +98,6 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--cuda-graph-backend-prefill",
     "breakable",
     "--cuda-graph-bs-prefill",
-    128,
     512,
     "--speculative-algorithm",
     "DSPARK",

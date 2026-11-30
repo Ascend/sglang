@@ -90,7 +90,6 @@ OTHER_ARGS = [
     "--cuda-graph-backend-prefill",
     "breakable",
     "--cuda-graph-bs-prefill",
-    128,
     512,
 ]
 
