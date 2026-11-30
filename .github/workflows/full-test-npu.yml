@@ -51,6 +51,8 @@ jobs:
   # SR1/SR2: DSV4-Flash A3 16P accuracy (prefill graph on).
   sr1-acc-16-npu-a3:
     name: sr1-acc-16-npu-a3
+    # TEMP (validation only): run the MiMo job alone in this round.
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -67,6 +69,8 @@ jobs:
   # SR1: pure-prefill benchmark, 8P (TP8/DP8 -> 1024 token/rank).
   sr1-perf-8-npu-a3:
     name: sr1-perf-8-npu-a3
+    # TEMP (validation only): run the MiMo job alone in this round.
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -83,6 +87,8 @@ jobs:
   # SR1: pure-prefill benchmark, 16P (TP16/DP16 -> 512 token/rank).
   sr1-perf-16-npu-a3:
     name: sr1-perf-16-npu-a3
+    # TEMP (validation only): run the MiMo job alone in this round.
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -99,6 +105,8 @@ jobs:
   # SR2: Qwen3-8B non-spec decode + Qwen3-8B-W8A8 modelslim (FIA V2).
   sr2-acc-2-npu-a3:
     name: sr2-acc-2-npu-a3
+    # TEMP (validation only): run the MiMo job alone in this round.
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -115,6 +123,8 @@ jobs:
   # SR3: Qwen3-8B EAGLE3 with decode graph enabled (validation branch only).
   sr3-eagle-2-npu-a3:
     name: sr3-eagle-2-npu-a3
+    # TEMP (validation only): run the MiMo job alone in this round.
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -136,6 +146,10 @@ jobs:
     container:
       image: ${{ needs.set-image-config.outputs.image_a3 }}
     timeout-minutes: 180
+    env:
+      # TEMP (validation only): keep HCCL away from the default base port
+      # 60000, which collided with an ephemeral client port in the last run.
+      HCCL_IF_BASE_PORT: "16000"
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -148,6 +162,18 @@ jobs:
           mv ${ascend_test_util_path} ${ascend_test_util_path}_bak
           cp -r $(pwd)/python/sglang/test/ascend ${ascend_test_util_path}
           ln -sf $(pwd) /root/sglang
+      - name: Clean stale sglang processes
+        shell: bash
+        run: |
+          set +e
+          # Kill leftovers from an earlier run in this container. Bracket the
+          # pattern so this shell's own command line is not matched.
+          ps -eo pid,args | grep "[s]glang" | awk '{print $1}' | xargs -r kill -9
+          sleep 2
+          echo "remaining sglang processes:"
+          ps -eo pid,args | grep "[s]glang" || true
+          echo "listeners on 16000/60000:"
+          (ss -ltnp 2>/dev/null || true) | grep -E ':16000|:60000' || true
       - name: Probe MiMo weight cache
         id: probe
         shell: bash
