@@ -191,12 +191,13 @@ jobs:
       - name: Prepare code for testing
         timeout-minutes: 15
         run: |
-          # Sweep orphaned sglang-{run_id} dirs left by jobs killed before Post process.
-          # Backgrounded and capped: the shared PVC is slow, and a pre-existing backlog
-          # must not block the critical path. fds are redirected so the runner does not
-          # wait on the background job's stdout.
+          # Sweep orphaned sglang-{run_id}-{test_config_name} dirs left by jobs killed
+          # before Post process. The trailing "-.*" also matches the legacy
+          # sglang-{run_id} layout. Backgrounded and capped: the shared PVC is slow, and
+          # a pre-existing backlog must not block the critical path. fds are redirected
+          # so the runner does not wait on the background job's stdout.
           ( find /root/.cache/tests -regextype posix-extended -maxdepth 1 -type d \
-              -regex '.*/sglang-[0-9]+$' -mtime +7 -print 2>/dev/null \
+              -regex '.*/sglang-[0-9]+(-.*)?$' -mtime +7 -print 2>/dev/null \
             | head -n 5 | xargs -r rm -rf ) >/dev/null 2>&1 </dev/null &
 
           # The download drops the executable bit; cp keeps it for the pods.
@@ -206,9 +207,11 @@ jobs:
           fi
 
           # copy source code to shared-disk
-          # Append run_id to isolate concurrent runs sharing the same PVC.
+          # Append run_id + test_config_name: run_id isolates concurrent runs, and the
+          # config name isolates the concurrent multi-node jobs of the SAME run that
+          # share this PVC (otherwise their rm -rf / cp -r race each other).
           current_path=$(pwd)
-          target_path=/root/.cache/tests/sglang-${{ github.run_id }}
+          target_path=/root/.cache/tests/sglang-${{ github.run_id }}-${{ inputs.test_config_name }}
           rm -rf ${target_path}
           mkdir -p ${target_path}
           cp -r ${current_path}/* ${target_path}/
@@ -238,8 +241,9 @@ jobs:
           CONTAINER_PATCH_DIRS: ${{ steps.container_patches.outputs.dirs }}
         run: |
           # sglang_source_relative_path is shared-disk path
-          # Append run_id so concurrent runs do not overwrite each other on the shared PVC.
-          sglang_source_relative_path=tests/sglang-${{ github.run_id }}
+          # Append run_id + test_config_name so concurrent jobs of the same run do not
+          # overwrite each other on the shared PVC.
+          sglang_source_relative_path=tests/sglang-${{ github.run_id }}-${{ inputs.test_config_name }}
           sglang_source_path=/root/.cache/${sglang_source_relative_path}
           echo "Source code path: ${sglang_source_path}"
 
@@ -430,4 +434,4 @@ jobs:
             fi
           done
           # Cleanup the run-scoped source code directory on the shared PVC.
-          rm -rf /root/.cache/tests/sglang-${{ github.run_id }} || true
+          rm -rf /root/.cache/tests/sglang-${{ github.run_id }}-${{ inputs.test_config_name }} || true
