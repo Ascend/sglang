@@ -9,6 +9,7 @@ on:
     paths:
       - ".github/workflows/full-test-npu.yml"
       - "test/manual/ascend/llm_models/test_npu_mimo_v2_5_w8a8.py"
+      - ".github/patches/pr53732_product.diff"
   workflow_dispatch:
     inputs:
       ref:
