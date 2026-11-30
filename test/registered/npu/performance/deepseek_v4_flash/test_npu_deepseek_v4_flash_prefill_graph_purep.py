@@ -67,7 +67,7 @@ def _args(tp_size: int, dp_size: int):
         "--watchdog-timeout",
         9000,
         "--mem-fraction-static",
-        0.65,
+        0.80,
         "--prefill-max-requests",
         32,
         "--max-prefill-tokens",
