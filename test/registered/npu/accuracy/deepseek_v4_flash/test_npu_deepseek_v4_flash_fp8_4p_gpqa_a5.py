@@ -11,7 +11,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(
     est_time=14400,
-    suite="nightly-acc-test-4-npu-a5",
+    suite="full-acc-test-4-npu-a5",
     nightly=True,
 )
 
