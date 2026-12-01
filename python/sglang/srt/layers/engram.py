@@ -121,6 +121,14 @@ def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
     return fp32_bits.view(torch.float32).masked_fill(exponent == 0, 2.0**-127)
 
 
+def _dequantize_engram_rows(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Apply one decoded scale per weight block and return BF16 embedding rows."""
+    rows = (
+        weight.float().unflatten(-1, (-1, FP8_BLOCK_SIZE)) * scale.float().unsqueeze(-1)
+    ).flatten(-2)
+    return rows.to(torch.bfloat16)
+
+
 def _is_prime(n: int) -> bool:
     """Deterministic Miller-Rabin; exact for n < 3.3e24 with these witnesses."""
     if n < 2:
@@ -1350,12 +1358,6 @@ class EngramEmbedding(nn.Module):
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(self._num_hash_columns, self.tp_size)
         self._owned_hash_columns: slice | None = None
-        if int8_storage and self.rows:
-            # Equal-row shards can start or end in the middle of a hash column.
-            first_column = bisect_right(column_bounds, self.row_start) - 1
-            end_column = bisect_left(column_bounds, row_end)
-            if end_column - first_column < self._num_hash_columns:
-                self._owned_hash_columns = slice(first_column, end_column)
         if config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
@@ -1401,6 +1403,14 @@ class EngramEmbedding(nn.Module):
                 ),
                 requires_grad=False,
             )
+            if int8_storage and self.rows:
+                # Row-balanced shards can split a hash column at either end.
+                first_column = bisect_right(column_bounds, self.row_start) - 1
+                end_column = bisect_left(column_bounds, row_end)
+                owned_columns = end_column - first_column
+                # The restricted lookup still materializes a full-width output.
+                if owned_columns <= self._num_hash_columns // 2:
+                    self._owned_hash_columns = slice(first_column, end_column)
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
 
@@ -1637,11 +1647,8 @@ class EngramEmbedding(nn.Module):
                 weight, scale = weight[local], scale[local]
                 if self.mxfp4:
                     weight = unpack_mxfp4_rows(weight)
-            values = (
-                weight.float().unflatten(-1, (-1, FP8_BLOCK_SIZE))
-                * scale.float().unsqueeze(-1)
-            ).flatten(-2)
-            return values.to(torch.bfloat16).masked_fill(~owned.unsqueeze(-1), 0)
+            values = _dequantize_engram_rows(weight, scale)
+            return values.masked_fill(~owned.unsqueeze(-1), 0)
         out = self.new_rows(indices)
         engram_gather(
             *self._table_ptrs(),
@@ -1754,15 +1761,17 @@ class EngramEmbedding(nn.Module):
         self, indices: torch.Tensor, columns: slice
     ) -> torch.Tensor:
         """Look up this shard's columns and return the full-width collective input."""
-        # Hash IDs stay inside their column's row range. MAX_LEN padding can
-        # put ID 0 in any column, so its owner must still supply row 0 there.
+        # MAX_LEN padding can put ID 0 in any column, even outside this slice.
         if self.row_start == 0:
-            row_zero_embedding = self._owned_rows(indices.new_zeros((1, 1)))
-            values = torch.where(indices.unsqueeze(-1) == 0, row_zero_embedding, 0)
+            # Row 0 is local. Read it directly so replay sees current weights
+            # without an index tensor or an ownership mask for this one row.
+            row_zero = _dequantize_engram_rows(
+                self.weight[:1], _e8m0_to_float(self.scale[:1])
+            )
+            values = torch.where(indices.unsqueeze(-1) == 0, row_zero, 0)
         else:
             values = self.new_rows(indices).zero_()
-        # Boundary columns may belong to two shards. _owned_rows still checks
-        # each ID against this shard's row range inside those columns.
+        # _owned_rows masks the IDs in boundary columns shared by two shards.
         local_ids = indices[:, columns].contiguous()
         values[:, columns].copy_(self._owned_rows(local_ids))
         return values
@@ -1777,8 +1786,6 @@ class EngramEmbedding(nn.Module):
             columns is not None
             and indices.device.type == "npu"
             and self.weight.dtype == torch.int8
-            and self.host_table is None
-            and self.peer is None
             and indices.ndim == 2
             and indices.shape[1] == self._num_hash_columns
             and forward_batch.forward_mode.is_target_verify()
