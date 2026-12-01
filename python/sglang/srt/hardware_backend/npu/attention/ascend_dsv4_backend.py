@@ -1406,7 +1406,10 @@ class LowRatioCompressAscendBackendMixin:
                         x_global, (0, 0, 0, target_rows - x_global.shape[0])
                     )
                 latent = self._low_ratio_compress(
-                    layer, x_global[:target_rows], forward_batch.positions, forward_batch
+                    layer,
+                    x_global[:target_rows],
+                    forward_batch.positions,
+                    forward_batch,
                 )
                 if run_indexer and layer.indexer is not None and layer.indexer.owns_k:
                     self._dsv41_index_k_store(layer, latent)
@@ -2900,6 +2903,7 @@ class DeepseekV4AscendAttnBackend(
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
+    _can_skip_draft_verify_cpu_mirror = False
 
     def __init__(
         self,
@@ -2984,6 +2988,13 @@ class DeepseekV4AscendAttnBackend(
             self._is_dspark_draft_worker
             and self._dsv4_is_v41_model
             and not is_npu_arch35()
+        )
+        # The uncompressed V4.1 draft can use device-only Verify lengths on arch35.
+        self._can_skip_draft_verify_cpu_mirror = (
+            self._is_dspark_draft_worker
+            and self._dsv4_is_v41_model
+            and not self._dsv4_compress_ratios
+            and is_npu_arch35()
         )
         self._validate_spec_support(model_runner.spec_algorithm)
         if getattr(model_runner, "is_draft_worker", False):
@@ -3946,16 +3957,26 @@ class DeepseekV4AscendAttnBackend(
             attn_seq_lens = torch.where(
                 valid_verify_rows, final_seq_lens, ctx.live_seq_lens
             )
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
-                int(ctx.final_seq_lens_cpu.numel())
-            )
-            fm.seq_lens_cpu_int.copy_(
-                torch.where(
-                    ctx.live_seq_lens_cpu > 0,
-                    ctx.final_seq_lens_cpu,
-                    ctx.live_seq_lens_cpu,
+            if (
+                self._can_skip_draft_verify_cpu_mirror
+                and ctx.mirrorless
+                and ctx.ragged_layout is None
+                and not self.needs_cpu_seq_lens
+            ):
+                # Drop any stale mirror. The draft metadata uses the device
+                # KV lengths refreshed below.
+                fm.seq_lens_cpu_int = None
+            else:
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
+                    int(ctx.final_seq_lens_cpu.numel())
                 )
-            )
+                fm.seq_lens_cpu_int.copy_(
+                    torch.where(
+                        ctx.live_seq_lens_cpu > 0,
+                        ctx.final_seq_lens_cpu,
+                        ctx.live_seq_lens_cpu,
+                    )
+                )
         else:
             # CPU mirror of the kv buffer written below, so the host metadata op
             # reads it instead of syncing D2H.
