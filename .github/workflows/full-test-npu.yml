@@ -3,6 +3,7 @@ name: Full Test (NPU)
 # TEMP (validation only): full SR1 validation on B050 (upstream main) with the
 # #1529-equivalent product fix (B050-specific patch), lower DSV4 perf memory,
 # and driver/firmware logging for the prefill-graph replay failure.
+# Run 6: B050 repeat with two acc16 jobs to sample different driver versions.
 
 # TEMP (validation only): this branch rewrites full-test into the SR1/SR2/SR3
 # validation set. It is not intended to merge.
@@ -57,6 +58,23 @@ jobs:
   # SR1/SR2: DSV4-Flash A3 16P accuracy (prefill graph on).
   sr1-acc-16-npu-a3:
     name: sr1-acc-16-npu-a3
+    needs: [set-image-config]
+    uses: ./.github/workflows/_npu-single-node-test-stage.yml
+    with:
+      runner: linux-aarch64-a3-16
+      test_type: accuracy
+      test_suite: sr1-acc-16-npu-a3
+      image: ${{ needs.set-image-config.outputs.image_a3 }}
+      ref: ${{ needs.set-image-config.outputs.ref }}
+      is_nightly_pipeline_job: true
+      skip_pr_test_health_check: 'true'
+      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
+    secrets: inherit
+
+  # TEMP (validation only): duplicate acc16 job to sample a second 16-NPU node
+  # and correlate the result with driver/firmware.
+  sr1-acc-16-npu-a3-repeat:
+    name: sr1-acc-16-npu-a3-repeat
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
