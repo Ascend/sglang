@@ -1,8 +1,8 @@
 name: Full Test (NPU)
 
-# TEMP (validation only): full SR1 validation on B060 with the PR #1529
-# backport patch (same product diff as #53732), lower DSV4 perf memory, and the
-# MiMo case aligned to the developer launch script.
+# TEMP (validation only): full SR1 validation on B050 (upstream main) with the
+# #1529-equivalent product fix (B050-specific patch), lower DSV4 perf memory,
+# and driver/firmware logging for the prefill-graph replay failure.
 
 # TEMP (validation only): this branch rewrites full-test into the SR1/SR2/SR3
 # validation set. It is not intended to merge.
@@ -15,6 +15,7 @@ on:
       - "test/manual/ascend/llm_models/test_npu_mimo_v2_5_w8a8.py"
       - "test/registered/npu/accuracy/deepseek_v4_flash/test_npu_deepseek_v4_flash_w8a8_8p_gpqa.py"
       - ".github/patches/pr53732_product.diff"
+      - ".github/patches/pr1529_product_b050.diff"
   workflow_dispatch:
     inputs:
       ref:
@@ -45,8 +46,9 @@ jobs:
           else
             echo "ref=${{ inputs.ref }}" >> $GITHUB_OUTPUT
           fi
-          # TEMP (validation only): MiMo config-aligned run uses B060.
-          echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060" >> $GITHUB_OUTPUT
+          # TEMP (validation only): B050 run (upstream main) to compare against
+          # the B060 results and correlate with driver/firmware versions.
+          echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B050" >> $GITHUB_OUTPUT
           BRANCH_LABEL="${HEAD_REF}"
           BRANCH_LABEL="$(echo "${BRANCH_LABEL}" | tr -cd 'a-zA-Z0-9._/:' | tr '/:' '--')"
           CREATE_TIME="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"

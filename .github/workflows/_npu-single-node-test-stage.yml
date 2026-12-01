@@ -233,6 +233,12 @@ jobs:
       - name: Check npu info
         run: |
           npu-smi info
+          # TEMP (validation only): print driver/firmware so prefill-graph
+          # failures can be correlated with the node's software stack.
+          npu-smi info -t board -i 0 || true
+          cat /usr/local/Ascend/driver/version.info 2>/dev/null || true
+          cat /usr/local/Ascend/firmware/version.info 2>/dev/null || true
+          cat /etc/ascend_install.info 2>/dev/null || true
 
       - name: Install sglang dependencies
         shell: bash
@@ -379,13 +385,20 @@ jobs:
           cp -r ${sglang_source_path}/python/sglang/test/ascend ${ascend_test_util_path}
           cp ${sglang_source_path}/python/sglang/test/sgl_eval_utils.py ${sglang_pkg_path}/sglang/test/sgl_eval_utils.py
 
-          # TEMP (validation only): apply the dev B060 prefill-graph fix.
-          # PR 1529 is the Ascend release backport of PR 53732; the three
-          # product-file diffs are identical. Remove once the fix is in the image.
+          # TEMP (validation only): apply the dev prefill-graph fix.
+          # B060 ships the pre-#1529 code, so the #53732/#1529 product diff
+          # applies directly. B050 is upstream main and has a different
+          # _resolve_allgather_row_sizes, so it uses a B050-specific patch with
+          # the same semantics. Remove once the fix is in the image.
           pushd /sgl-workspace/sglang >/dev/null
           if ! grep -q "Every producer has its own fixed ABI width" \
               python/sglang/srt/hardware_backend/npu/attention/dsv4_prefill_graph.py; then
-            patch -p1 --forward < "${sglang_source_path}/.github/patches/pr53732_product.diff"
+            patch_file="${sglang_source_path}/.github/patches/pr53732_product.diff"
+            case "${image_label}" in
+              *-B050) patch_file="${sglang_source_path}/.github/patches/pr1529_product_b050.diff" ;;
+            esac
+            echo "Applying prefill-graph patch: ${patch_file}"
+            patch -p1 --forward < "${patch_file}"
           fi
           popd >/dev/null
 
