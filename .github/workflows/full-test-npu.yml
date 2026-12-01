@@ -1,9 +1,8 @@
 name: Full Test (NPU)
 
-# TEMP (validation only): full SR1 validation on B050 (upstream main) with the
-# #1529-equivalent product fix (B050-specific patch), lower DSV4 perf memory,
-# and driver/firmware logging for the prefill-graph replay failure.
-# Run 6: B050 repeat with two acc16 jobs to sample different driver versions.
+# TEMP (validation only): GLM-5.3 A/B — prefill graph DISABLED, same B060 image
+# and same PD-mix/ascend_ops config as the 69.2% breakable run. Other jobs are
+# skipped for this focused accuracy check.
 
 # TEMP (validation only): this branch rewrites full-test into the SR1/SR2/SR3
 # validation set. It is not intended to merge.
@@ -58,6 +57,7 @@ jobs:
   # SR1/SR2: DSV4-Flash A3 16P accuracy (prefill graph on).
   sr1-acc-16-npu-a3:
     name: sr1-acc-16-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -75,6 +75,7 @@ jobs:
   # and correlate the result with driver/firmware.
   sr1-acc-16-npu-a3-repeat:
     name: sr1-acc-16-npu-a3-repeat
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -91,6 +92,7 @@ jobs:
   # SR1: pure-prefill benchmark, 8P (TP8/DP8 -> 1024 token/rank).
   sr1-perf-8-npu-a3:
     name: sr1-perf-8-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -107,6 +109,7 @@ jobs:
   # SR1: pure-prefill benchmark, 16P (TP16/DP16 -> 512 token/rank).
   sr1-perf-16-npu-a3:
     name: sr1-perf-16-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -123,6 +126,7 @@ jobs:
   # SR2: Qwen3-8B non-spec decode + Qwen3-8B-W8A8 modelslim (FIA V2).
   sr2-acc-2-npu-a3:
     name: sr2-acc-2-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -139,6 +143,7 @@ jobs:
   # SR3: Qwen3-8B EAGLE3 with decode graph enabled (validation branch only).
   sr3-eagle-2-npu-a3:
     name: sr3-eagle-2-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -155,6 +160,7 @@ jobs:
   # SR3: MiMo-V2.5 MultiLayer manual case (runs only if the weight is cached).
   sr3-mimo-8-npu-a3:
     name: sr3-mimo-8-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     runs-on: linux-aarch64-a3-8
     container:
@@ -225,4 +231,22 @@ jobs:
           SGLANG_NPU_FULL_ACCURACY: "1"
         run: |
           python -u test/manual/ascend/llm_models/test_npu_mimo_v2_5_w8a8.py
+
+  # TEMP (validation only): GLM-5.3 PD-mix accuracy A/B with the prefill graph
+  # DISABLED, same B060 image and same ascend_ops/decode config as PR3's 69.2% run.
+  temp-glm53-disabled-mix-a3:
+    name: temp-glm53-disabled-mix-a3
+    needs: [set-image-config]
+    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
+    with:
+      runner: linux-amd64-cpu-4
+      test_type: accuracy
+      test_config_name: temp-glm53-disabled-mix-a3
+      node_size: 2
+      test_case: test/registered/npu/accuracy/glm5_3/test_npu_glm_5_3_w8a8_16p_gpqa.py
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+      install_sglang_from_source: false
+      prefill_decode_deployment: mix
+      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
+    secrets: inherit
 
