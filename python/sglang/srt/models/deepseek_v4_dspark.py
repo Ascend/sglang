@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import logging
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from typing import Iterable, List, Optional, Tuple
 
 import msgspec
@@ -27,7 +29,11 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+from sglang.srt.layers.moe.utils import (
+    get_moe_a2a_backend,
+    get_moe_ascend_ops_config,
+    get_num_fused_shared_experts,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import (
     remap_dspark_weight_name_npu,
@@ -66,6 +72,7 @@ from sglang.srt.models.dspark import (
     project_through_lm_head,
 )
 from sglang.srt.runtime_context import (
+    get_flags,
     get_parallel,
     get_platform,
 )
@@ -569,6 +576,52 @@ def _dspark_stage_config(config: DeepSeekV4Config) -> DeepSeekV4Config:
     return stage_config
 
 
+@contextmanager
+def _dspark_stage_moe_scope(config: DeepSeekV4Config) -> Iterator[None]:
+    """Scope AscendOps phase modes to construction of the DSpark draft stages."""
+    if not (_is_npu and is_npu_arch35() and get_moe_a2a_backend().is_ascend_ops()):
+        yield
+        return
+
+    target_modes = get_moe_ascend_ops_config()
+    if not target_modes.uses_fused_op:
+        yield
+        return
+
+    draft_config = _dspark_stage_config(config)
+    target_geometry = (config.n_routed_experts, config.num_experts_per_tok)
+    draft_geometry = (draft_config.n_routed_experts, draft_config.num_experts_per_tok)
+    if draft_geometry == target_geometry:
+        yield
+        return
+
+    # The target and draft share a MegaMoE buffer keyed by EP group. Each
+    # dispatcher reads its phase modes at construction and keeps them.
+    draft_modes = replace(
+        target_modes,
+        prefill="alltoallv"
+        if target_modes.prefill == "fused_op"
+        else target_modes.prefill,
+        decode="low_latency"
+        if target_modes.decode == "fused_op"
+        else target_modes.decode,
+    )
+    logger.info(
+        "DSpark draft uses AscendOps prefill=%s and decode=%s "
+        "(draft experts/top-k %d/%d, target %d/%d)",
+        draft_modes.prefill,
+        draft_modes.decode,
+        *draft_geometry,
+        *target_geometry,
+    )
+    moe = get_flags().moe
+    try:
+        moe.moe_ascend_ops_config = draft_modes
+        yield
+    finally:
+        moe.moe_ascend_ops_config = target_modes
+
+
 class DSparkV4StageMixin:
     def __init__(
         self,
@@ -771,9 +824,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             else None
         )
         with (
-            layer_stack(final_read=hc_boundary.FinalRead())
-            if _is_cuda
-            else nullcontext()
+            _dspark_stage_moe_scope(config),
+            (
+                layer_stack(final_read=hc_boundary.FinalRead())
+                if _is_cuda
+                else nullcontext()
+            ),
         ):
             self.stages = nn.ModuleList(
                 [
