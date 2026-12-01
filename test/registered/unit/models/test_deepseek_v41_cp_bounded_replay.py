@@ -10,6 +10,7 @@ import torch
 from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import eager_runner
 from sglang.srt.models import deepseek_v4, deepseek_v4_nextn
@@ -83,7 +84,7 @@ class TestCpBoundedReplayOutput(CustomTestCase):
                     )
                     torch.nn.Module.__init__(body)
                     body.pp_group = SimpleNamespace(
-                        is_first_rank=False, is_last_rank=True
+                        is_first_rank=False, is_last_rank=True, world_size=2
                     )
                     body.hc_mult, body.hidden_size = 1, 2
                     body.dspark_layers_to_capture = [0] if capture else None
@@ -91,7 +92,7 @@ class TestCpBoundedReplayOutput(CustomTestCase):
                     body._can_run_tbo = mock.Mock(return_value=False)
                     body.norm = torch.nn.Identity()
 
-                    def layers(*args):
+                    def layers(*args, **kwargs):
                         packer = args[-1]
                         if packer is not None:
                             packer.slot(markers).copy_(markers + 5000)
@@ -122,9 +123,12 @@ class TestCpBoundedReplayOutput(CustomTestCase):
                             ids,
                             batch,
                             None,
-                            pp_proxy_tensors={
-                                "hidden_states": torch.zeros(local_tokens, 1, 2)
-                            },
+                            pp_proxy_tensors=PPProxyTensors(
+                                {
+                                    "hidden_states": torch.zeros(local_tokens, 1, 2),
+                                    "mhc_pre": torch.zeros(local_tokens, 1),
+                                }
+                            ),
                         )
                     if capture:
                         (hidden, pre), aux = output

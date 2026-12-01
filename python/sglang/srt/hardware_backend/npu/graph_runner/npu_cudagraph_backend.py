@@ -221,6 +221,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         runner = self._decode_runner
         if runner is None or forward_batch.needs_forward_metadata_init():
             return False
+        if (
+            runner.buffers.pp_proxy_tensors is not None
+            and "mhc_pre" in runner.buffers.pp_proxy_tensors
+        ):
+            # Only stages consuming a lagged mHC pre-mix need the generic
+            # load_batch path; the pre-planned fast path skips its PP prep.
+            return False
         if not runner.model_runner.spec_algorithm.is_dflash():
             # Preserve the NPU pre-planned path without refreshing metadata
             # or running the common load_batch preparation.
