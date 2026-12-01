@@ -752,6 +752,7 @@ class TestEncoderReplayDpStartupCheck(CustomTestCase):
                 prefill=SimpleNamespace(backend=Backend.DISABLED)
             ),
             enable_encoder_swa_bounded_replay=True,
+            enable_prefill_cp=False,
             attn_cp_size=1,
             attn_dp_size=attn_dp_size,
             ep_join_mode=None,
