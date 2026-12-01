@@ -79,6 +79,7 @@ from sglang.srt.layers.attention.dsv4.late_layer_tail import (
     _pad_rows,
     _tail_rows,
     late_layer_num_tokens,
+    late_layer_tail_cp_layout,
     late_layer_tail_layout,
     late_layer_tail_lens,
     late_layer_whole_extend,
@@ -1954,7 +1955,7 @@ class DeepseekV4AttnBackend(
             )
         tail_lens = async_h2d(tail_lens_cpu, dtype=torch.int32, device=device)
         cp_tail = (
-            self._late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
+            late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
             if is_cp_active(forward_batch)
             else None
         )
@@ -2057,71 +2058,6 @@ class DeepseekV4AttnBackend(
             metadata.low_ratio_k_slots = self.forward_metadata.low_ratio_k_slots
             metadata.low_ratio_index_plans = {}
         return metadata
-
-    def _late_layer_tail_cp_layout(
-        self,
-        forward_batch: ForwardBatch,
-        token_indices: torch.Tensor,
-        tail_lens: torch.Tensor,
-    ) -> dict:
-        cp_rank = get_parallel().attn_cp_rank
-        cp_size = get_parallel().attn_cp_size
-        device = token_indices.device
-        total = token_indices.shape[0]
-        owner_rank = token_indices % cp_size
-        counts = torch.bincount(owner_rank, minlength=cp_size).tolist()
-        max_local = max(counts)
-        order = torch.argsort(owner_rank, stable=True)
-        rank_starts = torch.tensor(
-            [sum(counts[:r]) for r in range(cp_size)],
-            dtype=torch.int64,
-            device=device,
-        )
-        slot = torch.empty_like(owner_rank)
-        slot[order] = (
-            torch.arange(total, device=device) - rank_starts[owner_rank[order]]
-        )
-        gather_index = owner_rank * max_local + slot
-
-        local_tail_rows = (owner_rank == cp_rank).nonzero().squeeze(1)
-        pad_rows = max_local - counts[cp_rank]
-        # Give each rank distinct padding rows in the compact tail metadata.
-        pad_start = total + sum(max_local - c for c in counts[:cp_rank])
-        local_metadata_rows = torch.cat(
-            [
-                local_tail_rows,
-                torch.arange(pad_start, pad_start + pad_rows, device=device),
-            ]
-        )
-        tail_request_ids = torch.repeat_interleave(
-            torch.arange(forward_batch.batch_size, device=device),
-            tail_lens.to(torch.int64),
-            output_size=total,
-        )
-        local_positions = torch.cat(
-            [
-                forward_batch.positions[token_indices[local_tail_rows]],
-                forward_batch.positions.new_zeros(pad_rows),
-            ]
-        )
-        cp_metadata = InterleaveContextParallelMetadata(
-            per_rank_actual_token=[max_local] * cp_size,
-            max_rank_len=[max_local] * cp_size,
-            total_seq_lens=total,
-            bs=forward_batch.batch_size,
-            per_rank_logical_token=counts,
-            gather_index=gather_index,
-            local_index=local_metadata_rows,
-        )
-        return dict(
-            cp_metadata=cp_metadata,
-            local_token_indices=(token_indices[local_tail_rows] - cp_rank) // cp_size,
-            local_positions=local_positions,
-            local_lens_cpu=torch.bincount(
-                tail_request_ids[local_tail_rows], minlength=forward_batch.batch_size
-            ).tolist(),
-            pad_rows=pad_rows,
-        )
 
     def write_tail_source_kv(
         self, *, layer, x, positions, forward_batch: ForwardBatch

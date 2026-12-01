@@ -3686,9 +3686,9 @@ def _gather_late_layer_ids(
 def _needs_cp_tail_scatter(
     tail: Optional[LateLayerTail], forward_batch: ForwardBatch
 ) -> bool:
-    """CUDA prefill CP with a replay tail: the CP gather reads this rank's full
+    """Prefill CP with a replay tail: the CP gather reads this rank's full
     layout, so the tail rows go back even when DSpark captures."""
-    return _is_cuda and tail is not None and is_cp_active(forward_batch)
+    return (_is_cuda or _is_npu) and tail is not None and is_cp_active(forward_batch)
 
 
 def _scatter_tail_rows(

@@ -73,16 +73,18 @@ class TestFinalizeDsparkAux(unittest.TestCase):
 
 
 class TestNeedsCpTailScatter(unittest.TestCase):
-    def _check(self, *, cuda, cp, tail):
+    def _check(self, *, cuda, npu=False, cp, tail):
         with (
             mock.patch.object(deepseek_v4, "_is_cuda", cuda),
+            mock.patch.object(deepseek_v4, "_is_npu", npu),
             mock.patch.object(deepseek_v4, "is_cp_active", return_value=cp),
         ):
             return _needs_cp_tail_scatter(tail, object())
 
-    def test_requires_cuda_cp_and_a_tail(self):
+    def test_requires_cuda_or_npu_cp_and_a_tail(self):
         tail = _tail()
         self.assertTrue(self._check(cuda=True, cp=True, tail=tail))
+        self.assertTrue(self._check(cuda=False, npu=True, cp=True, tail=tail))
         self.assertFalse(self._check(cuda=False, cp=True, tail=tail))
         self.assertFalse(self._check(cuda=True, cp=False, tail=tail))
         self.assertFalse(self._check(cuda=True, cp=True, tail=None))

@@ -138,6 +138,74 @@ def late_layer_tail_lens(
     ]
 
 
+def late_layer_tail_cp_layout(
+    forward_batch: ForwardBatch,
+    token_indices: torch.Tensor,
+    tail_lens: torch.Tensor,
+) -> dict:
+    """Interleave CP layout of a replay tail: this rank's tail rows and the
+    compact all-gather layout the model boundary restores global order with."""
+    from sglang.srt.runtime_context import get_parallel
+
+    cp_rank = get_parallel().attn_cp_rank
+    cp_size = get_parallel().attn_cp_size
+    device = token_indices.device
+    total = token_indices.shape[0]
+    owner_rank = token_indices % cp_size
+    counts = torch.bincount(owner_rank, minlength=cp_size).tolist()
+    max_local = max(counts)
+    order = torch.argsort(owner_rank, stable=True)
+    rank_starts = torch.tensor(
+        [sum(counts[:r]) for r in range(cp_size)],
+        dtype=torch.int64,
+        device=device,
+    )
+    slot = torch.empty_like(owner_rank)
+    slot[order] = torch.arange(total, device=device) - rank_starts[owner_rank[order]]
+    gather_index = owner_rank * max_local + slot
+
+    local_tail_rows = (owner_rank == cp_rank).nonzero().squeeze(1)
+    pad_rows = max_local - counts[cp_rank]
+    # Give each rank distinct padding rows in the compact tail metadata.
+    pad_start = total + sum(max_local - c for c in counts[:cp_rank])
+    local_metadata_rows = torch.cat(
+        [
+            local_tail_rows,
+            torch.arange(pad_start, pad_start + pad_rows, device=device),
+        ]
+    )
+    tail_request_ids = torch.repeat_interleave(
+        torch.arange(forward_batch.batch_size, device=device),
+        tail_lens.to(torch.int64),
+        output_size=total,
+    )
+    local_positions = torch.cat(
+        [
+            forward_batch.positions[token_indices[local_tail_rows]],
+            forward_batch.positions.new_zeros(pad_rows),
+        ]
+    )
+    cp_metadata = InterleaveContextParallelMetadata(
+        per_rank_actual_token=[max_local] * cp_size,
+        max_rank_len=[max_local] * cp_size,
+        total_seq_lens=total,
+        bs=forward_batch.batch_size,
+        per_rank_logical_token=counts,
+        gather_index=gather_index,
+        local_index=local_metadata_rows,
+    )
+    return dict(
+        cp_metadata=cp_metadata,
+        local_rows=local_tail_rows,
+        local_token_indices=(token_indices[local_tail_rows] - cp_rank) // cp_size,
+        local_positions=local_positions,
+        local_lens_cpu=torch.bincount(
+            tail_request_ids[local_tail_rows], minlength=forward_batch.batch_size
+        ).tolist(),
+        pad_rows=pad_rows,
+    )
+
+
 def late_layer_tail_layout(
     *,
     extend_lens_cpu: list[int],

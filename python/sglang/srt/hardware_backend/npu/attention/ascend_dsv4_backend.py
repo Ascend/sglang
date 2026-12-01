@@ -40,11 +40,16 @@ from sglang.srt.layers.attention.dsv4.late_layer_tail import (
     LateLayerTail,
     _tail_rows,
     late_layer_num_tokens,
+    late_layer_tail_cp_layout,
     late_layer_tail_layout,
     late_layer_whole_extend,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
-from sglang.srt.layers.cp.utils import cp_materialize_global_token_order
+from sglang.srt.layers.cp.utils import (
+    cp_materialize_global_token_order,
+    is_cp_active,
+    is_interleave,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -1407,34 +1412,46 @@ class LowRatioCompressAscendBackendMixin:
         # Replicate the compressed history and pending pair state on every rank,
         # so decode/verify can use the ordinary request-major cache layout.
         if run_compressor and layer.compressor is not None:
-            x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
+            self._compress_dsv4_cp_full_rows(
+                layer, x, forward_batch, run_indexer=run_indexer
             )
-            with self.use_dsv4_cp_full_metadata(forward_batch):
-                # Match the row extent used by _build_dsv41_ratio_metadata,
-                # including any physical rows required by the compressor ABI.
-                target_rows = min(
-                    forward_batch.positions.numel(), forward_batch.out_cache_loc.numel()
-                )
-                query_tokens = self._dsv41_a3_query_tokens(forward_batch)
-                if query_tokens is not None:
-                    target_rows = min(target_rows, query_tokens)
-                if x_global.shape[0] < target_rows:
-                    x_global = F.pad(
-                        x_global, (0, 0, 0, target_rows - x_global.shape[0])
-                    )
-                latent = self._low_ratio_compress(
-                    layer, x_global[:target_rows], forward_batch.positions, forward_batch
-                )
-                if run_indexer and layer.indexer is not None and layer.indexer.owns_k:
-                    self._dsv41_index_k_store(layer, latent)
-        elif run_indexer and layer.indexer is not None and layer.indexer.owns_k:
+        elif (
+            run_indexer
+            and layer.indexer is not None
+            and layer.indexer.owns_k
+            and layer.layer_id != self.tail_source_kv_layer_id
+        ):
+            # The tail source layer's K was stored by write_tail_source_kv.
             raise RuntimeError("DeepSeek-V4.1 CP index K requires its compressor")
 
         if run_indexer and layer.indexer is not None:
             self._low_ratio_index_topk(
                 layer, None, x, q_lora, positions, forward_batch, store_index_k=False
             )
+
+    def _compress_dsv4_cp_full_rows(
+        self, layer, x, forward_batch, *, run_indexer: bool
+    ) -> None:
+        """Compress the whole prompt on every rank from this rank's shard."""
+        x_global = cp_materialize_global_token_order(
+            x.contiguous(), forward_batch, torch.cuda.current_stream()
+        )
+        with self.use_dsv4_cp_full_metadata(forward_batch):
+            # Match the row extent used by _build_dsv41_ratio_metadata,
+            # including any physical rows required by the compressor ABI.
+            target_rows = min(
+                forward_batch.positions.numel(), forward_batch.out_cache_loc.numel()
+            )
+            query_tokens = self._dsv41_a3_query_tokens(forward_batch)
+            if query_tokens is not None:
+                target_rows = min(target_rows, query_tokens)
+            if x_global.shape[0] < target_rows:
+                x_global = F.pad(x_global, (0, 0, 0, target_rows - x_global.shape[0]))
+            latent = self._low_ratio_compress(
+                layer, x_global[:target_rows], forward_batch.positions, forward_batch
+            )
+            if run_indexer and layer.indexer is not None and layer.indexer.owns_k:
+                self._dsv41_index_k_store(layer, latent)
 
     def write_tail_source_kv(self, *, layer, x, positions, forward_batch) -> None:
         """Write the tail source layer's compressed KV and index K on the full
@@ -1444,6 +1461,13 @@ class LowRatioCompressAscendBackendMixin:
                 "decoder SWA bounded replay needs a ratio-1/2 source layer with "
                 f"a compressor, got layer {layer.layer_id}"
             )
+        if getattr(self.forward_metadata, "dsv41_cp_kv_lens", None) is not None:
+            if x.shape[0] > 0:
+                self._compress_dsv4_cp_full_rows(
+                    layer, x, forward_batch, run_indexer=True
+                )
+            self.tail_source_kv_layer_id = layer.layer_id
+            return
         query_tokens = self._dsv41_query_row_count(forward_batch)
         if query_tokens is not None:
             # Keep the full-extend source pass on the logical TND rows, like
@@ -4739,6 +4763,19 @@ class DeepseekV4AscendAttnBackend(
 
         positions = tail_rows(forward_batch.positions)
         out_cache_loc = tail_rows(forward_batch.out_cache_loc)
+        if is_cp_active(forward_batch) and is_interleave():
+            tail_lens = torch.tensor(tail_lens_cpu, dtype=torch.int64, device=device)
+            cp_tail = late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
+            return self._build_cp_tail_metadata(
+                forward_batch,
+                token_indices=token_indices,
+                tail_lens=tail_lens,
+                tail_lens_cpu=tail_lens_cpu,
+                swa_replay_start=swa_replay_start,
+                cp_tail=cp_tail,
+                global_positions=positions,
+                global_out_cache_loc=out_cache_loc,
+            )
         tail_start_lens = [
             seq_len - tail_len for seq_len, tail_len in zip(seq_lens_cpu, tail_lens_cpu)
         ]
@@ -4787,6 +4824,120 @@ class DeepseekV4AscendAttnBackend(
         tail_metadata.full_out_cache_loc = out_cache_loc
         return tail_metadata
 
+    def _build_cp_tail_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        token_indices: torch.Tensor,
+        tail_lens: torch.Tensor,
+        tail_lens_cpu: list,
+        swa_replay_start: torch.Tensor,
+        cp_tail: dict,
+        global_positions: torch.Tensor,
+        global_out_cache_loc: torch.Tensor,
+    ) -> ForwardMetadata:
+        """This rank's interleaved tail rows, padded to the rank max; global rows
+        stay on LateLayerTail for the CP gather, KV writes and logits."""
+        device = token_indices.device
+        local_rows = cp_tail["local_rows"]
+        pad_rows = cp_tail["pad_rows"]
+        real_rows = int(local_rows.numel())
+        local_t = real_rows + pad_rows
+        ref = forward_batch.positions
+        local_positions = cp_tail["local_positions"].to(ref.dtype)
+        local_out_cache_loc = torch.cat(
+            [
+                global_out_cache_loc[local_rows],
+                global_out_cache_loc.new_zeros(pad_rows),
+            ]
+        )
+        local_floor = torch.cat(
+            [
+                swa_replay_start[local_rows].to(swa_replay_start.dtype),
+                swa_replay_start.new_zeros(pad_rows),
+            ]
+        )
+        tail_request_ids = torch.repeat_interleave(
+            torch.arange(forward_batch.batch_size, device=device),
+            tail_lens,
+            output_size=int(token_indices.numel()),
+        )
+        local_req = torch.cat(
+            [
+                tail_request_ids[local_rows],
+                tail_request_ids.new_zeros(pad_rows),
+            ]
+        ).to(forward_batch.req_pool_indices.dtype)
+        live = torch.arange(local_t, device=device) < real_rows
+        seqused = torch.where(
+            live,
+            local_positions.to(torch.int32) + 1,
+            torch.ones_like(local_positions, dtype=torch.int32),
+        ).clamp(min=1)
+        local_view = copy(forward_batch)
+        local_view.positions = local_positions
+        local_view.out_cache_loc = local_out_cache_loc
+        local_view.batch_size = local_t
+        local_view.req_pool_indices = local_req
+        local_view.seq_lens = seqused
+        local_view.seq_lens_cpu = seqused.cpu()
+        local_view.extend_seq_lens = torch.ones(
+            local_t, dtype=torch.int32, device=device
+        )
+        local_view.extend_seq_lens_cpu = [1] * local_t
+        local_view.extend_prefix_lens = local_positions.to(torch.int64)
+        local_view.extend_prefix_lens_cpu = local_positions.tolist()
+        local_view.extend_start_loc = torch.arange(local_t, device=device)
+        local_view.attn_cp_metadata = None
+        local_view.encoder_swa_row_floor = None
+        local_view.encoder_swa_compress_rows = None
+        saved = self.forward_metadata
+        try:
+            metadata = self._build_npu_forward_metadata(
+                local_view, win_floor=local_floor
+            )
+        finally:
+            self.forward_metadata = saved
+
+        # Padding rows reuse request 0's page tables but stay invalid, as in
+        # prepare_dsv4_cp_metadata; attention output and writes mask them out.
+        metadata.dsv41_cp_live_mask = live
+        metadata.dsv41_cp_kv_lens = seqused
+        metadata.actual_seq_lengths_kv = seqused
+        if metadata.swa_page_table is not None:
+            metadata.swa_page_table = torch.where(
+                live[:, None], metadata.swa_page_table, 0
+            )
+        for ratio in self._dsv41_low_ratios():
+            for suffix in ("page_table", "index_page_table"):
+                field = f"c{ratio}_{suffix}"
+                table = getattr(metadata, field, None)
+                if table is not None:
+                    setattr(metadata, field, torch.where(live[:, None], table, 0))
+
+        swa_out_cache_loc = (
+            self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                global_out_cache_loc
+            ).to(torch.int64)
+            if self.token_to_kv_pool.full_to_swa_index_mapping is not None
+            else global_out_cache_loc
+        )
+        metadata.late_layer_tail = LateLayerTail(
+            token_indices=cp_tail["local_token_indices"],
+            positions=local_positions,
+            extend_seq_lens=tail_lens,
+            extend_seq_lens_cpu=tail_lens_cpu,
+            swa_out_cache_loc=swa_out_cache_loc,
+            pad_rows=pad_rows,
+            cp_metadata=cp_tail["cp_metadata"],
+            local_lens_cpu=cp_tail["local_lens_cpu"],
+            global_token_indices=token_indices,
+            req_global=tail_request_ids,
+            pos_global=global_positions,
+        )
+        metadata.full_out_cache_loc = local_out_cache_loc
+        return metadata
+
     @staticmethod
     def _tail_compress_rows(compress_rows, token_indices, *, num_rows: int):
         """Remap the extend's keep rows onto the tail's rows; both address the
@@ -4817,6 +4968,10 @@ class DeepseekV4AscendAttnBackend(
     def _decoder_tail_needs_full_extend(self, forward_batch: ForwardBatch) -> bool:
         """Whether this extend must run the late layers over every row: A3
         paged SWA cannot express the tail floor; A5 and window layouts can."""
+        if is_cp_active(forward_batch) and not is_interleave():
+            # The replay tail maps rows onto CP shards by interleave order;
+            # zigzag keeps the full-extend fallback.
+            return True
         if self.request_window is not None:
             return False
         if is_npu_arch35():
@@ -4857,10 +5012,17 @@ class DeepseekV4AscendAttnBackend(
             self.forward_metadata,
             forward_batch.positions,
             forward_batch.out_cache_loc,
+            forward_batch.attn_cp_metadata,
+            getattr(forward_batch, "dsv4_cp_global_positions", None),
         )
         forward_batch.positions = tail.positions
         forward_batch.out_cache_loc = tail_metadata.full_out_cache_loc
         self.forward_metadata = tail_metadata
+        if tail.cp_metadata is not None:
+            # Late-layer gathers and KV writes cover the global tail rows.
+            forward_batch.attn_cp_metadata = tail.cp_metadata
+            if tail.pos_global is not None:
+                forward_batch.dsv4_cp_global_positions = tail.pos_global
         # Late-layer SWA prewrites must stage through the tail layout too.
         self._activate_request_window()
         return saved
@@ -4870,6 +5032,8 @@ class DeepseekV4AscendAttnBackend(
             self.forward_metadata,
             forward_batch.positions,
             forward_batch.out_cache_loc,
+            forward_batch.attn_cp_metadata,
+            forward_batch.dsv4_cp_global_positions,
         ) = saved
         self.tail_source_kv_layer_id = None
         # The restored full metadata carries its own window layout.
