@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 import pybase64
-from datasets import load_dataset
 from transformers import AutoProcessor, AutoTokenizer
 
 from sglang.benchmark.datasets.common import BaseDataset, DatasetRow
@@ -56,6 +55,8 @@ def sample_mmmu_requests(
         List of tuples (prompt, prompt_token_len, output_token_len).
     """
     print("Loading MMMU dataset from HuggingFace...")
+
+    from datasets import load_dataset
 
     try:
         print("Attempting to load MMMU Math dataset...")
