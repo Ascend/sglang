@@ -1,5 +1,8 @@
 name: Full Test (NPU)
 
+# TEMP (validation only): MiMo-only retry on 2026-12-01, trying to land on a
+# different linux-aarch64-a3-8 node after the 507057 device error.
+
 # TEMP (validation only): this branch rewrites full-test into the SR1/SR2/SR3
 # validation set. It is not intended to merge.
 on:
