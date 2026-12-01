@@ -1604,7 +1604,7 @@ class EngramEmbedding(nn.Module):
         per-rank host shards zero unowned rows and the all-reduce reassembles."""
         if indices.shape[0] == 0:
             return self.new_rows(indices)
-        values = self._owned_rows(indices)
+        values = self._owned_hash_rows(indices)
         if self.tp_size > 1:
             values = self._reduce_owned_rows(values)
         return values
@@ -1692,7 +1692,7 @@ class EngramEmbedding(nn.Module):
         """Look up the owned rows of every rank's `ids`; a reduce-scatter hands each
         rank its own tokens' rows."""
         group = get_parallel().tp_group
-        values = self._owned_rows(ids).view(ids.shape[0], -1)
+        values = self._owned_hash_rows(ids).view(ids.shape[0], -1)
         if len(set(sizes)) > 1:
             return group.reduce_scatterv(values, sizes=sizes)
         # Equal counts (MAX_LEN batches, CUDA graphs) take the fixed-size collective.
@@ -1761,14 +1761,16 @@ class EngramEmbedding(nn.Module):
         self, indices: torch.Tensor, columns: slice
     ) -> torch.Tensor:
         """Look up this shard's columns and return the full-width collective input."""
-        # MAX_LEN padding can put ID 0 in any column, even outside this slice.
+        # Padding can put ID 0 in any column, even outside this slice.
         if self.row_start == 0:
             # Row 0 is local. Read it directly so replay sees current weights
             # without an index tensor or an ownership mask for this one row.
             row_zero = _dequantize_engram_rows(
                 self.weight[:1], _e8m0_to_float(self.scale[:1])
             )
-            values = torch.where(indices.unsqueeze(-1) == 0, row_zero, 0)
+            # Keep the full result contiguous even for a strided hash-ID view.
+            zero_ids = indices.contiguous().unsqueeze(-1) == 0
+            values = torch.where(zero_ids, row_zero, 0)
         else:
             values = self.new_rows(indices).zero_()
         # _owned_rows masks the IDs in boundary columns shared by two shards.
@@ -1776,26 +1778,20 @@ class EngramEmbedding(nn.Module):
         values[:, columns].copy_(self._owned_rows(local_ids))
         return values
 
-    def _dp_owned_rows(
-        self, indices: torch.Tensor, forward_batch: ForwardBatch
-    ) -> torch.Tensor:
-        """Select the lookup for IDs gathered into the global DP buffer."""
+    def _owned_hash_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        """Look up a full-width hash-ID tensor: each column contains IDs in
+        its own row interval, plus zero for padding.
+        """
         columns = self._owned_hash_columns
-        padding = forward_batch.dp_padding_mode
         if (
             columns is not None
             and indices.device.type == "npu"
             and self.weight.dtype == torch.int8
+            and self.scale.dtype == torch.uint8
             and indices.ndim == 2
             and indices.shape[1] == self._num_hash_columns
-            and forward_batch.forward_mode.is_target_verify()
-            and padding is not None
-            and padding.is_max_len()
         ):
-            from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
-
-            if is_npu_arch22():
-                return self._gather_owned_hash_columns(indices, columns)
+            return self._gather_owned_hash_columns(indices, columns)
         return self._owned_rows(indices)
 
     def _dp_global_buffer_lookup(
@@ -1816,7 +1812,7 @@ class EngramEmbedding(nn.Module):
         )
         if rows == 0:
             return self.new_rows(indices)
-        values = self._dp_owned_rows(ids_global, forward_batch).view(rows, -1)
+        values = self._owned_hash_rows(ids_global).view(rows, -1)
         local = torch.empty(
             (indices.shape[0], values.shape[1]),
             dtype=values.dtype,
