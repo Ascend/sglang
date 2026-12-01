@@ -1,7 +1,8 @@
 name: Full Test (NPU)
 
-# TEMP (validation only): MiMo-only run on B060 with the configuration aligned
-# to the developer launch script (deepep + multimodal + FIA env).
+# TEMP (validation only): full SR1 validation on B060 with the PR #1529
+# backport patch (same product diff as #53732), lower DSV4 perf memory, and the
+# MiMo case aligned to the developer launch script.
 
 # TEMP (validation only): this branch rewrites full-test into the SR1/SR2/SR3
 # validation set. It is not intended to merge.
@@ -54,8 +55,6 @@ jobs:
   # SR1/SR2: DSV4-Flash A3 16P accuracy (prefill graph on).
   sr1-acc-16-npu-a3:
     name: sr1-acc-16-npu-a3
-    # TEMP (validation only): run the MiMo job alone in this round.
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -72,8 +71,6 @@ jobs:
   # SR1: pure-prefill benchmark, 8P (TP8/DP8 -> 1024 token/rank).
   sr1-perf-8-npu-a3:
     name: sr1-perf-8-npu-a3
-    # TEMP (validation only): run the MiMo job alone in this round.
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -90,8 +87,6 @@ jobs:
   # SR1: pure-prefill benchmark, 16P (TP16/DP16 -> 512 token/rank).
   sr1-perf-16-npu-a3:
     name: sr1-perf-16-npu-a3
-    # TEMP (validation only): run the MiMo job alone in this round.
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -108,8 +103,6 @@ jobs:
   # SR2: Qwen3-8B non-spec decode + Qwen3-8B-W8A8 modelslim (FIA V2).
   sr2-acc-2-npu-a3:
     name: sr2-acc-2-npu-a3
-    # TEMP (validation only): run the MiMo job alone in this round.
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -126,8 +119,6 @@ jobs:
   # SR3: Qwen3-8B EAGLE3 with decode graph enabled (validation branch only).
   sr3-eagle-2-npu-a3:
     name: sr3-eagle-2-npu-a3
-    # TEMP (validation only): run the MiMo job alone in this round.
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:

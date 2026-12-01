@@ -2,9 +2,10 @@
 
 This file is intentionally non-merge. It mirrors the developer self-test
 (serve_prefill_graph.sh): prefill-only workload (input 16384 / output 1),
-chunked-prefill-size 8192, ascend_ops prefill=allgather, breakable prefill
-graph. The 8P class uses TP8/DP8 (1024 token/rank); the 16P class uses
-TP16/DP16 (512 token/rank, the range with the reported +2.73% gain).
+chunked-prefill-size 8192 (16P) / 4096 (8P), ascend_ops prefill=allgather,
+breakable prefill graph. The 8P class uses TP8/DP8 (512 token/rank after the
+4096 chunk to fit the graph-capture memory); the 16P class uses TP16/DP16
+(512 token/rank, the range with the reported +2.73% gain).
 """
 
 import unittest
@@ -67,13 +68,13 @@ def _args(tp_size: int, dp_size: int):
         "--watchdog-timeout",
         9000,
         "--mem-fraction-static",
-        0.80,
+        0.78,
         "--prefill-max-requests",
         32,
         "--max-prefill-tokens",
         80000,
         "--chunked-prefill-size",
-        8192,
+        4096,
         "--max-running-requests",
         64,
         "--attn-dp-size",
@@ -99,7 +100,7 @@ def _args(tp_size: int, dp_size: int):
         "--cuda-graph-backend-prefill",
         "breakable",
         "--cuda-graph-bs-prefill",
-        1024,
+        512,
     ]
 
 

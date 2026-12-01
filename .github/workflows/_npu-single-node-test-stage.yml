@@ -379,8 +379,9 @@ jobs:
           cp -r ${sglang_source_path}/python/sglang/test/ascend ${ascend_test_util_path}
           cp ${sglang_source_path}/python/sglang/test/sgl_eval_utils.py ${sglang_pkg_path}/sglang/test/sgl_eval_utils.py
 
-          # TEMP (validation only): apply the dev B060 prefill-graph fix (PR 53732)
-          # to the image's product code. Remove once the fix is in the image.
+          # TEMP (validation only): apply the dev B060 prefill-graph fix.
+          # PR 1529 is the Ascend release backport of PR 53732; the three
+          # product-file diffs are identical. Remove once the fix is in the image.
           pushd /sgl-workspace/sglang >/dev/null
           if ! grep -q "Every producer has its own fixed ABI width" \
               python/sglang/srt/hardware_backend/npu/attention/dsv4_prefill_graph.py; then
