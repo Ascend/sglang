@@ -862,7 +862,7 @@ jobs:
           echo "Removed ${RUN_DIR}"
 
   check-all-jobs:
-    if: ${{ github.event_name != 'pull_request' && (github.repository == 'sgl-project/sglang' && always()) }
+    if: ${{ github.event_name != 'pull_request' && github.repository == 'sgl-project/sglang' && always() }}
     needs:
       - nighly-test-npu
       - full-1-npu-a3
