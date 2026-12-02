@@ -1,11 +1,11 @@
 name: Full Test (NPU)
 
 on:
-  pull_request:
-    branches:
-      - testcases-261015
-    paths:
-      - ".github/workflows/full-test-npu.yml"
+#  pull_request:
+#    branches:
+#      - testcases-261015
+#    paths:
+#      - ".github/workflows/full-test-npu.yml"
   workflow_dispatch:
     inputs:
       ref:
@@ -87,91 +87,80 @@ jobs:
 #      skip_pr_test_health_check: 'true'
 #    secrets: inherit
 
-  sgl-router-build-aarch64:
-    if: ${{ needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-test-4-npu-a3,') || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-tests,') || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-accuracy-odd-day,') || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-accuracy-even-day,') }}
-    needs: [ set-image-config ]
-    uses: ./.github/workflows/_pr-test-sgl-router-build.yml
-    with:
-      git_ref: ${{ inputs.ref || '' }}
-      runs_on: ubuntu-22.04-arm
-      artifact_name: sgl-router-aarch64-nightly-npu
-    secrets: inherit
-
   # test pp : GLM5.3
-#  full-poc-multi-node-tests:
-#    name: multi-node-poc
-#    needs: [ set-image-config ]
-#    if: ${{ !cancelled() && needs.set-image-config.result == 'success' }}
-#    strategy:
-#      fail-fast: false
-#      max-parallel: 1
-#      matrix:
-#        test_config:
-#          - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms
-#            prefill_size: 2
-#            decode_size: 2
-#            router_size: 1
-#            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py
-#            test_type: 'perf'
-#            prefill_decode_deployment: 'separation'
-#          - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms_dynamic_chunking
-#            prefill_size: 2
-#            decode_size: 2
-#            router_size: 1
-#            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms_dynamic_chunking.py
-#            test_type: 'perf'
-#            prefill_decode_deployment: 'separation'
-#    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
-#    with:
-#      runner: linux-amd64-cpu-4
-#      test_type: ${{ matrix.test_config.test_type }}
-#      test_config_name: ${{ matrix.test_config.name }}
-#      prefill_size: ${{ matrix.test_config.prefill_size }}
-#      decode_size: ${{ matrix.test_config.decode_size }}
-#      router_size: ${{ matrix.test_config.router_size }}
-#      test_case: ${{ matrix.test_config.test_case }}
-#      image: ${{ needs.set-image-config.outputs.image_a3 }}
-#      prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
-#      transformers_version: ''
-#      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
+  full-poc-multi-node-tests:
+    name: multi-node-poc
+    needs: [ set-image-config ]
+    if: ${{ !cancelled() && needs.set-image-config.result == 'success' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        test_config:
+          - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms
+            prefill_size: 2
+            decode_size: 2
+            router_size: 1
+            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py
+            test_type: 'perf'
+            prefill_decode_deployment: 'separation'
+          - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms_dynamic_chunking
+            prefill_size: 2
+            decode_size: 2
+            router_size: 1
+            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms_dynamic_chunking.py
+            test_type: 'perf'
+            prefill_decode_deployment: 'separation'
+    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
+    with:
+      runner: linux-amd64-cpu-8
+      test_type: ${{ matrix.test_config.test_type }}
+      test_config_name: ${{ matrix.test_config.name }}
+      prefill_size: ${{ matrix.test_config.prefill_size }}
+      decode_size: ${{ matrix.test_config.decode_size }}
+      router_size: ${{ matrix.test_config.router_size }}
+      test_case: ${{ matrix.test_config.test_case }}
+      image: ${{ needs.set-image-config.outputs.image_a3 }}
+      prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
+      transformers_version: ''
 
   # test pp : kimi K3
-#  full-poc-multi-node-mix-tests:
-#    name: multi-node-mix-poc
-#    if: ${{ always() && needs.set-image-config.result == 'success' && (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') }}
-#    needs: [set-image-config]
-#    strategy:
-#      fail-fast: false
-#      max-parallel: 1
-#      matrix:
-#        test_config:
-#          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_baseline
+  full-poc-multi-node-mix-tests:
+    name: multi-node-mix-poc
+    if: ${{ always() && needs.set-image-config.result == 'success' && (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') }}
+    needs: [set-image-config]
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        test_config:
+          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_baseline
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_baseline.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_dynamic_chunking
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_dynamic_chunking.py
+            test_type: 'perf'
+#          - name: kimi_k3_w4a8_32p_dcp_gpqa
 #            node_size: 4
-#            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_baseline.py
-#            test_type: 'perf'
-#          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_dynamic_chunking
+#            test_case: test/registered/npu/accuracy/kimi_k3/test_npu_kimi_k3_w4a8_32p_dcp_gpqa.py
+#            test_type: 'accuracy'
+#          - name: kimi_k3_w4a8_32p_dcp_mix_in128k_out1k_decode_prefix
 #            node_size: 4
-#            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_dynamic_chunking.py
+#            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_dcp_mix_in128k_out1k_decode_prefix.py
 #            test_type: 'perf'
-##          - name: kimi_k3_w4a8_32p_dcp_gpqa
-##            node_size: 4
-##            test_case: test/registered/npu/accuracy/kimi_k3/test_npu_kimi_k3_w4a8_32p_dcp_gpqa.py
-##            test_type: 'accuracy'
-##          - name: kimi_k3_w4a8_32p_dcp_mix_in128k_out1k_decode_prefix
-##            node_size: 4
-##            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_dcp_mix_in128k_out1k_decode_prefix.py
-##            test_type: 'perf'
-##          - name: kimi_k3_w4a8_32p_mix_in128k_out1k_decode_prefix
-##            node_size: 4
-##            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1k_decode_prefix.py
-##            test_type: 'perf'
-#    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
-#    with:
-#      runner: linux-amd64-cpu-4
-#      test_type: ${{ matrix.test_config.test_type || 'perf' }}
-#      test_config_name: ${{ matrix.test_config.name }}
-#      node_size: ${{ matrix.test_config.node_size }}
-#      test_case: ${{ matrix.test_config.test_case }}
-#      image: ${{ needs.set-image-config.outputs.image_a3 }}
-#      prefill_decode_deployment: 'mix'
-#      transformers_version: ''
+#          - name: kimi_k3_w4a8_32p_mix_in128k_out1k_decode_prefix
+#            node_size: 4
+#            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1k_decode_prefix.py
+#            test_type: 'perf'
+    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
+    with:
+      runner: linux-amd64-cpu-4
+      test_type: ${{ matrix.test_config.test_type || 'perf' }}
+      test_config_name: ${{ matrix.test_config.name }}
+      node_size: ${{ matrix.test_config.node_size }}
+      test_case: ${{ matrix.test_config.test_case }}
+      image: ${{ needs.set-image-config.outputs.image_a3 }}
+      prefill_decode_deployment: 'mix'
+      transformers_version: ''
