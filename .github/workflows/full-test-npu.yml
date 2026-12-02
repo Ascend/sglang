@@ -362,40 +362,41 @@ jobs:
         test_config:
           # TEMPORARY (validation PR): Kimi-K3 exit scenarios (Excel "A3" rows 2-7/9/11),
           # one matrix entry per scenario so a failure does not block the others.
-          # Only the first entry is enabled for the pipeline trial; uncomment the rest
-          # (and restore the original entries) as each scenario is validated.
+          # (and restore the original entries) before merging.
           - name: kimi_k3_w4a8_32p_mix_p128_cold
             node_size: 4
             test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cold.py
             test_type: 'perf'
-          # - name: kimi_k3_w4a8_32p_mix_p16_cold
-          #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p16_cold.py
-          #   test_type: 'perf'
-          # - name: kimi_k3_w4a8_32p_mix_p64_cold
-          #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cold.py
-          #   test_type: 'perf'
-          # - name: kimi_k3_w4a8_32p_mix_p64_cache90_l3
-          #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cache90_l3.py
-          #   test_type: 'perf'
-          # - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3
-          #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3.py
-          #   test_type: 'perf'
-          # - name: kimi_k3_w4a8_32p_mix_d16_hot
-          #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot.py
-          #   test_type: 'perf'
-          # - name: kimi_k3_w4a8_32p_mix_d64_hot
-          #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d64_hot.py
-          #   test_type: 'perf'
-          # - name: kimi_k3_w4a8_32p_mix_d128_hot
-          #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot.py
-          #   test_type: 'perf'
+          # Stage 1 (baseline): dev best-case profiles + deepep + Excel context-length;
+          # the two 90% rows run with the L3 Mooncake store enabled.
+          - name: kimi_k3_w4a8_32p_mix_p16_cold
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p16_cold.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_p64_cold
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cold.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_p64_cache90_l3
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cache90_l3.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_d16_hot
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_d64_hot
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d64_hot.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_d128_hot
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot.py
+            test_type: 'perf'
           # Original entries (restore before merging):
           # - name: deepseek_v4_pro_w4a8_16p_in128k_out1k_prefix90_20ms
           #   node_size: 2
