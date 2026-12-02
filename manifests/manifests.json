@@ -4,7 +4,7 @@
       "schema_version": 1,
       "image": "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.3.0-950-test",
       "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
-      "generated_at": "2026-12-02T03:49:07.200948+00:00",
+      "generated_at": "2026-12-02T07:37:09.728392+00:00",
       "build_args": {
         "BASE_IMAGE": "quay.io/ascend/cann:9.3.0-beta.1-950-ubuntu22.04-py3.12@sha256:25daf76d62010904cddc0db7d04e29096e7af314c477d8558cf8ab03a6beae88",
         "PYTORCH_VERSION": "2.13.0",
@@ -22,9 +22,9 @@
         "dir": "/sgl-workspace/sglang",
         "remote": "https://github.com/sgl-project/sglang.git",
         "branch": "",
-        "commit": "b68dbe20f1f55324d0c51e0d2560d941601a26fb",
-        "describe": "b68dbe2",
-        "commit_date": "2026-12-02T11:27:43+08:00"
+        "commit": "6985110496c23b7c2b4309596ec272ae40443e8a",
+        "describe": "6985110",
+        "commit_date": "2026-12-01T23:10:18-08:00"
       },
       "os": {
         "distro": "Ubuntu 22.04.5 LTS",
