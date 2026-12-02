@@ -2,6 +2,42 @@
   "manifests": [
     {
       "schema_version": 1,
+      "image": "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.3.0-950-test",
+      "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
+      "generated_at": "2026-12-02T03:49:07.200948+00:00",
+      "build_args": {
+        "BASE_IMAGE": "quay.io/ascend/cann:9.3.0-beta.1-950-ubuntu22.04-py3.12@sha256:25daf76d62010904cddc0db7d04e29096e7af314c477d8558cf8ab03a6beae88",
+        "PYTORCH_VERSION": "2.13.0",
+        "TORCHVISION_VERSION": "0.28.0",
+        "TORCH_NPU_VERSION": "2.13.0",
+        "TORCH_NPU_INDEX_URL": "https://ascend.devcloud.huaweicloud.com/pypi/simple/",
+        "PIP_INDEX_URL": "https://pypi.org/simple/",
+        "TRITON_AARCH64": "https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_34_aarch64.whl",
+        "TRITON_X86_64": "https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_34_x86_64.whl",
+        "SGLANG_REF": "main"
+      },
+      "git_clones": [],
+      "declared_pip_pins": [],
+      "sglang": {
+        "dir": "/sgl-workspace/sglang",
+        "remote": "https://github.com/sgl-project/sglang.git",
+        "branch": "",
+        "commit": "b68dbe20f1f55324d0c51e0d2560d941601a26fb",
+        "describe": "b68dbe2",
+        "commit_date": "2026-12-02T11:27:43+08:00"
+      },
+      "os": {
+        "distro": "Ubuntu 22.04.5 LTS",
+        "kernel": "6.8.0-1073-azure",
+        "arch": "aarch64"
+      },
+      "cann": {
+        "toolkit": "latest set_env.sh",
+        "version_files": ""
+      }
+    },
+    {
+      "schema_version": 1,
       "image": "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B062",
       "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
       "generated_at": "2026-12-01T11:10:47.544508+00:00",
