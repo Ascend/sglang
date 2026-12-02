@@ -109,6 +109,26 @@ else
     mkdir -p "${ascend_test_util_path}"
     mv "${ascend_test_util_path}" "${ascend_test_util_path}_bak"
     cp -r ${sglang_source_path}/python/sglang/test/ascend "${ascend_test_util_path}"
+
+    # TEMP (validation only): overlay the dev prefill-graph fixes (#1529 and
+    # #1542) onto the image, mirroring the single-node stage. B050 has a
+    # different _resolve_allgather_row_sizes, so fall back to its patch.
+    pushd /sgl-workspace/sglang >/dev/null
+    if ! grep -q "Every producer has its own fixed ABI width" \
+        python/sglang/srt/hardware_backend/npu/attention/dsv4_prefill_graph.py; then
+      patch_file="${sglang_source_path}/.github/patches/pr53732_product.diff"
+      if ! patch -p1 --forward --dry-run < "${patch_file}" >/dev/null 2>&1; then
+        patch_file="${sglang_source_path}/.github/patches/pr1529_product_b050.diff"
+      fi
+      echo "Applying prefill-graph patch: ${patch_file}"
+      patch -p1 --forward < "${patch_file}"
+    fi
+    if ! grep -q "prefill graph uses full queries" \
+        python/sglang/srt/layers/attention/dsa/dsa_npu_indexer.py; then
+      echo "Applying DSA query-layout patch (#1542)"
+      patch -p1 --forward < "${sglang_source_path}/.github/patches/pr1542_dsa_product.diff"
+    fi
+    popd >/dev/null
 fi
 
 # set environment of cann

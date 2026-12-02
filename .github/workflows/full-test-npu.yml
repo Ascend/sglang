@@ -1,8 +1,8 @@
 name: Full Test (NPU)
 
-# TEMP (validation only): GLM-5.3 A/B — prefill graph DISABLED, same B060 image
-# and same PD-mix/ascend_ops config as the 69.2% breakable run. Other jobs are
-# skipped for this focused accuracy check.
+# TEMP (validation only): full SR1/SR2/SR3 regression on B060 with the dev
+# prefill-graph fixes (#1529 + #1542) overlaid, including GLM-5.3 with the
+# prefill graph ON to verify the DSA query-layout fix.
 
 # TEMP (validation only): this branch rewrites full-test into the SR1/SR2/SR3
 # validation set. It is not intended to merge.
@@ -16,6 +16,7 @@ on:
       - "test/registered/npu/accuracy/deepseek_v4_flash/test_npu_deepseek_v4_flash_w8a8_8p_gpqa.py"
       - ".github/patches/pr53732_product.diff"
       - ".github/patches/pr1529_product_b050.diff"
+      - ".github/patches/pr1542_dsa_product.diff"
   workflow_dispatch:
     inputs:
       ref:
@@ -46,9 +47,9 @@ jobs:
           else
             echo "ref=${{ inputs.ref }}" >> $GITHUB_OUTPUT
           fi
-          # TEMP (validation only): B050 run (upstream main) to compare against
-          # the B060 results and correlate with driver/firmware versions.
-          echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B050" >> $GITHUB_OUTPUT
+          # TEMP (validation only): B060 (release/20261215 line) for the full
+          # regression with the #1529 + #1542 product patches overlaid.
+          echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060" >> $GITHUB_OUTPUT
           BRANCH_LABEL="${HEAD_REF}"
           BRANCH_LABEL="$(echo "${BRANCH_LABEL}" | tr -cd 'a-zA-Z0-9._/:' | tr '/:' '--')"
           CREATE_TIME="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
@@ -57,7 +58,6 @@ jobs:
   # SR1/SR2: DSV4-Flash A3 16P accuracy (prefill graph on).
   sr1-acc-16-npu-a3:
     name: sr1-acc-16-npu-a3
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -72,7 +72,9 @@ jobs:
     secrets: inherit
 
   # TEMP (validation only): duplicate acc16 job to sample a second 16-NPU node
-  # and correlate the result with driver/firmware.
+  # and correlate the result with driver/firmware. Disabled in this round: the
+  # stage concurrency group is keyed by test_suite, so a same-suite duplicate
+  # would cancel the primary acc16 job.
   sr1-acc-16-npu-a3-repeat:
     name: sr1-acc-16-npu-a3-repeat
     if: ${{ false }}
@@ -92,7 +94,6 @@ jobs:
   # SR1: pure-prefill benchmark, 8P (TP8/DP8 -> 1024 token/rank).
   sr1-perf-8-npu-a3:
     name: sr1-perf-8-npu-a3
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -109,7 +110,6 @@ jobs:
   # SR1: pure-prefill benchmark, 16P (TP16/DP16 -> 512 token/rank).
   sr1-perf-16-npu-a3:
     name: sr1-perf-16-npu-a3
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -126,7 +126,6 @@ jobs:
   # SR2: Qwen3-8B non-spec decode + Qwen3-8B-W8A8 modelslim (FIA V2).
   sr2-acc-2-npu-a3:
     name: sr2-acc-2-npu-a3
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -143,7 +142,6 @@ jobs:
   # SR3: Qwen3-8B EAGLE3 with decode graph enabled (validation branch only).
   sr3-eagle-2-npu-a3:
     name: sr3-eagle-2-npu-a3
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -160,7 +158,6 @@ jobs:
   # SR3: MiMo-V2.5 MultiLayer manual case (runs only if the weight is cached).
   sr3-mimo-8-npu-a3:
     name: sr3-mimo-8-npu-a3
-    if: ${{ false }}
     needs: [set-image-config]
     runs-on: linux-aarch64-a3-8
     container:
@@ -232,16 +229,17 @@ jobs:
         run: |
           python -u test/manual/ascend/llm_models/test_npu_mimo_v2_5_w8a8.py
 
-  # TEMP (validation only): GLM-5.3 PD-mix accuracy A/B with the prefill graph
-  # DISABLED, same B060 image and same ascend_ops/decode config as PR3's 69.2% run.
-  temp-glm53-disabled-mix-a3:
-    name: temp-glm53-disabled-mix-a3
+  # TEMP (validation only): GLM-5.3 PD-mix accuracy with the prefill graph ON.
+  # #1529 + #1542 are overlaid onto the B060 image by run_npu_testcase.sh; this
+  # rerun checks that the DSA query-layout fix restores the 69.2% breakable run.
+  temp-glm53-graph-mix-a3:
+    name: temp-glm53-graph-mix-a3
     needs: [set-image-config]
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       runner: linux-amd64-cpu-4
       test_type: accuracy
-      test_config_name: temp-glm53-disabled-mix-a3
+      test_config_name: temp-glm53-graph-mix-a3
       node_size: 2
       test_case: test/registered/npu/accuracy/glm5_3/test_npu_glm_5_3_w8a8_16p_gpqa.py
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
