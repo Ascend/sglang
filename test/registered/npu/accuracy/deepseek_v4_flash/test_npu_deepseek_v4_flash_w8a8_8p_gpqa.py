@@ -73,7 +73,7 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--watchdog-timeout",
     9000,
     "--mem-fraction-static",
-    0.55,
+    0.59,
     "--prefill-max-requests",
     192,
     "--max-prefill-tokens",
