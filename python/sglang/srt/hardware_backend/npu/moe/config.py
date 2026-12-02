@@ -49,11 +49,6 @@ class AscendOpsConfig:
                 f"expected one of {self.DECODE_CHOICES}"
             )
 
-        if not isinstance(self.ll_dispatch_alg, str) or not isinstance(
-            self.ll_combine_alg, str
-        ):
-            raise ValueError("ll_dispatch_alg and ll_combine_alg must be strings")
-
     @property
     def uses_fused_op(self) -> bool:
         return "fused_op" in (self.prefill, self.decode)
@@ -122,6 +117,14 @@ def _validate_dspark_mega_moe_geometry(
     view: Any, target_modes: AscendOpsConfig, draft_modes: AscendOpsConfig
 ) -> None:
     """Bundled DeepSeek V4 MoE stages share the target's EP group."""
+    prefill_only = (
+        view.disaggregation_mode == "prefill" and not view.enable_pd_role_switch
+    )
+    if prefill_only and (
+        target_modes.prefill != "fused_op" or draft_modes.prefill != "fused_op"
+    ):
+        return
+
     from sglang.srt.arg_groups.model_override_base import model_config_of
     from sglang.srt.speculative.dspark_components.dspark_config import (
         checkpoint_bundles_dspark_draft,
@@ -152,7 +155,7 @@ def _validate_dspark_mega_moe_geometry(
     )
     if draft_modes.prefill == "fused_op":
         overrides["prefill"] = "alltoallv"
-    if draft_modes.decode == "fused_op":
+    if not prefill_only and draft_modes.decode == "fused_op":
         overrides["decode"] = "low_latency"
     raise ValueError(
         "AscendOps MegaMoE uses one symmetric buffer per EP group. "

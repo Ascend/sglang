@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from functools import cache
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -24,7 +23,6 @@ class _BufferRegistration(NamedTuple):
     capacity: int
 
 
-@cache
 def _mega_moe_ops():
     """Resolve (mega_moe, get_symm_buffer_for_mega_moe).
 
