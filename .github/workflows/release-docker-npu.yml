@@ -44,7 +44,7 @@ jobs:
 
       - name: Generate full image tag
         run: |
-          echo "FULL_TAG=cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}-${{ matrix.platform }}" >> $GITHUB_ENV
+          echo "FULL_TAG=cann9.3.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}-${{ matrix.platform }}" >> $GITHUB_ENV
 
       - name: Docker meta
         id: meta
@@ -77,7 +77,7 @@ jobs:
           # 代价是构建阶段从「秒级」回到约 8~9 分钟（base 镜像约 100s + apt 约 120s + 各 pip 安装）。
           build-args: |
             SGLANG_KERNEL_NPU_TAG=2026.11.0.post18
-            CANN_VERSION=9.2.0
+            CANN_VERSION=9.3.0
             DEVICE_TYPE=${{ matrix.device_type }}
 
   merge:
@@ -101,7 +101,7 @@ jobs:
 
       - name: Create multi-arch manifest
         env:
-          IMAGE: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
+          IMAGE: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.3.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
         run: |
           docker buildx imagetools create \
             -t "${IMAGE}" \
@@ -127,12 +127,12 @@ jobs:
           - device_type: a3
           - device_type: 950
     with:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.3.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       # 与 build job 用同一份合并后的 Dockerfile
       dockerfile: docker/npu_cann9.2.0.Dockerfile
       build_args: |
         SGLANG_KERNEL_NPU_TAG=2026.11.0.post18
-        CANN_VERSION=9.2.0
+        CANN_VERSION=9.3.0
         DEVICE_TYPE=${{ matrix.device_type }}
-      artifact_name: image-manifest-cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
+      artifact_name: image-manifest-cann9.3.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       deploy_pages: 'true'
