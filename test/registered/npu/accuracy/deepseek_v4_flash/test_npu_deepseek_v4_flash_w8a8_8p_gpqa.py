@@ -14,7 +14,9 @@ from sglang.test.test_utils import DEFAULT_URL_FOR_TEST
 from sglang.utils import wait_for_server
 
 register_npu_ci(
-    est_time=3600,
+    # TEMP (validation only): 7200 gives run_suite a 10800 s per-case timeout,
+    # so long-tail GPQA generations can finish on the reduced-memory config.
+    est_time=7200,
     suite="sr1-acc-16-npu-a3",
     nightly=True,
 )
