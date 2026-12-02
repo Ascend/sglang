@@ -1,4 +1,8 @@
-FROM quay.io/ascend/cann:9.3.0-beta.1-950-ubuntu22.04-py3.12@sha256:25daf76d62010904cddc0db7d04e29096e7af314c477d8558cf8ab03a6beae88
+# syntax=docker/dockerfile:1.7
+
+# The workflow supplies the verified 950 base image per architecture.
+ARG BASE_IMAGE=quay.io/ascend/cann:9.3.0-beta.1-950-ubuntu22.04-py3.12@sha256:25daf76d62010904cddc0db7d04e29096e7af314c477d8558cf8ab03a6beae88
+FROM ${BASE_IMAGE}
 
 ARG TARGETARCH
 
@@ -12,7 +16,6 @@ ARG PIP_INDEX_URL=https://pypi.org/simple/
 ARG TRITON_AARCH64=https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_34_aarch64.whl
 ARG TRITON_X86_64=https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_34_x86_64.whl
 
-# Pinned to sgl-project/sglang main on 2026-12-02.
 ARG SGLANG_REF=main
 
 WORKDIR /workspace
@@ -145,7 +148,8 @@ RUN set -eux; \
     python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
         "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_${MOONCAKE_ARCH}.whl"
 
-# Fetch the pinned SGLang commit with a shallow clone.
+# Fetch SGLang with a shallow clone and keep .git so the manifest can record
+# the exact commit.
 RUN set -eux; \
     mkdir -p /sgl-workspace/sglang; \
     cd /sgl-workspace/sglang; \
@@ -157,8 +161,7 @@ RUN set -eux; \
     test -f pyproject_npu.toml; \
     mv pyproject.toml pyproject.toml.orig; \
     mv pyproject_npu.toml pyproject.toml; \
-    python3 -m pip install --no-cache-dir -v -e ".[all_npu]"; \
-    rm -rf /sgl-workspace/sglang/.git
+    python3 -m pip install --no-cache-dir -v -e ".[all_npu]"
 
 # Keep the CANN path supplied by the base image. The versioned directory is
 # /usr/local/Ascend/cann-9.3.0-beta.1, not /usr/local/Ascend/cann-9.3.0.
@@ -202,9 +205,12 @@ RUN set -eux; \
     ldconfig; \
     ldconfig -p | grep libmmpa.so
 
-# Fail the build early on Python ABI or package incompatibilities.
-RUN python3 -c 'import sys, torch, torch_npu, triton, tilelang; assert sys.version_info[:2] == (3, 12); assert torch.__version__.split("+")[0] == "2.13.0"; print("python", sys.version.split()[0]); print("torch", torch.__version__); print("torch_npu", torch_npu.__version__); print("triton", triton.__version__); print("tilelang", getattr(tilelang, "__version__", "unknown"))'
+# The build host does not necessarily expose the Ascend driver. Disable the
+# backend auto-load only for this package/ABI smoke test; runtime keeps the
+# normal auto-load behavior.
+RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c 'import importlib.metadata as metadata; import sys, torch, triton, tilelang; assert sys.version_info[:2] == (3, 12); assert torch.__version__.split("+")[0] == "2.13.0"; print("python", sys.version.split()[0]); print("torch", torch.__version__); print("torch_npu", metadata.version("torch_npu")); print("triton", triton.__version__); print("tilelang", getattr(tilelang, "__version__", "unknown"))'
 
-RUN python3 -c 'import sglang; print("sglang import: ok")'
+RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c 'import sglang; print("sglang import: ok")'
 
 CMD ["/bin/bash"]
+
