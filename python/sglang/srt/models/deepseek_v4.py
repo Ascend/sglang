@@ -62,6 +62,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
     rope_cos_sin,
 )
 from sglang.srt.hardware_backend.npu.utils import (
+    is_npu_arch35,
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
@@ -524,9 +525,25 @@ def _apply_wo_a_bf16_matmul(
     fast_path: bool = False,
     fp8_grid: bool = False,
     emit_fp8: bool = False,
+    npu_transpose_bmm: bool = False,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
-    # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
-    # on the exact validated TP4 shapes and write token-major output directly.
+    # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R].
+    if (
+        npu_transpose_bmm
+        and is_target_verify
+        and 32 <= o.shape[0] <= 132
+        and o.shape[1:] == (8, 4096)
+        and wo_a.shape == (8, 1024, 4096)
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        and o.is_contiguous()
+        and wo_a.is_contiguous()
+    ):
+        # Keep the checkpoint weight order and write token-major rows for wo_b.
+        # Larger Verify graphs can pick a slower CANN tiling.
+        return torch_npu.npu_transpose_batchmatmul(
+            o, wo_a, perm_x1=(1, 0, 2), perm_x2=(0, 2, 1), perm_y=(1, 0, 2)
+        )
+
     global _wo_a_aiter_batched_gemm_disabled
     # the gfx950 routes, like the CUDA ones, are V4.1's (fast_path); DSv4 keeps the
     # aiter batched GEMM / einsum below
@@ -1243,8 +1260,6 @@ class MqaAttentionBase(nn.Module):
             return self.n_local_heads
 
         if _is_npu and self.is_dsv41:
-            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
             # A3 BF16 SMLA accepts the per-rank width (e.g. TP16/DP8: 32).
             # The A5 mixed-quant kernel retains its existing 64-head padding.
             if not is_npu_arch35():
@@ -1481,6 +1496,17 @@ class MQALayer(MqaAttentionBase):
             self.alt_streams_indexer = None
 
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
+        self._npu_wo_a_transpose_bmm = (
+            _is_npu
+            and self.is_dsv41
+            and self.attn_tp_size == 1
+            and envs.SGLANG_NPU_DSV41_BF16_WO_A_TRANSPOSE_BMM.get()
+            and is_npu_arch35()
+        )
+        if self._npu_wo_a_transpose_bmm:
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            self._npu_wo_a_transpose_bmm = not is_batch_invariant_mode_enabled()
 
         self.compressor = None
         self.indexer = None
@@ -3195,6 +3221,7 @@ class MQALayer(MqaAttentionBase):
                             fp8_grid=_is_hip and _hip.wo_a_emits_fp8_grid(self),
                             emit_fp8=_is_hip
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
+                            npu_transpose_bmm=self._npu_wo_a_transpose_bmm,
                         )
                 else:
                     o = _apply_gguf_grouped_wo_a(
