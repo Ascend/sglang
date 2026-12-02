@@ -34,7 +34,7 @@ RUN python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version;
 RUN python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel \
     && python3 -m pip config set global.index-url "${PIP_INDEX_URL}"
 
-# Ubuntu 22.04 does not ship GCC 15. Install it from the Ubuntu Toolchain PPA,
+# Ubuntu 22.04 does not ship GCC 13. Install it from the Ubuntu Toolchain PPA,
 # then select it explicitly for C/C++ builds.
 RUN set -eux; \
     apt-get update; \
@@ -50,8 +50,8 @@ RUN set -eux; \
         clang \
         cmake \
         curl \
-        g++-15 \
-        gcc-15 \
+        g++-13 \
+        gcc-13 \
         git \
         git-lfs \
         libasio-dev \
@@ -86,24 +86,24 @@ RUN set -eux; \
         vim \
         wget \
         zlib1g-dev; \
-    update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-15 150; \
-    update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-15 150; \
-    update-alternatives --install /usr/bin/cpp cpp /usr/bin/cpp-15 150; \
+    update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 130; \
+    update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 130; \
+    update-alternatives --install /usr/bin/cpp cpp /usr/bin/cpp-13 130; \
     locale-gen en_US.UTF-8; \
     update-ca-certificates; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*
 
-ENV CC=/usr/bin/gcc-15 \
-    CXX=/usr/bin/g++-15 \
-    HOST_CC=/usr/bin/gcc-15 \
-    HOST_CXX=/usr/bin/g++-15 \
-    CUDAHOSTCXX=/usr/bin/g++-15
+ENV CC=/usr/bin/gcc-13 \
+    CXX=/usr/bin/g++-13 \
+    HOST_CC=/usr/bin/gcc-13 \
+    HOST_CXX=/usr/bin/g++-13 \
+    CUDAHOSTCXX=/usr/bin/g++-13
 
 RUN set -eux; \
     gcc --version | head -n 1; \
     g++ --version | head -n 1; \
-    test "$(gcc -dumpversion | cut -d. -f1)" -ge 14
+    test "$(gcc -dumpversion | cut -d. -f1)" -eq 13
 
 RUN git lfs install --system
 
@@ -213,4 +213,3 @@ RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c 'import importlib.metadata as met
 RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c 'import sglang; print("sglang import: ok")'
 
 CMD ["/bin/bash"]
-
