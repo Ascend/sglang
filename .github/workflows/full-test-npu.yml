@@ -1,8 +1,8 @@
 name: Full Test (NPU)
 
-# TEMP (validation only): full SR1/SR2/SR3 regression on B060 with the dev
-# prefill-graph fixes (#1529 + #1542) overlaid, including GLM-5.3 with the
-# prefill graph ON to verify the DSA query-layout fix.
+# TEMP (validation only): GLM-5.3 graph rerun after fixing the multi-node
+# shared-disk copy (dotfiles). The previous full run already covered SR1/SR2/
+# SR3; this run keeps only the GLM job.
 
 # TEMP (validation only): this branch rewrites full-test into the SR1/SR2/SR3
 # validation set. It is not intended to merge.
@@ -58,6 +58,7 @@ jobs:
   # SR1/SR2: DSV4-Flash A3 16P accuracy (prefill graph on).
   sr1-acc-16-npu-a3:
     name: sr1-acc-16-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -94,6 +95,7 @@ jobs:
   # SR1: pure-prefill benchmark, 8P (TP8/DP8 -> 1024 token/rank).
   sr1-perf-8-npu-a3:
     name: sr1-perf-8-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -110,6 +112,7 @@ jobs:
   # SR1: pure-prefill benchmark, 16P (TP16/DP16 -> 512 token/rank).
   sr1-perf-16-npu-a3:
     name: sr1-perf-16-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -126,6 +129,7 @@ jobs:
   # SR2: Qwen3-8B non-spec decode + Qwen3-8B-W8A8 modelslim (FIA V2).
   sr2-acc-2-npu-a3:
     name: sr2-acc-2-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -142,6 +146,7 @@ jobs:
   # SR3: Qwen3-8B EAGLE3 with decode graph enabled (validation branch only).
   sr3-eagle-2-npu-a3:
     name: sr3-eagle-2-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -158,6 +163,7 @@ jobs:
   # SR3: MiMo-V2.5 MultiLayer manual case (runs only if the weight is cached).
   sr3-mimo-8-npu-a3:
     name: sr3-mimo-8-npu-a3
+    if: ${{ false }}
     needs: [set-image-config]
     runs-on: linux-aarch64-a3-8
     container:

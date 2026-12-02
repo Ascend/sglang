@@ -107,6 +107,9 @@ jobs:
           rm -rf ${target_path}
           mkdir -p ${target_path}
           cp -r ${current_path}/* ${target_path}/
+          # `*` omits dotfiles; the prefill-graph overlay patches live under
+          # .github/patches and must be visible to the pods at /root/sglang.
+          cp -r ${current_path}/.github ${target_path}/
 
       - name: Clear resources
         run: |
