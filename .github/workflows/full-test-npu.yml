@@ -1,8 +1,8 @@
 name: Full Test (NPU)
 
-# TEMP (validation only): GLM-5.3 graph rerun after fixing the multi-node
-# shared-disk copy (dotfiles). The previous full run already covered SR1/SR2/
-# SR3; this run keeps only the GLM job.
+# TEMP (validation only): acc16 rerun with lower memory pressure
+# (mem-fraction 0.55, single 128 prefill bucket) to confirm the OOM is a
+# headroom issue. Only the SR1 acc16 job is enabled.
 
 # TEMP (validation only): this branch rewrites full-test into the SR1/SR2/SR3
 # validation set. It is not intended to merge.
@@ -58,7 +58,6 @@ jobs:
   # SR1/SR2: DSV4-Flash A3 16P accuracy (prefill graph on).
   sr1-acc-16-npu-a3:
     name: sr1-acc-16-npu-a3
-    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -240,6 +239,7 @@ jobs:
   # rerun checks that the DSA query-layout fix restores the 69.2% breakable run.
   temp-glm53-graph-mix-a3:
     name: temp-glm53-graph-mix-a3
+    if: ${{ false }}
     needs: [set-image-config]
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
