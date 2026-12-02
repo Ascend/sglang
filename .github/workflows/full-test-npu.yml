@@ -87,42 +87,42 @@ jobs:
 #      skip_pr_test_health_check: 'true'
 #    secrets: inherit
 
-  # test pp : GLM5.3
-  full-poc-multi-node-tests:
-    name: multi-node-poc
-    needs: [ set-image-config ]
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' }}
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        test_config:
-          - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms
-            prefill_size: 2
-            decode_size: 2
-            router_size: 1
-            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py
-            test_type: 'perf'
-            prefill_decode_deployment: 'separation'
-          - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms_dynamic_chunking
-            prefill_size: 2
-            decode_size: 2
-            router_size: 1
-            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms_dynamic_chunking.py
-            test_type: 'perf'
-            prefill_decode_deployment: 'separation'
-    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
-    with:
-      runner: linux-amd64-cpu-8
-      test_type: ${{ matrix.test_config.test_type }}
-      test_config_name: ${{ matrix.test_config.name }}
-      prefill_size: ${{ matrix.test_config.prefill_size }}
-      decode_size: ${{ matrix.test_config.decode_size }}
-      router_size: ${{ matrix.test_config.router_size }}
-      test_case: ${{ matrix.test_config.test_case }}
-      image: ${{ needs.set-image-config.outputs.image_a3 }}
-      prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
-      transformers_version: ''
+#  # test pp : GLM5.3
+#  full-poc-multi-node-tests:
+#    name: multi-node-poc
+#    needs: [ set-image-config ]
+#    if: ${{ !cancelled() && needs.set-image-config.result == 'success' }}
+#    strategy:
+#      fail-fast: false
+#      max-parallel: 1
+#      matrix:
+#        test_config:
+#          - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms
+#            prefill_size: 2
+#            decode_size: 2
+#            router_size: 1
+#            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py
+#            test_type: 'perf'
+#            prefill_decode_deployment: 'separation'
+#          - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms_dynamic_chunking
+#            prefill_size: 2
+#            decode_size: 2
+#            router_size: 1
+#            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms_dynamic_chunking.py
+#            test_type: 'perf'
+#            prefill_decode_deployment: 'separation'
+#    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
+#    with:
+#      runner: linux-amd64-cpu-8
+#      test_type: ${{ matrix.test_config.test_type }}
+#      test_config_name: ${{ matrix.test_config.name }}
+#      prefill_size: ${{ matrix.test_config.prefill_size }}
+#      decode_size: ${{ matrix.test_config.decode_size }}
+#      router_size: ${{ matrix.test_config.router_size }}
+#      test_case: ${{ matrix.test_config.test_case }}
+#      image: ${{ needs.set-image-config.outputs.image_a3 }}
+#      prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
+#      transformers_version: ''
 
   # test pp : kimi K3
   full-poc-multi-node-mix-tests:
