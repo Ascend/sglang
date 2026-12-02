@@ -115,4 +115,3 @@ jobs:
       artifact_name: image-manifest-cann9.3.0-950-${{ inputs.tag_suffix || 'nightly' }}
       deploy_pages: "true"
 
-      deploy_pages: 'true'
