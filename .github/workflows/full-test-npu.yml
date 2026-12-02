@@ -397,6 +397,48 @@ jobs:
             node_size: 4
             test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot.py
             test_type: 'perf'
+          # ---- Stage 2 / 3 variants (thin files: same scenario + protocol, one switch each).
+          # Enable a line by removing the leading "# ". Each is one more serial job (~20-40 min).
+          # ascend_ops MoE backend (all 8 scenarios):
+          # - name: kimi_k3_w4a8_32p_mix_p128_cold_ascendops
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cold_ascendops.py
+          #   test_type: 'perf'
+          # - name: kimi_k3_w4a8_32p_mix_d16_hot_ascendops
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot_ascendops.py
+          #   test_type: 'perf'
+          # - name: kimi_k3_w4a8_32p_mix_d128_hot_ascendops
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot_ascendops.py
+          #   test_type: 'perf'
+          # L3 Mooncake store on for the decode scenarios (K3 standard-deployment comparison):
+          # - name: kimi_k3_w4a8_32p_mix_d16_hot_l3
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot_l3.py
+          #   test_type: 'perf'
+          # - name: kimi_k3_w4a8_32p_mix_d128_hot_l3
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot_l3.py
+          #   test_type: 'perf'
+          # L3 off for the 90% scenarios (= the dev's original profile):
+          # - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3off
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3_l3off.py
+          #   test_type: 'perf'
+          # dev context-length (135168 / 69632) instead of the exit-sheet values:
+          # - name: kimi_k3_w4a8_32p_mix_p128_cold_devctx
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cold_devctx.py
+          #   test_type: 'perf'
+          # - name: kimi_k3_w4a8_32p_mix_d16_hot_devctx
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot_devctx.py
+          #   test_type: 'perf'
+          # - name: kimi_k3_w4a8_32p_mix_d128_hot_devctx
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot_devctx.py
+          #   test_type: 'perf'
           # Original entries (restore before merging):
           # - name: deepseek_v4_pro_w4a8_16p_in128k_out1k_prefix90_20ms
           #   node_size: 2
