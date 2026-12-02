@@ -483,12 +483,13 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
         summary.update(
             name=name, started_epoch=started, ended_epoch=ended,
             cached_tokens=result.get("cached_tokens"),
-            errors=[str(e)[:200] for e in (result.get("errors") or [])][:5],
+            errors=[str(e)[:200] for e in (result.get("errors") or []) if str(e).strip()][:5],
         )
         logger.info("[k3-exit] %s: %s", name, json.dumps({k: v for k, v in summary.items() if k != "cached_tokens"}, default=str))
+        # bench_serving appends "" for every successful request; only non-empty strings are errors
         if (
             summary["completed"] != len(rows)
-            or result.get("errors")
+            or summary["errors"]
             or result.get("input_lens") != [r.prompt_len for r in rows]
             or result.get("output_lens") != [r.output_len for r in rows]
         ):
