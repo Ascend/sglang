@@ -13,7 +13,8 @@ Server profiles are the dev team's measured-best launch configurations
 The benchmark is the dev-style protocol over the official sglang datasets: every
 request is pinned to one attention-DP rank (``routed_dp_rank``), prefixes are primed
 per DP with one-token requests, rounds repeat until two consecutive rounds are within
-10 %, then N formal rounds are measured and the SLO must hold on every one of them.
+10 %, then N formal rounds are measured and the latency SLO has to hold on the median
+formal round (2 of 3; one noisy round does not fail the case).
 """
 
 import asyncio
@@ -22,6 +23,7 @@ import json
 import logging
 import os
 import random
+import statistics
 import sys
 import time
 import urllib.request
@@ -595,7 +597,10 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
         formal_rounds=3,
         seed=42,
     ):
-        """Dev-style protocol; returns metrics for assert_metrics (SLO on every formal round).
+        """Dev-style protocol; returns metrics for assert_metrics.
+
+        The latency figures are the median formal round, i.e. the latency SLO passes when at least
+        2 of the 3 formal rounds satisfy it; ``worst_ttft`` / ``worst_tpot`` are reported alongside.
 
         cache_pct=0  : cold prefill. Official RandomDataset over ShareGPT; flush + formal each
                        round (the service runs --disable-radix-cache).
@@ -704,11 +709,20 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
             self._check_cache(r, expected_prefix, granularity, cache_pct, input_len)
             rounds.append(r)
         total_in = sum(r["total_input_tokens"] or 0 for r in rounds)
+
+        def med(key):
+            return statistics.median(float(r[key]) for r in rounds)
+
         metrics = {
-            # Strict: the worst formal round has to satisfy the SLO.
-            "mean_ttft": max(r["mean_ttft_ms"] for r in rounds),
-            "mean_tpot": max(r["mean_tpot_ms"] for r in rounds) if output_len > 1 else None,
-            "mean_e2e_latency": max(r["mean_e2e_latency_ms"] for r in rounds),
+            # Latency SLOs are judged on the median formal round: with 3 rounds that passes exactly when
+            # at least 2 of 3 rounds do (user decision 2026-12-03: one noisy round must not fail the case;
+            # run 46848335700 p64_cache90_l3 = 5171 / 6378 / 5066 ms against a 6 s gate). The worst round
+            # is still reported below.
+            "mean_ttft": med("mean_ttft_ms"),
+            "mean_tpot": med("mean_tpot_ms") if output_len > 1 else None,
+            "mean_e2e_latency": med("mean_e2e_latency_ms"),
+            "worst_ttft": max(r["mean_ttft_ms"] for r in rounds),
+            "worst_tpot": max(r["mean_tpot_ms"] for r in rounds) if output_len > 1 else None,
             "total_tps": sum(r["output_throughput"] for r in rounds) / len(rounds),
             "request_throughput": sum(r["request_throughput"] for r in rounds) / len(rounds),
             "input_tps": sum(r["input_throughput"] for r in rounds) / len(rounds),
