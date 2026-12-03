@@ -362,28 +362,15 @@ jobs:
         test_config:
           # TEMPORARY (validation PR): Kimi-K3 exit scenarios (Excel "A3" rows 2-7/9/11),
           # one matrix entry per scenario so a failure does not block the others.
-          # (and restore the original entries) before merging.
-          - name: kimi_k3_w4a8_32p_mix_p128_cold
-            node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cold.py
-            test_type: 'perf'
-          # Stage 1 (baseline): dev best-case profiles + deepep + Excel context-length;
-          # the two 90% rows run with the L3 Mooncake store enabled.
+          # Round 2 (2026-12-03): the 4 jobs that failed for harness/startup reasons in run
+          # 46848335700 (p16_cold transient peer crash; d16/d64/d128 DP-routing bug, fixed), plus the
+          # 90% rows: p64_cache90_l3 under the median-round SLO, and p128_cache90_l3 with its L3-off /
+          # dev-context-length variants to attribute the 10 s TTFT gap. p64_cold and p128_cold already
+          # passed (runs 46848335700 / 46806364161) and stay commented. Restore the original entries
+          # before merging.
           - name: kimi_k3_w4a8_32p_mix_p16_cold
             node_size: 4
             test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p16_cold.py
-            test_type: 'perf'
-          - name: kimi_k3_w4a8_32p_mix_p64_cold
-            node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cold.py
-            test_type: 'perf'
-          - name: kimi_k3_w4a8_32p_mix_p64_cache90_l3
-            node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cache90_l3.py
-            test_type: 'perf'
-          - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3
-            node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3.py
             test_type: 'perf'
           - name: kimi_k3_w4a8_32p_mix_d16_hot
             node_size: 4
@@ -397,6 +384,34 @@ jobs:
             node_size: 4
             test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot.py
             test_type: 'perf'
+          # Stage 1 (baseline): dev best-case profiles + deepep + Excel context-length;
+          # the two 90% rows run with the L3 Mooncake store enabled.
+          - name: kimi_k3_w4a8_32p_mix_p64_cache90_l3
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cache90_l3.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3.py
+            test_type: 'perf'
+          # p128_cache90 attribution pair: same job with L3 off, and with the dev context-length.
+          - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3_l3off
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3_l3off.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3_devctx
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3_devctx.py
+            test_type: 'perf'
+          # ---- Passed in round 1 (re-enable only for regression):
+          # - name: kimi_k3_w4a8_32p_mix_p128_cold
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cold.py
+          #   test_type: 'perf'
+          # - name: kimi_k3_w4a8_32p_mix_p64_cold
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cold.py
+          #   test_type: 'perf'
           # ---- Stage 2 / 3 variants (thin files: same scenario + protocol, one switch each).
           # Enable a line by removing the leading "# ". Each is one more serial job (~20-40 min).
           # ascend_ops MoE backend (all 8 scenarios):
@@ -421,10 +436,10 @@ jobs:
           #   node_size: 4
           #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot_l3.py
           #   test_type: 'perf'
-          # L3 off for the 90% scenarios (= the dev's original profile):
-          # - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3off
+          # L3 off for the other 90% row:
+          # - name: kimi_k3_w4a8_32p_mix_p64_cache90_l3_l3off
           #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3_l3off.py
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cache90_l3_l3off.py
           #   test_type: 'perf'
           # dev context-length (135168 / 69632) instead of the exit-sheet values:
           # - name: kimi_k3_w4a8_32p_mix_p128_cold_devctx
