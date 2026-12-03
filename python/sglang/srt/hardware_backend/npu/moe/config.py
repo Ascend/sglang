@@ -8,6 +8,7 @@ import logging
 from dataclasses import dataclass, fields, replace
 from typing import Any, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_disagg, get_flags, get_platform, get_spec
 
 logger = logging.getLogger(__name__)
@@ -227,9 +228,15 @@ def _validate_deepgemm_prefill(view: Any) -> None:
 
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
-    architectures = model_config_of(view).hf_config.architectures
+    model = model_config_of(view)
+    architectures = model.hf_config.architectures
     if not architectures or "DeepseekV4ForCausalLM" not in architectures:
         raise ValueError("AscendOps DeepGEMM Prefill requires a DeepSeek V4 model")
+    if not model.is_fp4_experts or envs.SGLANG_DSV4_FP4_DEQUANT.get():
+        raise ValueError(
+            "AscendOps DeepGEMM Prefill requires packed MXFP4 routed experts. "
+            "Use an MXFP4 checkpoint and leave SGLANG_DSV4_FP4_DEQUANT disabled."
+        )
 
 
 def resolve_ascend_ops_speculative_draft(view: Any) -> dict:

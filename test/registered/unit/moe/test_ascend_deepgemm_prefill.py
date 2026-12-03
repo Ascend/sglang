@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks for the DeepGEMM-Ascend provider boundary."""
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe import deepgemm_prefill
 from sglang.srt.hardware_backend.npu.moe.config import (
     AscendOpsConfig,
@@ -55,6 +57,48 @@ class TestDeepGemmPrefill(unittest.TestCase):
                         disaggregation_mode=mode, enable_pd_role_switch=switchable
                     )
                 )
+
+    def test_requires_packed_mxfp4_experts_at_startup(self):
+        view = SimpleNamespace(
+            disaggregation_mode="prefill",
+            enable_pd_role_switch=False,
+            speculative_algorithm=None,
+            disable_prefill_cuda_graph=True,
+            disable_overlap_schedule=True,
+            enable_single_batch_overlap=False,
+            enable_two_batch_overlap=False,
+            enable_eplb=False,
+            ep_dispatch_algorithm="static",
+            enable_deterministic_inference=False,
+            enable_memory_saver=False,
+            weight_cache_mode="off",
+            nnodes=1,
+            pp_size=1,
+            attn_cp_size=1,
+            tp_size=8,
+            attn_dp_size=8,
+            ep_size=8,
+        )
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+            is_fp4_experts=True,
+        )
+        # Only the checkpoint metadata is needed for this CPU test.
+        model_overrides = SimpleNamespace(model_config_of=lambda _view: model)
+        with patch.dict(
+            sys.modules, {"sglang.srt.arg_groups.model_override_base": model_overrides}
+        ):
+            with envs.SGLANG_DSV4_FP4_DEQUANT.override(False):
+                _validate_deepgemm_prefill(view)
+                model.is_fp4_experts = False
+                with self.assertRaisesRegex(ValueError, "packed MXFP4 routed experts"):
+                    _validate_deepgemm_prefill(view)
+            model.is_fp4_experts = True
+            with (
+                envs.SGLANG_DSV4_FP4_DEQUANT.override(True),
+                self.assertRaisesRegex(ValueError, "SGLANG_DSV4_FP4_DEQUANT"),
+            ):
+                _validate_deepgemm_prefill(view)
 
     def test_packs_checkpoint_bytes_and_keeps_parameter_ownership(self):
         layer = _checkpoint_layer()
