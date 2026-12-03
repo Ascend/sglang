@@ -17,6 +17,7 @@ per DP with one-token requests, rounds repeat until two consecutive rounds are w
 """
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -27,7 +28,10 @@ import urllib.request
 
 import sglang.benchmark.serving as serving
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
+    CONFIGMAP_NAME,
+    NAMESPACE,
     NIC_NAME,
+    get_k8s_api,
     get_mooncake_master_server_address,
 )
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
@@ -383,7 +387,52 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
             "node_envs": envs,
         }
         logger.info("K3 exit other_args: %s", " ".join(str(a) for a in other_args))
-        super().setUpClass()
+        try:
+            super().setUpClass()
+        except Exception:
+            # The CI job log only tails node-0; when another rank dies first (p16_cold in run
+            # 46848335700: "Connection closed by peer") the cause is only in the peer pods' logs.
+            cls.dump_peer_logs()
+            raise
+
+    # --------------------------------------------------------------- diagnostics
+    _PEER_LOG_KEYS = (
+        "Scheduler hit an exception", "Traceback", "Error:", "ERROR", "Exception", "exited with code",
+        "Load weight end", "Load weight begin", "watchdog timeout", "Connection closed by peer",
+        "out of memory", "Killed", "Segmentation", "fired up", "Uvicorn running",
+    )
+
+    @classmethod
+    def dump_peer_logs(cls, tail_lines=4000, max_lines=120):
+        """Print the error-relevant tail of every non-master pod into the CI log (best effort)."""
+        try:
+            api = get_k8s_api()
+            configmap = api.read_namespaced_config_map(CONFIGMAP_NAME, NAMESPACE)
+        except Exception as e:
+            logger.warning("cannot read configmap %s/%s for peer logs: %s", NAMESPACE, CONFIGMAP_NAME, e)
+            return
+        for pod_name in sorted(configmap.data or {}):
+            if "sglang-node-" not in pod_name or pod_name.endswith("sglang-node-0"):
+                continue  # node-0 is already tailed into the job log by the framework
+            try:
+                text = api.read_namespaced_pod_log(
+                    name=pod_name, namespace=NAMESPACE, tail_lines=tail_lines
+                )
+            except Exception as e:
+                logger.warning("cannot read log of pod %s: %s", pod_name, e)
+                continue
+            lines = text.splitlines()
+            keep, held = [], 0
+            for line in lines:
+                if any(key in line for key in cls._PEER_LOG_KEYS):
+                    keep.append(line)
+                    held = 3
+                elif held and line.strip():
+                    keep.append(line)
+                    held -= 1
+            logger.info("===== peer pod %s: %d log lines, %d relevant =====", pod_name, len(lines), len(keep))
+            for line in keep[-max_lines:]:
+                logger.info("[%s] %s", pod_name[-12:], line[:400])
 
     # ------------------------------------------------------------------ http
     def _url(self, path):
@@ -416,7 +465,7 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
             num_groups=num_groups, prompts_per_group=prompts_per_group,
             system_prompt_len=prefix_len, question_len=tail_len, output_len=output_len,
             range_ratio=1.0, seed=seed, fast_prepare=False, send_routing_key=False,
-            num_turns=1, ordered=False, input_ids=True,
+            num_turns=1, ordered=True, input_ids=True,
         ).load(self._tokenizer())
 
     def _random_rows(self, input_len, output_len, count, seed):
@@ -586,11 +635,14 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
                     raise RuntimeError("GSP rows of one group do not share the expected prefix")
             formal = []
             if num_groups == 1:
-                # One prefix shared by every DP: round-robin so every DP is busy in each wave.
+                # One prefix shared by every DP: the same row goes to every DP, but each copy needs its
+                # own extra_request_body. Appending the same object 4x left every request with the last
+                # rank's routing (run 46848335700: all 68 d16 requests landed on DP3 -> 3 waves of 24).
                 for i in range(per_dp):
                     for rank in range(dp):
-                        rows[i].extra_request_body = {**rows[i].extra_request_body, "routed_dp_rank": rank}
-                        formal.append(rows[i])
+                        row = copy.copy(rows[i])
+                        row.extra_request_body = {**rows[i].extra_request_body, "routed_dp_rank": rank}
+                        formal.append(row)
                 prefix_src = rows[0].prompt[:expected_prefix]
                 prefix = [
                     DatasetRow(prompt=prefix_src, prompt_len=expected_prefix, output_len=1,
@@ -598,17 +650,24 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
                     for rank in range(dp)
                 ]
             else:
-                # One prefix per DP: group g lives on DP g (the dev's p128-cache workload).
+                # One prefix per DP, group-major (ordered=True keeps the generator's slot order: row
+                # index = g * per_dp + j). Group g lives on DP g (the dev's p128-cache workload).
                 for g in range(num_groups):
                     for j in range(per_dp):
-                        r = rows[g * per_dp + j]
-                        r.extra_request_body = {**r.extra_request_body, "routed_dp_rank": g}
-                        formal.append(r)
+                        row = rows[g * per_dp + j]
+                        row.extra_request_body = {**row.extra_request_body, "routed_dp_rank": g}
+                        formal.append(row)
                 prefix = [
                     DatasetRow(prompt=rows[g * per_dp].prompt[:expected_prefix], prompt_len=expected_prefix,
                                output_len=1, extra_request_body={"routed_dp_rank": g})
                     for g in range(num_groups)
                 ]
+            routes = [r.extra_request_body["routed_dp_rank"] for r in formal]
+            primed = {p.extra_request_body["routed_dp_rank"]: p.prompt[:expected_prefix] for p in prefix}
+            if any(routes.count(rank) != per_dp for rank in range(dp)) or any(
+                r.prompt[:expected_prefix] != primed[r.extra_request_body["routed_dp_rank"]] for r in formal
+            ):
+                raise RuntimeError(f"routing cohort is inconsistent: {[routes.count(r) for r in range(dp)]}")
         logger.info("[k3-exit] cohort: formal=%d prefix=%d expected_prefix=%d granularity=%d",
                     len(formal), len(prefix), expected_prefix, granularity)
 
