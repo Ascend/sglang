@@ -36,6 +36,7 @@ class AscendOpsConfig:
     decode: str = "low_latency"
     ll_dispatch_alg: str = "fullmesh_v1"
     ll_combine_alg: str = ""
+    fused_op_max_tokens_per_rank: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.prefill not in self.PREFILL_CHOICES:
