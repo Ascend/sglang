@@ -361,25 +361,26 @@ jobs:
       matrix:
         test_config:
           # TEMPORARY (validation PR): Kimi-K3 exit scenarios (Excel "A3" rows 2-12).
-          # Round 3 (2026-12-04): the only open question is whether the decode TPOT gap in
-          # round 2 (43.8/65.3/60.2 ms vs dev 29/27/28) comes from the random-token GSP data.
-          # These three jobs run the identical dev scenario/profile/protocol, but the 100%
-          # prefix is one natural ShareGPT prompt (identical per DP) instead of GSP random ids,
-          # so accept length and TPOT are comparable to the dev best-case baseline.
-          # Everything else already has round-1/2 data (p16/p64/p128 cold PASS; p128_cache90
+          # Round 4 (2026-12-04): round 3 (natural ShareGPT decode data) removed the data
+          # variable: accept length came back to/above the dev baseline (3.69/4.58/4.92 vs
+          # dev 5.16/3.77/4.09), yet TPOT is still 44.7/34.0/33.7 ms > 31 ms. The remaining
+          # gap is per-step time, so round 4 keeps the identical natural-text cohorts and
+          # only switches the MoE all-to-all backend to ascend_ops.
+          # Everything else already has round-1..3 data (p16/p64/p128 cold PASS; p128_cache90
           # L3-off PASS; L3-on 12.3 s vs L3-off 9.5 s). Restore the full matrix before merging.
-          - name: kimi_k3_w4a8_32p_mix_d16_hot_nat
-            node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot_nat.py
-            test_type: 'perf'
-          - name: kimi_k3_w4a8_32p_mix_d64_hot_nat
-            node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d64_hot_nat.py
-            test_type: 'perf'
-          - name: kimi_k3_w4a8_32p_mix_d128_hot_nat
-            node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot_nat.py
-            test_type: 'perf'
+          # ---- Round-3 entries (natural text, deepep; results already collected):
+          # - name: kimi_k3_w4a8_32p_mix_d16_hot_nat
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot_nat.py
+          #   test_type: 'perf'
+          # - name: kimi_k3_w4a8_32p_mix_d64_hot_nat
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d64_hot_nat.py
+          #   test_type: 'perf'
+          # - name: kimi_k3_w4a8_32p_mix_d128_hot_nat
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot_nat.py
+          #   test_type: 'perf'
           # ---- Round-2 entries (results already collected):
           # - name: kimi_k3_w4a8_32p_mix_p16_cold
           # - name: kimi_k3_w4a8_32p_mix_d16_hot
@@ -391,18 +392,23 @@ jobs:
           # - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3_devctx
           # ---- Stage 2 / 3 variants (thin files: same scenario + protocol, one switch each).
           # Enable a line by removing the leading "# ". Each is one more serial job (~20-40 min).
-          # ascend_ops MoE backend (all 8 scenarios):
+          # Round 4: ascend_ops MoE backend on the round-3 natural-text decode cohorts.
+          - name: kimi_k3_w4a8_32p_mix_d16_hot_ascendops
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot_ascendops.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_d64_hot_ascendops
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d64_hot_ascendops.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_d128_hot_ascendops
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot_ascendops.py
+            test_type: 'perf'
+          # p128_cold ascend_ops (kept for a later round):
           # - name: kimi_k3_w4a8_32p_mix_p128_cold_ascendops
           #   node_size: 4
           #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cold_ascendops.py
-          #   test_type: 'perf'
-          # - name: kimi_k3_w4a8_32p_mix_d16_hot_ascendops
-          #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot_ascendops.py
-          #   test_type: 'perf'
-          # - name: kimi_k3_w4a8_32p_mix_d128_hot_ascendops
-          #   node_size: 4
-          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot_ascendops.py
           #   test_type: 'perf'
           # L3 Mooncake store on for the decode scenarios (K3 standard-deployment comparison):
           # - name: kimi_k3_w4a8_32p_mix_d16_hot_l3
