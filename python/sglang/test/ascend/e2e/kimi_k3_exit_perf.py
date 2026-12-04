@@ -363,6 +363,9 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
     # L3 store setup can block a scheduler for minutes; workers must outlive it.
     keep_alive_time = 7200
     benchmark_tool = "bench-serving"
+    # decode 数据口径："gsp" = GeneratedSharedPrefixDataset 随机 token（CI 原口径）；
+    # "nat" = 自然 ShareGPT 文本、每个 DP 同一 prompt（与开发 best-cases 一致）。
+    decode_data = "gsp"
 
     @classmethod
     def setUpClass(cls):
@@ -481,6 +484,48 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
             input_len=input_len, output_len=output_len, num_requests=count, range_ratio=1,
             dataset_path=SHAREGPT_TEST_FILE, return_text=False, random_sample=True,
         ).load(self._tokenizer())
+
+    def _natural_ids(self, input_len):
+        """One natural-text prompt of exactly ``input_len`` token ids (ShareGPT, cached)."""
+        cache = getattr(self, "_nat_cache", None)
+        if cache is None:
+            cache = self._nat_cache = {}
+        if input_len in cache:
+            return cache[input_len]
+        tok = self._tokenizer()
+        ids = []
+        try:
+            with open(SHAREGPT_TEST_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for convo in data:
+                for turn in convo.get("conversations", []):
+                    ids.extend(tok.encode(turn.get("value") or "", add_special_tokens=False))
+                    if len(ids) >= input_len:
+                        break
+                if len(ids) >= input_len:
+                    break
+        except Exception as e:
+            logger.warning("ShareGPT unavailable (%s); falling back to gsm8k text", e)
+            import json as _json
+            with open("/root/.cache/modelscope/hub/datasets/grade_school_math/train.jsonl", encoding="utf-8") as f:
+                for line in f:
+                    item = _json.loads(line)
+                    ids.extend(tok.encode(item.get("question", "") + " " + item.get("answer", ""),
+                                          add_special_tokens=False))
+                    if len(ids) >= input_len:
+                        break
+        if not ids:
+            raise RuntimeError("cannot build a natural-text prompt (no dataset)")
+        base_ids = list(ids)
+        while len(ids) < input_len:
+            ids.extend(base_ids[: input_len - len(ids)])
+        cache[input_len] = ids[:input_len]
+        return cache[input_len]
+
+    def _natural_rows(self, input_len, output_len, count):
+        from sglang.benchmark.datasets.common import DatasetRow
+        ids = self._natural_ids(input_len)
+        return [DatasetRow(prompt=list(ids), prompt_len=input_len, output_len=output_len) for _ in range(count)]
 
     # ---------------------------------------------------------------- rounds
     def _native_args(self, name, concurrency):
@@ -631,15 +676,31 @@ class KimiK3ExitPerfBase(TestNpuPerfMultiNodePdMixTestCaseBase):
         else:
             if num_groups not in (1, dp):
                 raise ValueError("num_groups must be 1 (shared prefix) or dp (one prefix per DP)")
-            expected_prefix = input_len - tail_tokens if cache_pct == 100 else int(input_len * cache_pct / 100)
-            rows = self._gsp_rows(num_groups, per_dp, expected_prefix, input_len - expected_prefix, output_len, seed)
-            # The official generator emits rows group-major: row i belongs to group i // per_dp.
-            for g in range(num_groups):
+            natural = cache_pct == 100 and getattr(self, "decode_data", "gsp") == "nat"
+            if natural:
+                # 100% 缓存 + 自然文本：同一个 prompt 发给每个 DP（与开发 best-cases 的 identical 数据一致）
+                expected_prefix = input_len
+                ids = self._natural_ids(input_len)
+                formal = []
+                for _ in range(per_dp):
+                    for rank in range(dp):
+                        formal.append(DatasetRow(prompt=list(ids), prompt_len=input_len, output_len=output_len,
+                                                 extra_request_body={"routed_dp_rank": rank}))
+                prefix = [DatasetRow(prompt=list(ids), prompt_len=input_len, output_len=1,
+                                     extra_request_body={"routed_dp_rank": rank}) for rank in range(dp)]
+                rows = None
+            else:
+                expected_prefix = input_len - tail_tokens if cache_pct == 100 else int(input_len * cache_pct / 100)
+                rows = self._gsp_rows(num_groups, per_dp, expected_prefix, input_len - expected_prefix, output_len, seed)
+            if not natural:
+              # The official generator emits rows group-major: row i belongs to group i // per_dp.
+              for g in range(num_groups):
                 head = rows[g * per_dp].prompt[:expected_prefix]
                 if any(rows[g * per_dp + j].prompt[:expected_prefix] != head for j in range(1, per_dp)):
                     raise RuntimeError("GSP rows of one group do not share the expected prefix")
-            formal = []
-            if num_groups == 1:
+            if natural:
+                pass  # formal/prefix 已按自然文本构造
+            elif num_groups == 1:
                 # One prefix shared by every DP: the same row goes to every DP, but each copy needs its
                 # own extra_request_body. Appending the same object 4x left every request with the last
                 # rank's routing (run 46848335700: all 68 d16 requests landed on DP3 -> 3 waves of 24).
