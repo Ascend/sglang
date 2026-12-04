@@ -1,31 +1,34 @@
-name: Release Docker Images Nightly 950
+name: Release Docker Images Nightly
 
 on:
   workflow_dispatch:
     inputs:
       tag_suffix:
-        description: "镜像 tag 后缀，例如 nightly、B021"
+        description: 'tag后缀，如 B021, release20260810'
         required: false
         type: string
-        default: nightly
-
-permissions:
-  contents: read
+        default: 'nightly'
 
 jobs:
   build:
-    name: build 950-${{ matrix.platform }}
+    name: build ${{ matrix.platform }}-${{ matrix.device_type }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: amd64
+          - device_type: a3
+            platform: amd64
             runner: ubuntu-latest
-            base_image: quay.io/ascend/cann:9.3.0-beta.1-950-ubuntu22.04-py3.12@sha256:25daf76d62010904cddc0db7d04e29096e7af314c477d8558cf8ab03a6beae88
-          - platform: arm64
+          - device_type: a3
+            platform: arm64
             runner: ubuntu-22.04-arm
-            base_image: quay.io/ascend/cann:9.3.0-beta.1-950-ubuntu22.04-py3.12@sha256:25daf76d62010904cddc0db7d04e29096e7af314c477d8558cf8ab03a6beae88
+          - device_type: 950
+            platform: amd64
+            runner: ubuntu-latest
+          - device_type: 950
+            platform: arm64
+            runner: ubuntu-22.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,7 +44,7 @@ jobs:
 
       - name: Generate full image tag
         run: |
-          echo "FULL_TAG=cann9.3.0-950-${{ inputs.tag_suffix || 'nightly' }}-${{ matrix.platform }}" >> "$GITHUB_ENV"
+          echo "FULL_TAG=cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}-${{ matrix.platform }}" >> $GITHUB_ENV
 
       - name: Docker meta
         id: meta
@@ -70,13 +73,18 @@ jobs:
           provenance: false
           sbom: false
           build-args: |
-            BASE_IMAGE=${{ matrix.base_image }}
+            SGLANG_KERNEL_NPU_TAG=2026.11.0.post18
+            CANN_VERSION=9.2.0
+            DEVICE_TYPE=${{ matrix.device_type }}
 
   merge:
     name: merge multi-arch manifest
     needs: build
     if: ${{ github.repository == 'Ascend/sglang' }}
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        device_type: ["a3", "950"]
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -90,28 +98,32 @@ jobs:
 
       - name: Create multi-arch manifest
         env:
-          IMAGE: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.3.0-950-${{ inputs.tag_suffix || 'nightly' }}
+          IMAGE: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
         run: |
-          set -euo pipefail
           docker buildx imagetools create \
             -t "${IMAGE}" \
             "${IMAGE}-amd64" \
             "${IMAGE}-arm64"
 
   manifest:
-    name: generate image manifest
     needs: merge
     if: ${{ github.repository == 'Ascend/sglang' }}
     uses: ./.github/workflows/generate-image-manifest.yml
     secrets: inherit
     concurrency:
-      group: manifest-deploy-${{ github.workflow }}-950-${{ inputs.tag_suffix || 'nightly' }}
+      group: manifest-deploy-${{ github.workflow }}-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       cancel-in-progress: false
+    strategy:
+      matrix:
+        include:
+          - device_type: a3
+          - device_type: 950
     with:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.3.0-950-${{ inputs.tag_suffix || 'nightly' }}
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       dockerfile: docker/npu_cann9.2.0.Dockerfile
       build_args: |
-        BASE_IMAGE=quay.io/ascend/cann:9.3.0-beta.1-950-ubuntu22.04-py3.12@sha256:25daf76d62010904cddc0db7d04e29096e7af314c477d8558cf8ab03a6beae88
-      artifact_name: image-manifest-cann9.3.0-950-${{ inputs.tag_suffix || 'nightly' }}
-      deploy_pages: "true"
-
+        SGLANG_KERNEL_NPU_TAG=2026.11.0.post18
+        CANN_VERSION=9.2.0
+        DEVICE_TYPE=${{ matrix.device_type }}
+      artifact_name: image-manifest-cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
+      deploy_pages: 'true'
