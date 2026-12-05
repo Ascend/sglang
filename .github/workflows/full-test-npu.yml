@@ -392,18 +392,21 @@ jobs:
           # - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3_devctx
           # ---- Stage 2 / 3 variants (thin files: same scenario + protocol, one switch each).
           # Enable a line by removing the leading "# ". Each is one more serial job (~20-40 min).
-          # Round 4: ascend_ops MoE backend on the round-3 natural-text decode cohorts.
-          - name: kimi_k3_w4a8_32p_mix_d16_hot_ascendops
+          # Round 4 (ascend_ops) crashed at startup: AclrtSynchronizeDeviceWithTimeout
+          # 507035 / vector core exception on all three decode cases -> keep disabled.
+          # Round 5: retry the L3 (mooncake) P cases; round-2 p64/p128 excel jobs died at
+          # the flaky HiCache native-hash build, p128 devctx ran (12.3 s vs 9.5 s L3-off).
+          - name: kimi_k3_w4a8_32p_mix_p64_cache90_l3
             node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d16_hot_ascendops.py
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p64_cache90_l3.py
             test_type: 'perf'
-          - name: kimi_k3_w4a8_32p_mix_d64_hot_ascendops
+          - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3
             node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d64_hot_ascendops.py
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3.py
             test_type: 'perf'
-          - name: kimi_k3_w4a8_32p_mix_d128_hot_ascendops
+          - name: kimi_k3_w4a8_32p_mix_p128_cache90_l3_devctx
             node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_d128_hot_ascendops.py
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_p128_cache90_l3_devctx.py
             test_type: 'perf'
           # p128_cold ascend_ops (kept for a later round):
           # - name: kimi_k3_w4a8_32p_mix_p128_cold_ascendops
