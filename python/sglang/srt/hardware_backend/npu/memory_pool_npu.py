@@ -1326,6 +1326,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if self.is_draft_worker:
             return
         kv_args.kv_buf_groups = self._pd_kv_buffer_groups
+        # This pool keeps Index-K in allocator-global slots on Decode.
+        kv_args.dsa_index_k_replicated_on_decode = self.index_head_dim is not None
 
     @property
     def _pd_kv_buffer_groups(self):
@@ -1335,6 +1337,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         return 1 if packed else 2
 
     def get_kv_layer_ids(self):
+        """Global layer id per PD entry, aligned with get_contiguous_buf_infos()."""
         return list(self._kv_buffer_layer_ids()) * self._pd_kv_buffer_groups
 
     def get_state_layer_ids(self):
