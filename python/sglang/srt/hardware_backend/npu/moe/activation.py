@@ -132,9 +132,6 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         self._use_oai = alpha is not None and limit is not None
         if swiglu_limit is not None:
             assert need_quant and not self._use_oai
-        if swiglu_limit is not None and not fused_limit:
-            from sgl_kernel_npu.operators.activation import swiglu_quant
-            self._fused_clipped_quant = swiglu_quant
             return
         if self._use_oai:
             from sgl_kernel_npu.operators.activation import swiglu_oai_quant
