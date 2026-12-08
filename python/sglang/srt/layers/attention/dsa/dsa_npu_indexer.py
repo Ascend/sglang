@@ -20,6 +20,9 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
@@ -48,16 +51,19 @@ def create_npu_hadamard_128(head_dim: int, device) -> torch.Tensor:
     return (_create_hadamard_128_cpu().to(device=device) / (128**0.5)).contiguous()
 
 
-def _quantize_npu_indexer_activation(x, hadamard, dst_type, scale_type):
+def _quantize_npu_indexer_activation(
+    x, hadamard, dst_type, scale_type, *, kpool_query=False
+):
     assert x.dtype == torch.bfloat16 and x.shape[-1] == 128
     if x.numel() == 0:
         return (
             torch.empty_like(x, dtype=dst_type),
             torch.empty(x.shape[:-1], dtype=scale_type, device=x.device),
         )
-    rotated = x @ hadamard
+    if not (kpool_query and dst_type == torch.int8):
+        x = x @ hadamard
     quantized, scale = torch_npu.npu_dynamic_quant(
-        rotated.reshape(-1, 128), dst_type=dst_type
+        x.reshape(-1, 128), dst_type=dst_type
     )
     return quantized.reshape(x.shape), scale.to(scale_type).reshape(x.shape[:-1])
 
@@ -196,6 +202,13 @@ def _get_indexer_query_shard(
     tp16. Planned once per forward from inputs identical across the group, so
     all ranks take the collective or none do.
     """
+    # Match the eager attention break's full-width layout without capturing
+    # shard lengths derived from the dummy request.
+    if is_in_prefill_graph_scope():
+        print_info_once(
+            "DSA indexer query sharding is off: prefill graph uses full queries"
+        )
+        return None
     if get_attn_tp_context().input_scattered:
         # A scattered input is already sliced.
         print_info_once(

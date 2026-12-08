@@ -2241,7 +2241,9 @@ class KVCacheConfigurator:
             unified_fp8=unified_fp8,
             kv_source_layers=kv_source_layers,
             full_size=full_max_total_num_tokens,
-            **({"is_draft_worker": self.is_draft_worker} if not _is_npu else {}),
+            # Register swa_valid_from as PD request-row state on every platform;
+            # a PD decode (barred from the encoder window) misses its peer's mark.
+            is_draft_worker=self.is_draft_worker,
             **kv_layout_kwargs,
         )
         if not self.is_draft_worker:
@@ -2985,6 +2987,17 @@ class KVCacheConfigurator:
         if qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
+            if _is_npu and get_dsa_index_kpool(self.model_config.hf_config) > 1:
+                from sglang.srt.mem_cache.kv_cache_dtype import (
+                    resolve_indexer_quant_mode,
+                )
+
+                full_pool_class = partial(
+                    full_pool_class,
+                    indexer_quant_mode=resolve_indexer_quant_mode(
+                        self.server_args.indexer_kv_cache_dtype, self.kv_cache_dtype
+                    ),
+                )
         else:
             pool_class = QSATokenToKVPool
             extra_args.update(
@@ -3162,7 +3175,13 @@ class KVCacheConfigurator:
                 or is_compressed_kv_model
                 or self.hybrid_gdn_config is not None
             ):
-                if self.is_hybrid_swa:
+                # Encoder replay uses request-window SWA storage. A zero-size SWA
+                # allocator would report no capacity and block every prefill.
+                effective_hybrid_swa = self.is_hybrid_swa and not (
+                    isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+                    and not token_to_kv_pool.needs_paged_swa_allocator
+                )
+                if effective_hybrid_swa:
                     # DSV4 on NPU: SWA allocator subclass that also drives the
                     # c4/c128 allocators, producing a DSV4OutCacheLoc per alloc.
                     # V4.1 (compress_ratios 1/2) is excluded: its compressed

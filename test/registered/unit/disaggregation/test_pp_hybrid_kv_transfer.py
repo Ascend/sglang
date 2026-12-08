@@ -1,22 +1,27 @@
 """Unit tests for full-attention KV transfer with prefill pp_size > 1 on
-hybrid-linear models (HybridLinearKVPool)."""
+hybrid-linear models and NPU MLA pools."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
+import torch
 
 from sglang.srt.disaggregation.ascend.conn import AscendKVManager
+from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.prefill import _transfer_start_layer
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    setup_state_kv_args,
 )
+from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.runtime_context import get_memory, publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -321,6 +326,190 @@ def _static_storage(pool) -> StaticKVStorage:
     """The storage a static pool registers with PD peers through."""
     allocator = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
     return StaticKVStorage(None, allocator)
+
+
+def _npu_mla_pool(
+    start_layer,
+    layer_num,
+    *,
+    fp8=False,
+    combined=False,
+    indexer_layer_ids=(),
+    indexer_scale=False,
+):
+    # CPU tensors exercise the real registration methods without NPU allocation.
+    pool = NPUMLATokenToKVPool.__new__(NPUMLATokenToKVPool)
+    pool.start_layer, pool.layer_num = start_layer, layer_num
+    pool.use_combined_kv_buffer = combined
+    pool.dsa_kv_cache_store_c8 = fp8
+    pool.is_draft_worker, pool.dcp_size = False, 1
+    pool.index_head_dim = 128 if indexer_layer_ids else None
+    pool.indexer_layer_ids = tuple(indexer_layer_ids)
+
+    def buffers(layer_ids, group):
+        # Match the real stacked [layer, page, token, head, dim] storage.
+        # Distinct contents expose pairing the right layer with the wrong group.
+        result = torch.empty((len(layer_ids), 2, 2, 1, 4), dtype=torch.int64)
+        for row, layer_id in zip(result, layer_ids):
+            row.fill_(group * 16 + layer_id)
+        return result
+
+    layers = range(start_layer, start_layer + layer_num)
+    pool.k_buffer = buffers(layers, 0)
+    pool.v_buffer = buffers(layers, 1)
+    pool.kv_buffer = buffers(layers, 2)
+    pool.index_k_buffer = buffers(indexer_layer_ids, 3)
+    pool.index_k_scale_buffer = (
+        buffers(indexer_layer_ids, 4) if fp8 or indexer_scale else None
+    )
+    return pool
+
+
+class TestNpuMlaLayerMetadata(CustomTestCase):
+    def test_state_setup_selects_indexer_transfer_from_pool(self):
+        indexed_pool = _npu_mla_pool(0, 2, indexer_layer_ids=[0])
+        dense_pool = _npu_mla_pool(0, 2)
+        indexed_pool.kpool_use_compress = dense_pool.kpool_use_compress = False
+        gpu_pool = object.__new__(MLATokenToKVPool)
+        gpu_pool.layer_num, gpu_pool.page_size = 2, 2
+        gpu_pool.kv_buffer = torch.empty((2, 2, 2, 1, 4))
+
+        # P/D creates fresh KVArgs for each manager before setting up its pool.
+        for name, pool, replicated in (
+            ("npu_indexer", indexed_pool, True),
+            ("npu_dense", dense_pool, False),
+            ("gpu_mla", gpu_pool, False),
+        ):
+            with self.subTest(pool=name):
+                kv_args = KVArgs()
+                mgr = object.__new__(MooncakeKVManager)
+                mgr.kv_args = kv_args
+                self.assertFalse(kv_args.dsa_index_k_replicated_on_decode)
+                self.assertTrue(mgr._dsa_index_k_relayout)
+                setup_state_kv_args(kv_args, _static_storage(pool), total_kv_layers=2)
+                self.assertEqual(kv_args.dsa_index_k_replicated_on_decode, replicated)
+                self.assertEqual(mgr._dsa_index_k_relayout, not replicated)
+                self.assertEqual(StateType.DSA in kv_args.state_types, replicated)
+
+    def _ids(self, pool, draft=None):
+        return build_kv_layer_ids(
+            token_to_kv_pool=pool,
+            storage=_static_storage(pool),
+            draft_token_to_kv_pool=draft,
+            num_draft_entries=(
+                len(draft.get_contiguous_buf_infos()[0]) if draft is not None else 0
+            ),
+            num_hidden_layers=8,
+        )
+
+    def test_owner_ids_follow_registered_groups(self):
+        layers, index_layers = [4, 5, 6, 7], [4, 6]
+        # The indexer is registered as DSA state, separately from main KV.
+        cases = [
+            ({}, ("k_buffer", "v_buffer"), layers * 2),
+            (
+                {"indexer_layer_ids": index_layers},
+                ("k_buffer", "v_buffer"),
+                layers * 2,
+            ),
+            (
+                {"fp8": True, "indexer_layer_ids": index_layers},
+                ("k_buffer",),
+                layers,
+            ),
+            ({"combined": True}, ("kv_buffer",), layers),
+            (
+                {"combined": True, "indexer_layer_ids": index_layers},
+                ("kv_buffer",),
+                layers,
+            ),
+            (
+                {
+                    "combined": True,
+                    "indexer_layer_ids": index_layers,
+                    "indexer_scale": True,
+                },
+                ("kv_buffer",),
+                layers,
+            ),
+        ]
+        for options, groups, expected_ids in cases:
+            with self.subTest(options=options):
+                pool = _npu_mla_pool(4, 4, **options)
+                buffers = [
+                    buffer for group in groups for buffer in getattr(pool, group)
+                ]
+                ptrs, lens, strides = pool.get_contiguous_buf_infos()
+                self.assertEqual(ptrs, [buffer.data_ptr() for buffer in buffers])
+                self.assertEqual(lens, [buffer.nbytes for buffer in buffers])
+                self.assertEqual(strides, [buffer[0].nbytes for buffer in buffers])
+                self.assertEqual(self._ids(pool), expected_ids)
+                self.assertEqual(len(expected_ids), len(ptrs))
+
+    def test_pipeline_pairing_preserves_layer_and_tensor_group(self):
+        layouts = [
+            ((0, 8), (0, 8)),
+            ((0, 4), (0, 8)),
+            ((4, 4), (0, 8)),
+            ((4, 4), (4, 4)),
+        ]
+        for fp8 in (False, True):
+            for source, destination in layouts:
+                with self.subTest(fp8=fp8, source=source, destination=destination):
+                    pools = [
+                        _npu_mla_pool(
+                            start,
+                            count,
+                            fp8=fp8,
+                            indexer_layer_ids=[
+                                lid
+                                for lid in range(start, start + count)
+                                if lid % 3 == 0
+                            ],
+                        )
+                        for start, count in (source, destination)
+                    ]
+                    src, dst = pools
+                    src_buffers, dst_buffers = list(src.k_buffer), list(dst.k_buffer)
+                    if not fp8:
+                        src_buffers += list(src.v_buffer)
+                        dst_buffers += list(dst.v_buffer)
+                    pairs = build_transfer_entry_pairs(
+                        self._ids(src),
+                        self._ids(dst),
+                        len(src_buffers),
+                        len(dst_buffers),
+                    )
+                    self.assertEqual(len(pairs), len(src_buffers))
+                    for i, j in pairs:
+                        self.assertTrue(torch.equal(src_buffers[i], dst_buffers[j]))
+
+    def test_dense_npu_draft_uses_positional_group_fallback(self):
+        target = _npu_mla_pool(4, 4)
+        for fp8, has_indexer, groups in (
+            (False, False, 2),
+            (False, True, 2),
+            (True, True, 1),
+        ):
+            with self.subTest(fp8=fp8, has_indexer=has_indexer):
+                draft = _npu_mla_pool(
+                    0,
+                    3,
+                    fp8=fp8,
+                    indexer_layer_ids=range(3) if has_indexer else (),
+                )
+                draft.is_draft_worker = True
+                # Draft construction disables indexer elision and combined KV;
+                # the existing fallback infers these complete tensor groups.
+                with patch.object(
+                    draft,
+                    "get_kv_layer_ids",
+                    side_effect=AssertionError("dense draft should use the fallback"),
+                ):
+                    self.assertEqual(
+                        self._ids(target, draft),
+                        [4, 5, 6, 7] * 2 + [8, 9, 10] * groups,
+                    )
 
 
 class TestBuildKvLayerIds(CustomTestCase):

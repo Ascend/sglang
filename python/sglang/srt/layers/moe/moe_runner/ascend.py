@@ -38,7 +38,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW8A8Int8MoEMethod,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, process_model_config
 
 
 def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
@@ -212,6 +212,9 @@ class AscendRunnerCore(MoeRunnerCore):
                     alpha=config.gemm1_alpha,
                     limit=config.gemm1_clamp_limit,
                     swiglu_limit=swiglu_limit,
+                    # DSV4 only: clamps as min(silu(g), limit), not clip-before-SiLU.
+                    fused_limit=swiglu_limit is not None
+                    and process_model_config().hf_config.model_type != "deepseek_v41",
                 )
         else:
             # Non-DeepEP, no-A2A routing path
@@ -269,7 +272,36 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = self.config.layer.w13_kernel
 
-        if _uses_fused_gmm1(w13_kernel, self.config):
+        fused_int8 = None
+        swiglu_limit = self.config.swiglu_limit
+        if (
+            isinstance(w13_kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
+            and isinstance(
+                self.config.layer.w2_kernel,
+                (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod),
+            )
+            and self.config.activation == "silu"
+            and self.config.is_gated
+            and self.config.gemm1_alpha is None
+            and self.config.gemm1_clamp_limit is None
+            and not self.config.use_tp_all_gather_activation
+            and (swiglu_limit is None or 0 < swiglu_limit < float("inf"))
+            and (
+                swiglu_limit is not None or isinstance(w13_kernel, NPUW8A8Int8MoEMethod)
+            )
+        ):
+            fused_int8 = w13_kernel.try_apply_fused_gmm1_swiglu(
+                quant_info,
+                x,
+                expert_tokens,
+                pertoken_scale=runner_input.hidden_states_scale,
+                group_list_type=group_list_type,
+                swiglu_limit=swiglu_limit or 0.0,
+            )
+
+        if fused_int8 is not None:
+            hidden_states, pertoken_scale = fused_int8
+        elif _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
             # The fused gmm1 returns activations already requantised for gmm2,
             # so there is no separate activation step to run.
