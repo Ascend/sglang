@@ -379,6 +379,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
+        self.selective_restore_groups = None
         self.host_pool_group = None  # set by attach_hybrid_pool_to_unified_cache
         # Host backups of restores whose host-to-device copies may still be in
         # flight, each with its copy's finish event; their host slots are
@@ -608,6 +609,13 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_extra_config=storage_extra_config,
             storage_prefetch_threshold=storage_prefetch_threshold,
         )
+        if envs.SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE.get():
+            from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
+                configure_selective_restore,
+            )
+
+            self.selective_restore_groups = configure_selective_restore(self)
+
         # Tag HiCache enablement on the TreeCore.
         if self.cache_controller is not None:
             self.tree_core.set_hicache_enabled()
@@ -2441,6 +2449,8 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id: NodeId,
         mem_quota: Optional[int] = None,
         req=None,
+        *,
+        selective_hit_length: int = 0,
     ) -> bool:
         """Load evicted KV data from host back to device (H→D)."""
         if self.cache_controller is None:
@@ -2467,6 +2477,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 result=result,
                 ancestor_lock_params=ancestor_lock_params,
                 host_anchor_params=host_anchor_params,
+                selective_hit_length=selective_hit_length,
             )
             return success
         finally:
@@ -2482,6 +2493,7 @@ class UnifiedRadixCache(BasePrefixCache):
         result: IncLockRefResult,
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
+        selective_hit_length: int,
     ) -> bool:
         # Build the KV + per-component aux transfers.
         kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
@@ -2531,6 +2543,28 @@ class UnifiedRadixCache(BasePrefixCache):
         # Load H→D
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
+        if selective_hit_length and not aux_xfers:
+            from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
+                SelectiveKVRestore,
+            )
+
+            def release_host():
+                self.dec_host_lock_ref(node_id, host_anchor_params)
+
+            try:
+                restore = SelectiveKVRestore.try_start(
+                    self, req, kv_xfer.host_indices, selective_hit_length, release_host
+                )
+            except Exception:
+                release_host()
+                self.dec_lock_ref(node_id, ancestor_lock_params)
+                raise
+            if restore is not None:
+                # The request retains the existing host pin until its last copy.
+                req.selective_kv_restore = restore
+                self.dec_lock_ref(node_id, ancestor_lock_params)
+                return True
+
         device_indices = self.cache_controller.load(
             host_indices=kv_xfer.host_indices,
             node_id=node_id,
@@ -4663,7 +4697,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 and best_match_node_id in self.ongoing_load_back
             ):
                 return None
-            if self.load_back(best_match_node_id, mem_quota, req=req):
+            selective_hit_length = 0
+            if (
+                params.allow_selective
+                and self.selective_restore_groups is not None
+                and not self.enable_storage
+            ):
+                selective_hit_length = params.host_hit_length
+            if self.load_back(
+                best_match_node_id,
+                mem_quota,
+                req=req,
+                selective_hit_length=selective_hit_length,
+            ):
+                if selective_hit_length and req.selective_kv_restore is not None:
+                    return selective_hit_length, last_best_match_device_node_id
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id
                 )
@@ -4679,10 +4727,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
         return 0, last_best_match_device_node_id
 
-    def load_back_is_cache_owned(self) -> bool:
-        # Linker-loaded slots stay request-owned until the load succeeds.
-        # Keep cache_protected_len unchanged so failed loads can be freed.
-        return self.linker is None
+    def load_back_is_cache_owned(self, req: Optional[Req] = None) -> bool:
+        # The linker and selective loads both allocate request-private slots.
+        return self.linker is None and (req is None or req.selective_kv_restore is None)
 
     def finish_external_linker_loads(self, reqs: list[Req]) -> list[Req]:
         """Wait for the external-linker loads of the batch that just ran and
@@ -5208,6 +5255,8 @@ class UnifiedRadixCache(BasePrefixCache):
             tail = self.linker.private_load_indices.get(req.rid)
             if tail is not None:
                 path = torch.cat([path, tail])
+        if req.selective_kv_restore is not None:
+            path = torch.cat((path, req.selective_kv_restore.device_slots))
         assert len(path) >= req.prefix_len, (req.rid, len(path), req.prefix_len)
         return path[: req.prefix_len]
 

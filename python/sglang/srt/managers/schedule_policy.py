@@ -1113,6 +1113,7 @@ class PrefillAdder:
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
         self.new_token_ratio = new_token_ratio
+        self.num_mixed_decode_tokens = num_mixed_decode_tokens
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
@@ -2210,6 +2211,13 @@ class PrefillAdder:
                                 best_match_node=req.best_match_node,
                                 host_hit_length=req.host_hit_length,
                                 req=req,
+                                allow_selective=(
+                                    not admission.is_chunked
+                                    and not has_chunked_req
+                                    and self.num_mixed_decode_tokens == 0
+                                    and req.beam_group is None
+                                    and self.kv_shard_scratch_spec is None
+                                ),
                             )
                         )
                 if loaded is None:
@@ -2261,7 +2269,7 @@ class PrefillAdder:
                     if isinstance(admission, AddReqResult):
                         return admission
                 req.prefix_len += req.host_loaded_length
-                if self.tree_cache.load_back_is_cache_owned():
+                if self.tree_cache.load_back_is_cache_owned(req):
                     req.kv.protect_prefix(req.prefix_len)
 
             if (

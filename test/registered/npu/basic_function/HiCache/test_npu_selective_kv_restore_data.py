@@ -1,0 +1,313 @@
+"""Ascend HiCache byte-level restore and fixed-input sparse attention checks."""
+
+import os
+import unittest
+from types import SimpleNamespace
+
+import torch
+
+from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
+    SelectiveKVRestore,
+    restore_selected_main_kv,
+)
+from sglang.srt.hardware_backend.npu.kv_capability import resolve_npu_kv_capability
+from sglang.srt.mem_cache.device_pool_info import MLABufferInfo, MLASplitBuffers
+from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
+from sglang.srt.mem_cache.pool_host import mla
+from sglang.srt.mem_cache.selective_kv_staging import SelectiveKVStaging
+from sglang.srt.utils import is_npu
+from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_npu_ci(est_time=60, suite="extra-b-test-1-npu-a3")
+
+
+class SelectiveKVDataFixture:
+    page_size = 128
+    layers = 4
+    row_bytes = 656  # 512 FP8 latent + 64 BF16 rope + four FP32 scales.
+    host_pages = 6
+    device_pages = 10
+
+    def __init__(self):
+        self.device = torch.device("npu")
+        self.groups = {0: range(2), 2: range(2, 4)}
+        self.states = []
+
+        def host_bytes(shape, salt, dtype=torch.float8_e4m3fn):
+            data = torch.empty(shape, dtype=dtype, pin_memory=True)
+            byte_view = data.view(torch.uint8)
+            # A seeded byte sequence distinguishes rows, columns and layers.
+            generator = torch.Generator().manual_seed(salt)
+            byte_view.copy_(
+                torch.randint(
+                    0, 256, byte_view.shape, generator=generator, dtype=torch.uint8
+                )
+            )
+            return data
+
+        ps, layers = self.page_size, self.layers
+        host_k = host_bytes((self.host_pages, layers, ps, 1, self.row_bytes), 71)
+        capability = resolve_npu_kv_capability(torch.float8_e4m3fn)
+        index_dtype = capability.indexer_kv_dtype
+        index_shape = (self.host_pages, len(self.groups), ps, 1, 128)
+        host_index = host_bytes(index_shape, 83, index_dtype)
+        host_scales = torch.empty(
+            (self.host_pages, len(self.groups), ps, 1, 1),
+            dtype=torch.float32,
+            pin_memory=True,
+        )
+        host_scales.copy_(
+            torch.arange(host_scales.numel()).reshape(host_scales.shape) / 1024 + 0.5
+        )
+        device_k = torch.full(
+            (layers, self.device_pages, ps, 1, self.row_bytes),
+            0xA5,
+            dtype=torch.uint8,
+            device=self.device,
+        ).view(torch.float8_e4m3fn)
+        device_index = torch.zeros(
+            (len(self.groups), self.device_pages, ps, 1, 128),
+            dtype=index_dtype,
+            device=self.device,
+        )
+        device_scales = torch.zeros(
+            (len(self.groups), self.device_pages, ps, 1, 1), device=self.device
+        )
+        native = MLASplitBuffers(
+            k=device_k,
+            v=torch.empty(0, device=self.device, dtype=torch.float8_e4m3fn),
+            index_k=device_index,
+            index_scales=device_scales if capability.indexer_quant else None,
+            index_layer_indices=tuple(self.groups),
+            k_width=self.row_bytes,
+            v_width=0,
+            index_width=128,
+        )
+        info = MLABufferInfo(
+            buffers=native,
+            data_ptrs=None,
+            layer_indices=tuple(range(layers)),
+            device_layer_num=layers,
+            page_size=ps,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            kv_cache_dim=self.row_bytes,
+            dtype=torch.float8_e4m3fn,
+            device=self.device,
+            packed_fp8=True,
+            native_buffers=lambda: native,
+        )
+        pool = mla.MLATokenToKVPoolHost.__new__(mla.MLATokenToKVPoolHost)
+        pool.layout, pool._is_dummy = "page_first_kv_split", False
+        pool.k_buffer, pool.v_buffer = host_k, torch.empty(0, dtype=torch.float8_e4m3fn)
+        pool.index_k_buffer = host_index
+        pool.index_k_scale_buffer = host_scales if capability.indexer_quant else None
+        pool._native_buffers, pool._native_infos = native, (info,)
+        pool._target_layer_indices = tuple(range(layers))
+        pool._host_layer_by_controller = {i: i for i in range(layers)}
+        pool._device_layer_num, pool.layer_num, pool.page_size = layers, layers, ps
+        pool._transfer_device = self.device
+        pool._init_npu_transfer_bindings()
+        pool._selective_staging = SelectiveKVStaging(
+            host_k, device_k, ps, layers, chunk_size=73
+        )
+        self.pool, self.native = pool, native
+        self.host_rows = torch.tensor([*range(128, 256), *range(512, 640)])
+        self.slots = torch.tensor([*range(640, 768), *range(256, 384)])
+        self.before = device_k.view(torch.uint8).cpu().clone()
+
+        self.controller = SimpleNamespace(
+            mem_pool_host=SimpleNamespace(
+                anchor_entry=SimpleNamespace(host_pool=pool, device_pool=None)
+            ),
+            l2_transfer_engine=L2TransferEngine("kernel_ascend"),
+        )
+
+    def state(self, *, prefix_start=64):
+        state = SelectiveKVRestore(
+            self.controller,
+            self.groups,
+            prefix_start,
+            self.host_rows,
+            self.slots.to(self.device),
+            lambda: None,
+        )
+        self.states.append(state)
+        state.wait_for_index()
+        return state
+
+    def restore(self, state, anchor, indices):
+        topk = torch.tensor(indices, dtype=torch.int32, device=self.device)
+        restore_selected_main_kv(
+            anchor,
+            topk,
+            SimpleNamespace(
+                selective_kv_restores=[state], extend_seq_lens_cpu=[len(indices)]
+            ),
+        )
+
+    def expected(self, loaded):
+        """Build the whole-device oracle without staging's flattened address math."""
+        expected = self.before.clone()
+        for layer, offsets, slots in loaded:
+            for offset in offsets:
+                hp, ho = divmod(self.host_rows[offset].item(), self.page_size)
+                dp, do = divmod(slots[offset].item(), self.page_size)
+                expected[layer, dp, do].copy_(
+                    self.pool.k_buffer[hp, layer, ho].view(torch.uint8)
+                )
+        return expected
+
+    def assert_device(self, testcase, expected):
+        actual = self.native.k.view(torch.uint8).cpu()
+        testcase.assertTrue(
+            torch.equal(actual, expected), "Main KV bytes or untouched slots differ"
+        )
+
+    def assert_index(self, testcase, slots):
+        index = self.native.index_k.view(torch.uint8).cpu()
+        scales = self.native.index_scales
+        if scales is not None:
+            scales = scales.cpu()
+        for offset, row in enumerate(self.host_rows.tolist()):
+            hp, ho = divmod(row, self.page_size)
+            dp, do = divmod(slots[offset].item(), self.page_size)
+            for layer in range(len(self.groups)):
+                testcase.assertTrue(
+                    torch.equal(
+                        index[layer, dp, do],
+                        self.pool.index_k_buffer[hp, layer, ho].view(torch.uint8),
+                    )
+                )
+                if scales is not None:
+                    testcase.assertTrue(
+                        torch.equal(
+                            scales[layer, dp, do],
+                            self.pool.index_k_scale_buffer[hp, layer, ho],
+                        )
+                    )
+
+    def close(self):
+        for state in self.states:
+            state.release()
+        self.pool._selective_staging.close()
+
+
+@unittest.skipUnless(is_npu(), "Requires a real Ascend NPU")
+class TestSelectiveKVDataNPU(CustomTestCase):
+    def test_prefill_and_decode_match_host_bytes(self):
+        f = SelectiveKVDataFixture()
+        self.addCleanup(f.close)
+        state = f.state()
+        f.assert_index(self, f.slots)
+        f.assert_device(self, f.before)
+        # Two non-contiguous pages, two independently selected layer groups.
+        f.restore(state, 0, [[-1, 15, 64, 191, 320], [64, 193, 319, 320, -1]])
+        f.restore(state, 2, [[65, 64], [319, 65]])
+        selected = [(layer, [0, 127, 129, 255], f.slots) for layer in (0, 1)]
+        selected.extend((layer, [0, 1, 255], f.slots) for layer in (2, 3))
+        f.assert_device(self, f.expected(selected))
+        state.materialize()
+        f.assert_device(
+            self,
+            f.expected(
+                [(layer, range(len(f.slots)), f.slots) for layer in range(f.layers)]
+            ),
+        )
+
+
+@unittest.skipUnless(is_npu(), "Requires a real Ascend NPU")
+@unittest.skipUnless(
+    os.environ.get("B3_TEST_ATTENTION") == "1", "Optional fixed-input attention check"
+)
+class TestSelectiveKVAttentionNPU(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if not is_npu_arch35():
+            raise unittest.SkipTest("Packed FP8 sparse attention requires arch35 (A5)")
+
+    def test_fixed_query_and_topk_match_full_restore_with_poisoned_unused_rows(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+
+        f = SelectiveKVDataFixture()
+        self.addCleanup(f.close)
+        generator = torch.Generator().manual_seed(20261203)
+        latent = torch.randn((258, 1, 512), generator=generator).to(
+            "npu", dtype=torch.bfloat16
+        )
+        rope = torch.randn((258, 1, 64), generator=generator).to(
+            "npu", dtype=torch.bfloat16
+        )
+        packer = SimpleNamespace(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            quant_block_size=128,
+            dtype=torch.float8_e4m3fn,
+        )
+        packed = NPUMLATokenToKVPool._pack_dsa_quant_kv_cache(packer, latent, rope)
+        packed_cpu = packed.view(torch.uint8).cpu()
+        for offset, row in enumerate(f.host_rows.tolist()):
+            page, inner = divmod(row, f.page_size)
+            for layer in range(4):
+                f.pool.k_buffer[page, layer, inner, 0].view(torch.uint8).copy_(
+                    packed_cpu[offset]
+                )
+        # The current suffix is produced on device by the ordinary model path.
+        for q in range(2):
+            f.native.k[:, 7, q, 0].view(torch.uint8).copy_(
+                packed[256 + q].view(torch.uint8).expand(4, -1)
+            )
+        state = f.state(prefix_start=0)
+        topk = torch.full((2, 2048), -1, dtype=torch.int32)
+        topk[0, :5] = torch.tensor([0, 127, 128, 255, 256])
+        topk[1, :5] = torch.tensor([2, 128, 200, 256, 257])
+        f.restore(state, 0, topk.tolist())
+        # Construct a full-load reference independently of the selective loader.
+        full = f.native.k[0].clone()
+        for offset, slot in enumerate(f.slots.tolist()):
+            page, inner = divmod(slot, f.page_size)
+            full[page, inner, 0].view(torch.uint8).copy_(
+                packed[offset].view(torch.uint8)
+            )
+        query = torch.randn((2, 16, 576), generator=generator).to(
+            "npu", dtype=torch.bfloat16
+        )
+        backend = SimpleNamespace(
+            qk_rope_head_dim=64,
+            token_to_kv_pool=SimpleNamespace(quant_block_size=128),
+            forward_metadata=SimpleNamespace(
+                block_tables=torch.tensor([[5, 2, 7]], device="npu", dtype=torch.int32)
+            ),
+        )
+        arguments = dict(
+            q_nope=query[..., :512].contiguous(),
+            q_pe=query[..., 512:].contiguous(),
+            topk_indices=topk.to("npu").unsqueeze(1),
+            layer=SimpleNamespace(scaling=576**-0.5),
+            actual_seq_qlen=torch.tensor([2], device="npu", dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([258], device="npu", dtype=torch.int32),
+        )
+        reference = AscendAttnBackend._forward_fp8_sparse(
+            backend, packed_kv=full, **arguments
+        )
+        actual = AscendAttnBackend._forward_fp8_sparse(
+            backend, packed_kv=f.native.k[0], **arguments
+        )
+        self.assertTrue(torch.isfinite(actual).all().item())
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        # The unselected historical rows still carry the sentinel in the sparse input.
+        self.assertFalse(
+            torch.equal(
+                f.native.k[0].view(torch.uint8).cpu(), full.view(torch.uint8).cpu()
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
