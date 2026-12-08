@@ -1,0 +1,103 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/dsv4_prefill_graph.py b/python/sglang/srt/hardware_backend/npu/attention/dsv4_prefill_graph.py
+index 185440de189b2..28d382d45f17e 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/dsv4_prefill_graph.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/dsv4_prefill_graph.py
+@@ -40,15 +40,6 @@
+ # metadata operators to accept zero-length request slots (unverified).
+ MAX_PREFILL_GRAPH_REQS = 1
+ 
+-_KERNEL_METADATA_KEYS = (
+-    "c1a_metadata",
+-    "c4a_metadata",
+-    "c128a_metadata",
+-    "li_quant_metadata",
+-)
+-# Arbitrary floor; the live metadata ops emit far fewer than this.
+-_MIN_KERNEL_METADATA_INTS = 1024
+-
+ 
+ def compress_capacity(num_tokens: int, ratio: int, max_reqs: int) -> int:
+     """Output rows the fused compressor reserves for one token bucket."""
+@@ -158,11 +149,12 @@ def allocate(
+             )
+             state.c128_page_table = torch.zeros((max_reqs, groups), **int32)
+ 
+-        metadata_ints = _MIN_KERNEL_METADATA_INTS
+-        for tensor in seed.kernel_metadata.values():
+-            metadata_ints = max(metadata_ints, tensor.numel())
++        # Every producer has its own fixed ABI width; on CANN 9.2 the sparse
++        # attention metadata is 2048 int32 while the lightning indexer rejects
++        # anything but 1024.
+         state.kernel_metadata = {
+-            key: torch.zeros(metadata_ints, **int32) for key in _KERNEL_METADATA_KEYS
++            key: torch.zeros(tensor.numel(), **int32)
++            for key, tensor in seed.kernel_metadata.items()
+         }
+ 
+         for ratio in state.ratios:
+diff --git a/python/sglang/srt/hardware_backend/npu/graph_runner/breakable_npu_graph_backend.py b/python/sglang/srt/hardware_backend/npu/graph_runner/breakable_npu_graph_backend.py
+index 644c81a63dc20..2579ca9dc0c8c 100644
+--- a/python/sglang/srt/hardware_backend/npu/graph_runner/breakable_npu_graph_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/graph_runner/breakable_npu_graph_backend.py
+@@ -24,19 +24,18 @@
+ 
+ from __future__ import annotations
+ 
+-from typing import TYPE_CHECKING, Any, Callable, Optional
++from typing import TYPE_CHECKING
+ 
+ from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
+ from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
+     BreakableCudaGraphBackend,
+ )
+-from sglang.srt.runtime_context import get_flags, get_forward
++from sglang.srt.runtime_context import get_flags
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+         BaseCudaGraphRunner,
+     )
+-    from sglang.srt.model_executor.runner.shape_key import ShapeKey
+ 
+ 
+ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
+@@ -72,23 +71,3 @@ def __init__(
+                 "alltoallv reads live expert counts from the host, which capture "
+                 "cannot do"
+             )
+-
+-    def capture_one(
+-        self,
+-        shape_key: ShapeKey,
+-        forward_fn: Callable[[], Any],
+-        capture_inputs: Optional[Any] = None,
+-        post_warmup_hook: Optional[Callable[[], None]] = None,
+-    ) -> None:
+-        # Every TP rank runs the capture bucket at the same width; publish that
+-        # layout so ascend_ops skips the live row-count exchange, a host sync
+-        # the captured graph cannot contain.
+-        with get_forward().scoped(
+-            ascend_allgather_row_sizes=[shape_key.size] * self._tp_group.world_size
+-        ):
+-            super().capture_one(
+-                shape_key,
+-                forward_fn,
+-                capture_inputs=capture_inputs,
+-                post_warmup_hook=post_warmup_hook,
+-            )
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py b/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
+index 7e9dae09acb82..92d73c82bd4ce 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
+@@ -563,6 +563,11 @@ def _resolve_allgather_row_sizes(self, local_rows: int, group, device) -> list[i
+                     use_cp=is_cp_active(batch),
+                     use_tp_attn_a2a_scatter=forward.moe_input_attn_tp_sliced,
+                 )
++        if row_sizes is None and is_in_prefill_graph_scope():
++            # A captured segment cannot read the group's counts back from the
++            # device. Capture gives every rank the same per-rank row count, so
++            # the local count stands for the whole group.
++            row_sizes = [local_rows] * dist.get_world_size(group)
+         # Use the same branch on every rank. A local mismatch is an invariant
+         # violation, so it cannot switch this rank to a different collective.
+         if row_sizes is None or len(row_sizes) != dist.get_world_size(group):

@@ -14,8 +14,10 @@ from sglang.test.test_utils import DEFAULT_URL_FOR_TEST
 from sglang.utils import wait_for_server
 
 register_npu_ci(
-    est_time=3600,
-    suite="nightly-acc-16-npu-a3",
+    # TEMP (validation only): 7200 gives run_suite a 10800 s per-case timeout,
+    # so long-tail GPQA generations can finish on the reduced-memory config.
+    est_time=7200,
+    suite="sr1-acc-16-npu-a3",
     nightly=True,
 )
 
@@ -73,7 +75,7 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--watchdog-timeout",
     9000,
     "--mem-fraction-static",
-    0.68,
+    0.59,
     "--prefill-max-requests",
     192,
     "--max-prefill-tokens",
@@ -82,13 +84,12 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     131072,
     "--max-running-requests",
     192,
-    "--dp-size",
+    "--attn-dp-size",
     16,
-    "--enable-dp-attention",
     "--moe-a2a-backend",
-    "deepep",
-    "--deepep-mode",
-    "auto",
+    "ascend_ops",
+    "--moe-ascend-ops-config",
+    '{"prefill":"allgather","decode":"low_latency"}',
     "--quantization",
     "modelslim",
     "--enable-dp-lm-head",
@@ -96,6 +97,10 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "bfloat16",
     "--load-balance-method",
     "round_robin",
+    "--cuda-graph-backend-prefill",
+    "breakable",
+    "--cuda-graph-bs-prefill",
+    128,
     "--speculative-algorithm",
     "DSPARK",
     "--speculative-draft-model-path",
