@@ -48,16 +48,14 @@ ARG PYTORCH_VERSION="2.13.0"
 ARG TORCHVISION_VERSION="0.28.0"
 ARG TORCHAUDIO_VERSION="2.11.0"
 ARG TORCH_NPU_VERSION="2.13.0"
-ARG TORCH_NPU_WHEEL_URL_AARCH64="https://gitcode.com/Ascend/pytorch/releases/download/v26.2.0-pytorch2.13.0/torch_npu-2.13.0-cp312-cp312-manylinux_2_28_aarch64.whl"
-ARG TORCH_NPU_WHEEL_URL_X86_64="https://gitcode.com/Ascend/pytorch/releases/download/v26.2.0-pytorch2.13.0/torch_npu-2.13.0-cp312-cp312-manylinux_2_28_x86_64.whl"
 ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 ARG TRITON_AARCH64="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_34_aarch64.whl"
 ARG TRITON_X86_64="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_34_x86_64.whl"
 
-ARG SGLANG_TAG=feat/hisparse-lim-copysfa-opt-217-mtp
+ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post1
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post3
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -127,7 +125,7 @@ ENV LC_ALL=en_US.UTF-8
 
 RUN git lfs install --system
 
-### Install MemFabric and MemCache
+### Install MemFabric
 RUN set -eux; \
     case "$DEVICE_TYPE" in \
       950) MF_SOC_VERSION="A5" ;; \
@@ -135,8 +133,11 @@ RUN set -eux; \
       *)   echo "Unsupported DEVICE_TYPE for mfcli kernel install: $DEVICE_TYPE" >&2; \
            exit 1 ;; \
     esac; \
-    ${PIP_INSTALL} memfabric-hybrid==1.5.0.dev20261127 -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
-    mfcli kernel install --soc-version "$MF_SOC_VERSION";
+    ${PIP_INSTALL} \
+        "memfabric-hybrid==1.5.0.dev20261127" \
+        -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
+    command -v mfcli; \
+    mfcli kernel install --soc-version "$MF_SOC_VERSION"
 
 RUN ${PIP_INSTALL} \
     wheel==0.45.1 \
@@ -152,17 +153,12 @@ RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3
 
 ### Install PyTorch and PTA
 RUN set -eux; \
-    case "$TARGETARCH" in \
-      arm64) TORCH_NPU_WHEEL="${TORCH_NPU_WHEEL_URL_AARCH64}" ;; \
-      amd64) TORCH_NPU_WHEEL="${TORCH_NPU_WHEEL_URL_X86_64}" ;; \
-      *) echo "Unsupported architecture: $TARGETARCH" >&2; \
-         exit 1 ;; \
-    esac; \
     ${PIP_INSTALL} torch==${PYTORCH_VERSION} \
         torchvision==${TORCHVISION_VERSION} \
         torchaudio==${TORCHAUDIO_VERSION} \
         --index-url https://download.pytorch.org/whl/cpu; \
-    ${PIP_INSTALL} "${TORCH_NPU_WHEEL}"
+    ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
+        --index-url "${TORCH_NPU_INDEX_URL}"
 
 ## Install triton-ascend
 RUN if [ "$TARGETARCH" = "arm64" ]; then \
@@ -175,9 +171,8 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
     fi
 
 #Install SGLang
-RUN git clone https://github.com/McZyWu/sgl-sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
+RUN git clone https://github.com/sgl-project/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
     cd /sgl-workspace/sglang/python && rm -rf pyproject.toml && mv pyproject_npu.toml pyproject.toml && \
-    export SETUPTOOLS_SCM_PRETEND_VERSION=0.5.21 && \
     ${PIP_INSTALL} -v -e .[all_npu]
 
 ENV ASCEND_HOME_PATH=/usr/local/Ascend/cann-${CANN_VERSION}
