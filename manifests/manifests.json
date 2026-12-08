@@ -2,6 +2,57 @@
   "manifests": [
     {
       "schema_version": 1,
+      "image": "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-20161208",
+      "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
+      "generated_at": "2026-12-08T15:38:42.852243+00:00",
+      "build_args": {
+        "CANN_VERSION": "9.2.0",
+        "DEVICE_TYPE": "a3",
+        "OS": "ubuntu22.04",
+        "PYTHON_VERSION": "py3.12",
+        "SGLANG_TAG": "main",
+        "PYTORCH_VERSION": "2.13.0",
+        "TORCHVISION_VERSION": "0.28.0",
+        "TORCHAUDIO_VERSION": "2.11.0",
+        "TORCH_NPU_VERSION": "2.13.0",
+        "TORCH_NPU_INDEX_URL": "https://ascend.devcloud.huaweicloud.com/pypi/simple/",
+        "TRITON_AARCH64": "https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_34_aarch64.whl",
+        "TRITON_X86_64": "https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_34_x86_64.whl",
+        "SGLANG_KERNEL_NPU_TAG": "2026.12.0.post1",
+        "PIP_INDEX_URL": "https://pypi.org/simple/",
+        "PIP_INSTALL": "python3 -m pip install --no-cache-dir"
+      },
+      "git_clones": [
+        {
+          "remote": "https://github.com/sgl-project/sglang",
+          "branch": "main",
+          "dir": "/sgl-workspace/sglang"
+        }
+      ],
+      "declared_pip_pins": [
+        "torch==2.13.0",
+        "torch-npu==2.13.0"
+      ],
+      "sglang": {
+        "dir": "/sgl-workspace/sglang",
+        "remote": "https://github.com/sgl-project/sglang",
+        "branch": "main",
+        "commit": "3d4f0658d19e0db14c20b03f120ba74be814f361",
+        "describe": "router-v0.1.0-1741-g3d4f0658d1",
+        "commit_date": "2026-12-08T06:20:28-08:00"
+      },
+      "os": {
+        "distro": "Ubuntu 22.04.5 LTS",
+        "kernel": "6.8.0-1073-azure",
+        "arch": "aarch64"
+      },
+      "cann": {
+        "toolkit": "latest set_env.sh",
+        "version_files": ""
+      }
+    },
+    {
+      "schema_version": 1,
       "image": "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-20161208",
       "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
       "generated_at": "2026-12-08T15:34:56.265461+00:00",
