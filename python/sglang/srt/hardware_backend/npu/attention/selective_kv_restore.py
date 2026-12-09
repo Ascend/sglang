@@ -53,7 +53,7 @@ def _build_host_selection_mask(
 
 
 class _MLAComponentSource:
-    """A per-layer index or main-KV source for the native L2 transfer engine."""
+    """An all-layer SDMA transfer for either index data or main KV."""
 
     def __init__(self, pool, component):
         self.pool = pool
@@ -74,36 +74,23 @@ class _MLAComponentSource:
         *,
         is_draft=False,
     ):
-        from sglang.srt.mem_cache.pool_host.mla import (
-            transfer_kv_per_layer_kv_split_pf_lf,
-        )
+        from sgl_kernel_npu.operators.data_move import transfer_kv_dim_exchange
 
-        binding = self.pool._npu_layer_bindings[layer_id]
-        if self.component == "index":
-            if binding["device_index_k"] is None:
-                return
-            binding = dict(
-                binding,
-                device_k=binding["device_index_k"],
-                host_k=binding["host_index_k"],
-                device_index_k=None,
-                host_index_k=None,
-            )
-        else:
-            binding = dict(
-                binding,
-                device_index_k=None,
-                host_index_k=None,
-                device_index_k_scale=None,
-                host_index_k_scale=None,
-                device_index_layer_id=None,
-                host_index_layer_id=None,
-            )
-        transfer_kv_per_layer_kv_split_pf_lf(
-            host_indices=host_indices,
+        # SDMA copies a complete page across every layer of one component.
+        # Passing the full buffers preserves the page-first host strides.
+        pool = self.pool
+        native = pool._native_buffers
+        index = self.component == "index"
+        transfer_kv_dim_exchange(
             device_indices=device_indices,
-            **binding,
-            impl="auto",
+            host_indices=host_indices,
+            device_k=native.index_k if index else native.k,
+            host_k=pool.index_k_buffer if index else pool.k_buffer,
+            device_v=native.v,
+            host_v=pool.v_buffer,
+            device_index_k_scale=native.index_scales if index else None,
+            host_index_k_scale=pool.index_k_scale_buffer if index else None,
+            page_size=pool.page_size,
         )
 
 
@@ -165,7 +152,7 @@ class SelectiveKVRestore:
             self.device_slots_cpu,
         )
         completion = self.controller.l2_transfer_engine.submit_host_to_device(
-            [transfer], transfer_layer_id_max=entry.host_pool.layer_num
+            [transfer], transfer_layer_id_max=1
         )
         return completion.finish_event
 
@@ -340,7 +327,7 @@ def configure_selective_restore(cache):
     """Validate the initial, physical-slot MLA scope before enabling the feature."""
     from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
     from sglang.srt.environ import envs
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
     from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
     from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
     from sglang.srt.mem_cache.pool_host.npu_host_memory import ascendc_io_enabled
@@ -362,7 +349,7 @@ def configure_selective_restore(cache):
     controller = cache.cache_controller
     if (
         get_device().device != "npu"
-        or not is_npu_arch35()
+        or not (is_npu_arch35() or is_npu_arch22())
         or not is_deepseek_dsa(config)
         or attention_backends()[0] != "ascend"
         or not get_schedule().disable_overlap_schedule
@@ -392,9 +379,9 @@ def configure_selective_restore(cache):
         or ascendc_io_enabled()
     ):
         raise ValueError(
-            "Selective HiCache restore requires Ascend arch35 DSA with resident "
-            "FULL-only L2, kernel_ascend IO, overlap disabled, and no speculative "
-            "decoding, PP/CP/DP attention, sessions, sparse offload or external storage"
+            "Selective HiCache restore requires Ascend arch22 or arch35 DSA "
+            "with resident FULL-only L2, kernel_ascend IO, overlap disabled, and no "
+            "speculative decoding, PP/CP/DP attention, sessions, sparse offload or external storage"
         )
     anchor = controller.mem_pool_host.anchor_entry
     pool = anchor.host_pool
@@ -402,6 +389,7 @@ def configure_selective_restore(cache):
         not isinstance(pool, MLATokenToKVPoolHost)
         or pool.layout != "page_first_kv_split"
         or pool._is_dummy
+        # The host pool exports this packed-record flag for both INT8 and FP8.
         or not pool.dsa_kv_cache_store_fp8
         or pool.dcp_size != 1
         or pool._layer_shard_enabled
@@ -414,7 +402,8 @@ def configure_selective_restore(cache):
         or pool._target_layer_indices != tuple(range(pool.layer_num))
     ):
         raise ValueError(
-            "Selective HiCache restore requires an unsharded packed FP8 MLA pool with physical slots"
+            "Selective HiCache restore requires an unsharded packed INT8 or FP8 "
+            "MLA pool with physical slots"
         )
     native = pool._native_buffers
     if (

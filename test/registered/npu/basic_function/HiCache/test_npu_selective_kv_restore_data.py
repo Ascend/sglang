@@ -25,16 +25,24 @@ register_npu_ci(est_time=60, suite="extra-b-test-1-npu-a3")
 class SelectiveKVDataFixture:
     page_size = 128
     layers = 4
-    row_bytes = 656  # 512 FP8 latent + 64 BF16 rope + four FP32 scales.
+    row_bytes = 656  # 512 8-bit latent + 64 BF16 rope + four FP32 scales.
     host_pages = 6
     device_pages = 10
 
     def __init__(self):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
+
+        if is_npu_arch35():
+            self.main_dtype = torch.float8_e4m3fn
+        elif is_npu_arch22():
+            self.main_dtype = torch.int8
+        else:
+            raise unittest.SkipTest("Requires Ascend arch22 or arch35")
         self.device = torch.device("npu")
         self.groups = {0: range(2), 2: range(2, 4)}
         self.states = []
 
-        def host_bytes(shape, salt, dtype=torch.float8_e4m3fn):
+        def host_bytes(shape, salt, dtype):
             data = torch.empty(shape, dtype=dtype, pin_memory=True)
             byte_view = data.view(torch.uint8)
             # A seeded byte sequence distinguishes rows, columns and layers.
@@ -47,8 +55,12 @@ class SelectiveKVDataFixture:
             return data
 
         ps, layers = self.page_size, self.layers
-        host_k = host_bytes((self.host_pages, layers, ps, 1, self.row_bytes), 71)
-        capability = resolve_npu_kv_capability(torch.float8_e4m3fn)
+        host_k = host_bytes(
+            (self.host_pages, layers, ps, 1, self.row_bytes),
+            71,
+            self.main_dtype,
+        )
+        capability = resolve_npu_kv_capability(self.main_dtype)
         index_dtype = capability.indexer_kv_dtype
         index_shape = (self.host_pages, len(self.groups), ps, 1, 128)
         host_index = host_bytes(index_shape, 83, index_dtype)
@@ -65,7 +77,7 @@ class SelectiveKVDataFixture:
             0xA5,
             dtype=torch.uint8,
             device=self.device,
-        ).view(torch.float8_e4m3fn)
+        ).view(self.main_dtype)
         device_index = torch.zeros(
             (len(self.groups), self.device_pages, ps, 1, 128),
             dtype=index_dtype,
@@ -76,7 +88,7 @@ class SelectiveKVDataFixture:
         )
         native = MLASplitBuffers(
             k=device_k,
-            v=torch.empty(0, device=self.device, dtype=torch.float8_e4m3fn),
+            v=torch.empty(0, device=self.device, dtype=torch.bfloat16),
             index_k=device_index,
             index_scales=device_scales if capability.indexer_quant else None,
             index_layer_indices=tuple(self.groups),
@@ -93,14 +105,14 @@ class SelectiveKVDataFixture:
             kv_lora_rank=512,
             qk_rope_head_dim=64,
             kv_cache_dim=self.row_bytes,
-            dtype=torch.float8_e4m3fn,
+            dtype=self.main_dtype,
             device=self.device,
             packed_fp8=True,
             native_buffers=lambda: native,
         )
         pool = mla.MLATokenToKVPoolHost.__new__(mla.MLATokenToKVPoolHost)
         pool.layout, pool._is_dummy = "page_first_kv_split", False
-        pool.k_buffer, pool.v_buffer = host_k, torch.empty(0, dtype=torch.float8_e4m3fn)
+        pool.k_buffer, pool.v_buffer = host_k, torch.empty(0, dtype=self.main_dtype)
         pool.index_k_buffer = host_index
         pool.index_k_scale_buffer = host_scales if capability.indexer_quant else None
         pool._native_buffers, pool._native_infos = native, (info,)
@@ -222,13 +234,6 @@ class TestSelectiveKVDataNPU(CustomTestCase):
     os.environ.get("B3_TEST_ATTENTION") == "1", "Optional fixed-input attention check"
 )
 class TestSelectiveKVAttentionNPU(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-        if not is_npu_arch35():
-            raise unittest.SkipTest("Packed FP8 sparse attention requires arch35 (A5)")
-
     def test_fixed_query_and_topk_match_full_restore_with_poisoned_unused_rows(self):
         from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
             AscendAttnBackend,
@@ -248,7 +253,7 @@ class TestSelectiveKVAttentionNPU(CustomTestCase):
             kv_lora_rank=512,
             qk_rope_head_dim=64,
             quant_block_size=128,
-            dtype=torch.float8_e4m3fn,
+            dtype=f.main_dtype,
         )
         packed = NPUMLATokenToKVPool._pack_dsa_quant_kv_cache(packer, latent, rope)
         packed_cpu = packed.view(torch.uint8).cpu()

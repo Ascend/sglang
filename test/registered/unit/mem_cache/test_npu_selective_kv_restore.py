@@ -155,6 +155,24 @@ class TestSelectiveKVRestore(CustomTestCase):
         with self.assertRaises(ValueError):
             restore_module.anchor_groups(3, lambda i: i == 0)
 
+    def test_packed_rows_keep_their_bytes_across_pages(self):
+        from sglang.srt.mem_cache.selective_kv_staging import SelectiveKVStaging
+
+        generator = torch.Generator().manual_seed(73)
+        host = torch.randint(
+            256, (2, 3, 2, 1, 656), dtype=torch.uint8, generator=generator
+        )
+        for dtype in (torch.int8, torch.float8_e4m3fn):
+            with self.subTest(dtype=dtype):
+                device = torch.zeros((3, 2, 2, 1, 656), dtype=torch.uint8)
+                expected = device.clone()
+                # Host row 3 moves to slot 0 and row 0 to slot 2 in layer 1.
+                expected[1, 0, 0] = host[1, 1, 1]
+                expected[1, 1, 0] = host[0, 1, 0]
+                staging = SelectiveKVStaging(host.view(dtype), device.view(dtype), 2, 3)
+                staging.copy(torch.tensor([3, 0]), torch.tensor([0, 2]), [1])
+                self.assertTrue(torch.equal(device, expected))
+
     def test_each_layer_loads_its_query_union_and_completes_history_for_decode(self):
         groups = restore_module.anchor_groups(2, lambda _: False)
         state = self.state([100, 101, 102, 103], "req", groups=groups)
