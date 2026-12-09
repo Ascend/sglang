@@ -423,4 +423,5 @@ def configure_selective_restore(cache):
     )
     if not set(groups).issubset(native.index_layer_indices):
         raise ValueError("Every selective restore anchor must have an index-K slot")
+    pool.selective_full_page_sdma = True
     return groups

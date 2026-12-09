@@ -3,6 +3,7 @@
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -11,8 +12,9 @@ from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
     restore_selected_main_kv,
 )
 from sglang.srt.hardware_backend.npu.kv_capability import resolve_npu_kv_capability
+from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache.device_pool_info import MLABufferInfo, MLASplitBuffers
-from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
+from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host import mla
 from sglang.srt.mem_cache.selective_kv_staging import SelectiveKVStaging
 from sglang.srt.utils import is_npu
@@ -227,6 +229,56 @@ class TestSelectiveKVDataNPU(CustomTestCase):
                 [(layer, range(len(f.slots)), f.slots) for layer in range(f.layers)]
             ),
         )
+
+    def test_host_writeback_matches_device_bytes(self):
+        f = SelectiveKVDataFixture()
+        self.addCleanup(f.close)
+        pool = f.pool
+        pool._layer_shard_enabled = False
+        pool.dcp_size, pool.dcp_rank = 1, 0
+
+        pool.selective_full_page_sdma = True
+        components = [
+            (pool.k_buffer, f.native.k),
+            (pool.index_k_buffer, f.native.index_k),
+        ]
+        if f.native.index_scales is not None:
+            components.append((pool.index_k_scale_buffer, f.native.index_scales))
+        # The two page pairs appear in different orders on host and device.
+        hp = f.host_rows[:: f.page_size] // f.page_size
+        dp = f.slots[:: f.page_size] // f.page_size
+        expected = []
+        generator = torch.Generator().manual_seed(421)
+        for host, device in components:
+            src = torch.randint(
+                256,
+                device.view(torch.uint8).shape,
+                generator=generator,
+                dtype=torch.uint8,
+            )
+            device.view(torch.uint8).copy_(src)
+            host_ref = host.view(torch.uint8).clone()
+            host_ref[hp] = src.transpose(0, 1)[dp]
+            device_ref = torch.zeros_like(src)
+            device_ref[:, dp] = src[:, dp]
+            expected.append((host_ref, device_ref))
+
+        controller = SimpleNamespace(io_backend="kernel_ascend", device=f.device)
+        with patch.dict(os.environ, {"SGLANG_HICACHE_HOST_MEM_BACKEND": ""}):
+            h, d = HiCacheController.move_indices(
+                controller, f.host_rows, f.slots.to(f.device)
+            )
+            transfers = [L2Transfer(pool, None, h, d)]
+            engine = f.controller.l2_transfer_engine
+            engine.submit_device_to_host(transfers).finish_event.synchronize()
+            for (host, device), (host_ref, _) in zip(components, expected):
+                self.assertTrue(torch.equal(host.view(torch.uint8), host_ref))
+                device.view(torch.uint8).zero_()
+            engine.submit_host_to_device(
+                transfers, transfer_layer_id_max=f.layers
+            ).finish_event.synchronize()
+            for (_, device), (_, device_ref) in zip(components, expected):
+                self.assertTrue(torch.equal(device.view(torch.uint8).cpu(), device_ref))
 
 
 @unittest.skipUnless(is_npu(), "Requires a real Ascend NPU")
