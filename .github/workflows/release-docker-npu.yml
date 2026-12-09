@@ -73,7 +73,7 @@ jobs:
           provenance: false
           sbom: false
           build-args: |
-            SGLANG_KERNEL_NPU_TAG=2026.12.0.post1
+            SGLANG_KERNEL_NPU_TAG=2026.12.0.post3
             CANN_VERSION=9.2.0
             DEVICE_TYPE=${{ matrix.device_type }}
 
@@ -122,7 +122,7 @@ jobs:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       dockerfile: docker/npu_cann9.2.0.Dockerfile
       build_args: |
-        SGLANG_KERNEL_NPU_TAG=2026.12.0.post1
+        SGLANG_KERNEL_NPU_TAG=2026.12.0.post3
         CANN_VERSION=9.2.0
         DEVICE_TYPE=${{ matrix.device_type }}
       artifact_name: image-manifest-cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
