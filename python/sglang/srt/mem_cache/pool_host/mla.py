@@ -766,6 +766,23 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
 
+    def load_main_rows_for_layers(self, host_rows, device_slots, layer_ids):
+        from sglang.srt.mem_cache.selective_kv_staging import SelectiveKVStaging
+
+        staging = getattr(self, "_selective_staging", None)
+        if staging is None:
+            staging = self._selective_staging = SelectiveKVStaging(
+                self.k_buffer, self._native_buffers.k, self.page_size, self.layer_num
+            )
+        return staging.copy(host_rows, device_slots, layer_ids)
+
+    def destroy(self):
+        staging = getattr(self, "_selective_staging", None)
+        if staging is not None:
+            staging.close()
+            self._selective_staging = None
+        super().destroy()
+
     def _backup_from_device_per_layer(
         self,
         host_indices,

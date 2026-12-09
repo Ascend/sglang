@@ -340,6 +340,7 @@ class InitLoadBackParams:
     host_hit_length: int
     mem_quota: Optional[int] = None
     req: Optional[Req] = None
+    allow_selective: bool = False
 
 
 class MatchResult(NamedTuple):
@@ -778,7 +779,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         auxiliary-only load or a recompute fallback."""
         raise NotImplementedError()
 
-    def load_back_is_cache_owned(self) -> bool:
+    def load_back_is_cache_owned(self, req: Optional[Req] = None) -> bool:
         """Whether the slots loaded by ``init_load_back`` belong to this cache.
 
         False means they belong to the request, which inserts them like any

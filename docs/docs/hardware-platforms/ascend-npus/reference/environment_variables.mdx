@@ -18,6 +18,16 @@ This document provides a list of commonly used environment variables and aims to
   </thead>
   <tbody>
     <tr>
+      <td><code>SGLANG_NPU_DSA_INDEXER_KV_BF16</code></td>
+      <td>Uses BF16 index-K and the unquantized DSA indexer with packed FP8 main KV on Ascend arch35.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE</code></td>
+      <td>Restores index-K before DSA prefill, then restores only selected main-KV rows. Supports packed INT8 MLA on arch22 (including A3) and packed FP8 MLA on arch35 (A5). Requires resident FULL-only HiCache, physical device slots, <code>kernel_ascend</code> IO, <code>page_first_kv_split</code>, and disabled overlap scheduling.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_USE_MLAPO</code></td>
       <td>Adopts the <code>MLAPO</code> fusion operator in the attention <br/> preprocessing stage of the MLA model.</td>
       <td><code>false</code></td>
@@ -84,6 +94,12 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
   </tbody>
 </table>
+
+### Selective HiCache restore
+
+Set `SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE=1` on every rank before starting the server to opt in. On A3, use `--kv-cache-dtype int8 --dtype bfloat16` with the default BF16 index-K. On A5, use `--kv-cache-dtype fp8_e4m3` and set `SGLANG_NPU_DSA_INDEXER_KV_BF16=1` if you want BF16 index-K. This path preserves DSA's top-k and attention operations. Incomplete device pages remain private to the request. If generation continues, the remaining main-KV rows are restored before the second output token; this can increase the first decode interval. Active restores use eager prefill, and decode can resume its normal graph path after completion.
+
+Chunked prefill, beam requests, and mixed decode/extend admission use ordinary full restore. Compressed index-K, speculative decoding, PP/CP/DP attention, shared or translated device slots, sessions, HiSparse, sparse KV offload, MemFabric/ACL AIV host backends, and external storage are outside this initial scope. Unsupported static configurations are rejected at HiCache initialization.
 
 ### Kimi-K3 speculative attention
 
