@@ -17,6 +17,7 @@ import mmap
 import os
 import re
 import time
+from bisect import bisect_left, bisect_right
 from typing import Optional
 
 import msgspec
@@ -118,6 +119,14 @@ def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
     fp32_bits = exponent * (1 << 23)
     # Byte zero represents 2**-127, which needs a nonzero FP32 fraction.
     return fp32_bits.view(torch.float32).masked_fill(exponent == 0, 2.0**-127)
+
+
+def _dequantize_engram_rows(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Apply one decoded scale per weight block and return BF16 embedding rows."""
+    rows = (
+        weight.float().unflatten(-1, (-1, FP8_BLOCK_SIZE)) * scale.float().unsqueeze(-1)
+    ).flatten(-2)
+    return rows.to(torch.bfloat16)
 
 
 def _is_prime(n: int) -> bool:
@@ -1321,7 +1330,8 @@ class EngramEmbedding(nn.Module):
         self._sort_host_reads = False
         self.staged_by_scheduler = False
         self.peer: Optional[_PeerShards] = None
-        config = resolve_engram_config(len(column_bounds) - 1)
+        self._num_hash_columns = len(column_bounds) - 1
+        config = resolve_engram_config(self._num_hash_columns)
         int8_storage = storage is not None
         if int8_storage:
             if mxfp4:
@@ -1346,7 +1356,8 @@ class EngramEmbedding(nn.Module):
             ):
                 raise ValueError("INT8 Engram requires device-local table shards")
         self.lookup = config.lookup
-        self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+        self._cols_per_rank = cols_per_rank(self._num_hash_columns, self.tp_size)
+        self._owned_hash_columns: slice | None = None
         if config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
@@ -1392,6 +1403,14 @@ class EngramEmbedding(nn.Module):
                 ),
                 requires_grad=False,
             )
+            if int8_storage and self.rows:
+                # Row-balanced shards can split a hash column at either end.
+                first_column = bisect_right(column_bounds, self.row_start) - 1
+                end_column = bisect_left(column_bounds, row_end)
+                owned_columns = end_column - first_column
+                # The restricted lookup still materializes a full-width output.
+                if owned_columns <= self._num_hash_columns // 2:
+                    self._owned_hash_columns = slice(first_column, end_column)
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
 
@@ -1585,7 +1604,7 @@ class EngramEmbedding(nn.Module):
         per-rank host shards zero unowned rows and the all-reduce reassembles."""
         if indices.shape[0] == 0:
             return self.new_rows(indices)
-        values = self._owned_rows(indices)
+        values = self._owned_hash_rows(indices)
         if self.tp_size > 1:
             values = self._reduce_owned_rows(values)
         return values
@@ -1628,11 +1647,8 @@ class EngramEmbedding(nn.Module):
                 weight, scale = weight[local], scale[local]
                 if self.mxfp4:
                     weight = unpack_mxfp4_rows(weight)
-            values = (
-                weight.float().unflatten(-1, (-1, FP8_BLOCK_SIZE))
-                * scale.float().unsqueeze(-1)
-            ).flatten(-2)
-            return values.to(torch.bfloat16).masked_fill(~owned.unsqueeze(-1), 0)
+            values = _dequantize_engram_rows(weight, scale)
+            return values.masked_fill(~owned.unsqueeze(-1), 0)
         out = self.new_rows(indices)
         engram_gather(
             *self._table_ptrs(),
@@ -1676,7 +1692,7 @@ class EngramEmbedding(nn.Module):
         """Look up the owned rows of every rank's `ids`; a reduce-scatter hands each
         rank its own tokens' rows."""
         group = get_parallel().tp_group
-        values = self._owned_rows(ids).view(ids.shape[0], -1)
+        values = self._owned_hash_rows(ids).view(ids.shape[0], -1)
         if len(set(sizes)) > 1:
             return group.reduce_scatterv(values, sizes=sizes)
         # Equal counts (MAX_LEN batches, CUDA graphs) take the fixed-size collective.
@@ -1741,6 +1757,43 @@ class EngramEmbedding(nn.Module):
             return None
         return list(sizes)
 
+    def _gather_owned_hash_columns(
+        self, indices: torch.Tensor, columns: slice
+    ) -> torch.Tensor:
+        """Look up this shard's columns and return the full-width collective input."""
+        # Padding can put ID 0 in any column, even outside this slice.
+        if self.row_start == 0:
+            # Row 0 is local. Read it directly so replay sees current weights
+            # without an index tensor or an ownership mask for this one row.
+            row_zero = _dequantize_engram_rows(
+                self.weight[:1], _e8m0_to_float(self.scale[:1])
+            )
+            # Keep the full result contiguous even for a strided hash-ID view.
+            zero_ids = indices.contiguous().unsqueeze(-1) == 0
+            values = torch.where(zero_ids, row_zero, 0)
+        else:
+            values = self.new_rows(indices).zero_()
+        # _owned_rows masks the IDs in boundary columns shared by two shards.
+        local_ids = indices[:, columns].contiguous()
+        values[:, columns].copy_(self._owned_rows(local_ids))
+        return values
+
+    def _owned_hash_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        """Look up a full-width hash-ID tensor: each column contains IDs in
+        its own row interval, plus zero for padding.
+        """
+        columns = self._owned_hash_columns
+        if (
+            columns is not None
+            and indices.device.type == "npu"
+            and self.weight.dtype == torch.int8
+            and self.scale.dtype == torch.uint8
+            and indices.ndim == 2
+            and indices.shape[1] == self._num_hash_columns
+        ):
+            return self._gather_owned_hash_columns(indices, columns)
+        return self._owned_rows(indices)
+
     def _dp_global_buffer_lookup(
         self,
         indices: torch.Tensor,
@@ -1759,7 +1812,7 @@ class EngramEmbedding(nn.Module):
         )
         if rows == 0:
             return self.new_rows(indices)
-        values = self._owned_rows(ids_global).view(rows, -1)
+        values = self._owned_hash_rows(ids_global).view(rows, -1)
         local = torch.empty(
             (indices.shape[0], values.shape[1]),
             dtype=values.dtype,
