@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import copy
 import functools
 import logging
 import math
+import os
 from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
@@ -69,6 +69,37 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+
+def _prepare_a3_cp_page8(blocks, key_lengths, table, num_physical_pages):
+    """Pack the producer's unique blocks in score order; place the partial page last."""
+    ids = blocks[:, 0]
+    end = key_lengths[:, None]
+    _, width = ids.shape
+    live = (ids >= 0) & (ids < table.shape[1] * 8) & (ids * 8 < end)
+    safe = ids.masked_fill(~live, 0)
+    page = table.gather(1, (safe // 8).long())
+    live &= (page >= 0) & (page < num_physical_pages)
+    physical = page * 8 + safe % 8
+    full = live & ((ids + 1) * 8 <= end)
+    scanned = torch.cumsum(full, dim=1, dtype=torch.int32)
+    full_pages = scanned[:, -1]
+    destination = torch.where(full, scanned - 1, full_pages[:, None])
+    destination = destination.masked_fill(~live, width).long()
+    logical_out = ids.new_zeros((ids.shape[0], width + 1))
+    physical_out = torch.zeros_like(logical_out)
+    logical_out.scatter_(1, destination, safe.masked_fill(~live, 0))
+    physical_out.scatter_(1, destination, physical.masked_fill(~live, 0))
+    tail = (end - ids * 8).masked_fill(~(live & ~full), 0).amax(dim=1)
+    used = full_pages * 8 + tail
+    offsets = torch.arange(ids.shape[0] + 1, dtype=torch.int32, device=ids.device)
+    return (
+        logical_out[:, :width].contiguous(),
+        physical_out[:, :width].contiguous(),
+        used * 2,
+        used.clamp_min(1),
+        offsets,
+    )
 
 
 # Ascend 950 kv-quant KV layout: nope is quantized in groups of 64 and the RoPE half is
@@ -1833,14 +1864,56 @@ class LowRatioCompressAscendBackendMixin:
             )
         q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
         if not is_npu_arch35():
-            indices, _ = _dsv41_a3_ops().sparse_indexer(
-                q_packed,
-                self.token_to_kv_pool.get_index_k(layer.layer_id),
-                w,
-                self._dsv4_index_topk,
-                candidate_indices,
-                candidate_block_size=indexer.candidate_block_size,
-                **self._dsv41_a3_index_kwargs(forward_batch, ratio),
+            index_k = self.token_to_kv_pool.get_index_k(layer.layer_id)
+            kwargs = self._dsv41_a3_index_kwargs(forward_batch, ratio)
+            stock = _dsv41_a3_ops().sparse_indexer
+            table = kwargs["block_table"]
+            lengths = kwargs["seqused_k"]
+            if (
+                os.environ.get("SGLANG_A3_CP_PREFILL_PAGE8") == "1"
+                and forward_batch.forward_mode.is_context_parallel_extend()
+                and getattr(fm, "dsv41_cp_kv_lens", None) is not None
+                and ratio == 1
+                and table.shape[0] == t
+                and table.shape[1] >= 512
+                and lengths.shape == (t,)
+                and q_packed.dtype == torch.bfloat16
+                and q_packed.shape == (t, 32, 128)
+                and index_k.is_contiguous()
+                and index_k.shape[1:] == (64, 1, 128)
+                and candidate_indices.shape == (t, 1, 2048)
+                and indexer.candidate_block_size == 8
+                and self._dsv4_index_topk == 512
+            ):
+                from page8_exact_guard import score_eight_with_stock_ties
+
+                cached = getattr(fm, "dsv41_cp_page8_plan", None)
+                if cached is None or cached[0] != index_k.shape[0]:
+                    prepared = _prepare_a3_cp_page8(
+                        candidate_indices, lengths, table, index_k.shape[0]
+                    )
+                    fm.dsv41_cp_page8_plan = (index_k.shape[0], prepared)
+                else:
+                    prepared = cached[1]
+                scored = score_eight_with_stock_ties(
+                    q_packed, index_k, w, prepared, self._dsv4_index_topk, stock,
+                    candidate_indices, kwargs["cu_seqlens_q"], lengths, table,
+                )
+                if not getattr(self, "_logged_page8_cp_prefill", False):
+                    expected, _ = stock(
+                        q_packed, index_k, w, self._dsv4_index_topk,
+                        candidate_indices, candidate_block_size=8, **kwargs,
+                    )
+                    torch.testing.assert_close(
+                        scored, expected.view(t, -1), rtol=0, atol=0, check_dtype=False
+                    )
+                    logger.info("Ascend Page8 exact index check passed: q=%s table=%s",
+                                tuple(q_packed.shape), tuple(table.shape))
+                    self._logged_page8_cp_prefill = True
+                return scored
+            indices, _ = stock(
+                q_packed, index_k, w, self._dsv4_index_topk, candidate_indices,
+                candidate_block_size=indexer.candidate_block_size, **kwargs,
             )
             return indices.view(t, -1)
         page_table = getattr(fm, f"c{ratio}_index_page_table", None)
@@ -3559,7 +3632,7 @@ class DeepseekV4AscendAttnBackend(
             fm.kernel_metadata = {}
             # Builders consume positions and sequence lengths in the same
             # one-query-per-row geometry as the local page tables.
-            local_batch = copy.copy(forward_batch)
+            local_batch = copy(forward_batch)
             local_batch.positions = local_positions
             local_batch.batch_size = local_t
             local_batch.seq_lens = fm.actual_seq_lengths_kv
