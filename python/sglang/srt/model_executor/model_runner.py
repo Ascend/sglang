@@ -992,6 +992,15 @@ class ModelRunner:
             start_layer=self.layer_info.start_layer,
         )
 
+    def get_pp_proxy_hc_pre_width(self) -> int:
+        # The draft runner has its own PP group, including during recapture.
+        if self.pp_group.world_size == 1 or self.pp_group.is_first_rank:
+            return 0
+        hf_config = self.model_config.hf_text_config
+        if getattr(hf_config, "hc_pre_from_prev_sublayer", False):
+            return int(hf_config.hc_mult)
+        return 0
+
     def decode_num_tokens_per_req(
         self, *, num_draft_tokens: Optional[int] = None
     ) -> int:
@@ -2165,6 +2174,12 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        # The graph runners refresh only the keys the live proxy carries; a
+        # missing mhc_pre would replay the previous batch's rows.
+        misc_utils.validate_pp_proxy_mhc_pre(
+            pp_proxy_tensors=pp_proxy_tensors,
+            width=self.get_pp_proxy_hc_pre_width(),
+        )
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)

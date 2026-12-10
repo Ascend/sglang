@@ -49,6 +49,7 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
+    get_dsv41_spec_layout,
     get_qsa_pending_state_indices,
     poll_and_all_reduce,
     poll_and_all_reduce_attn_cp_tp_group,
@@ -3843,6 +3844,34 @@ def _make_dsv4_draft(*, unified, mapping=None, swa_valid_from=None):
 
 
 class TestDSV4DraftStateRegistration(unittest.TestCase):
+    def test_dspark_pp_only_last_stage_registers_draft_swa(self):
+        kv_args = KVArgs()
+        kv_args.mla_compression_ratios = [0, 2, 1]
+        layout = {"num_draft_tokens": 7, "compression_ratios": [0, 2, 1]}
+        parallel = SimpleNamespace(
+            pp_size=2, pp_rank=0, pp_group=SimpleNamespace(is_last_rank=False)
+        )
+        spec = SimpleNamespace(
+            speculative_algorithm="DSPARK", speculative_num_draft_tokens=7
+        )
+        module = "sglang.srt.disaggregation.utils"
+        with (
+            patch(f"{module}.get_parallel", return_value=parallel),
+            patch(f"{module}.get_spec", return_value=spec),
+        ):
+            kv_args.state_types = [StateType.SWA, StateType.DSV4_REQUEST_STATE]
+            self.assertEqual(get_dsv41_spec_layout(kv_args), layout)
+            parallel.pp_rank = 1
+            parallel.pp_group.is_last_rank = True
+            with self.assertRaisesRegex(RuntimeError, "stage 1.*expected 2"):
+                get_dsv41_spec_layout(kv_args)
+            kv_args.state_types.append(StateType.SWA)
+            self.assertEqual(get_dsv41_spec_layout(kv_args), layout)
+            parallel.pp_rank = 0
+            parallel.pp_group.is_last_rank = False
+            with self.assertRaisesRegex(RuntimeError, "stage 0.*expected 1"):
+                get_dsv41_spec_layout(kv_args)
+
     def test_draft_state_is_a_separate_component(self):
         mapping = torch.arange(16)
         cases = [

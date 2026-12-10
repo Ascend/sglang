@@ -205,30 +205,49 @@ def test_replay_respects_attention_cpu_length_capability(
         backend.replay_with_input_update.assert_not_called()
 
 
-def test_device_length_graph_loads_inputs_and_slices_output_without_host_update():
+@pytest.mark.parametrize("preplanned", [False, True])
+def test_device_length_graph_loads_inputs_and_slices_output_without_host_update(
+    preplanned,
+):
     backend, runner, attention = make_backend(dspark=True, width=7, bs=1, raw_bs=1)
     attention.needs_cpu_seq_lens = False
     runner.model_runner.device_timer = None
     runner.model_context = nullcontext
     runner.load_batch = mock.Mock()
-    runner._replay_graph_key = "key"
+    key = runner_mod.ShapeKey(size=1)
+    runner._replay_graph_key = key
     runner.raw_num_token = 7
+    runner.buffers = SimpleNamespace(
+        input_ids=torch.zeros(8, dtype=torch.int64),
+        positions=torch.zeros(8, dtype=torch.int64),
+        pp_proxy_tensors={
+            "hidden_states": torch.zeros(8, 16),
+            "mhc_pre": torch.zeros(8, 4),
+        },
+    )
+    proxy = runner_mod.PPProxyTensors(
+        {"hidden_states": torch.ones(7, 16), "mhc_pre": torch.full((7, 4), 2.0)}
+    )
     runner.is_dllm = False
     runner._process_output_after_replay = lambda output, batch: output
     runner.backend = backend
     graph = SimpleNamespace(replay=mock.Mock())
-    backend._graphs = {"key": graph}
+    backend._graphs = {key: graph}
     backend._outputs = {
-        "key": runner_mod.LogitsProcessorOutput(
+        key: runner_mod.LogitsProcessorOutput(
             next_token_logits=None, hidden_states=torch.ones(8, 16)
         )
     }
-    backend.prepare_replay = mock.Mock(return_value=False)
     backend.replay_with_input_update = mock.Mock(
         side_effect=AssertionError("unexpected host update")
     )
     batch = SimpleNamespace(
-        forward_mode=SimpleNamespace(name="TARGET_VERIFY"), seq_lens_cpu=None
+        forward_mode=SimpleNamespace(name="TARGET_VERIFY"),
+        seq_lens_cpu=None,
+        input_ids=torch.arange(7),
+        positions=torch.arange(7),
+        mrope_positions=None,
+        needs_forward_metadata_init=lambda: not preplanned,
     )
     with (
         mock.patch.object(
@@ -239,8 +258,16 @@ def test_device_length_graph_loads_inputs_and_slices_output_without_host_update(
             runner_mod.envs.SGLANG_LOG_DECODE_GRAPH_KEY, "get", return_value=False
         ),
     ):
-        actual = runner.execute(batch)
-    runner.load_batch.assert_called_once_with(batch, None)
+        actual = runner.execute(batch, proxy)
+    if preplanned:
+        runner.load_batch.assert_not_called()
+        for name, tensor in proxy.tensors.items():
+            torch.testing.assert_close(
+                runner.buffers.pp_proxy_tensors[name][:7], tensor
+            )
+        torch.testing.assert_close(runner.buffers.input_ids[:7], batch.input_ids)
+    else:
+        runner.load_batch.assert_called_once_with(batch, proxy)
     graph.replay.assert_called_once_with()
     backend.replay_with_input_update.assert_not_called()
     assert actual.hidden_states.shape == (7, 16)

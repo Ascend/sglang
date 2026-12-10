@@ -2414,6 +2414,24 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 planner.calculate_pool_sizes(budget, 256).max_total_num_tokens, 512
             )
 
+    def test_npu_v41_swa_only_stage_checks_fixed_budget(self):
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        with (
+            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
+            self._planner(
+                "v41", None, 128, 128, [0, 1], [1], stage=(0, 1), npu=True
+            ) as planner,
+        ):
+            planner.swa_cap_tokens = 256
+            planner.bytes_per_full_token = planner._get_bytes_per_full_token()
+            self.assertEqual(planner.bytes_per_full_token, 0)
+            budget = (256 + 128) * 1024  # SWA rows plus the physical padding page.
+            config = planner.calculate_pool_sizes(budget, 128)
+            self.assertEqual(config.swa_max_total_num_tokens, 256)
+            self.assertGreater(config.max_total_num_tokens, 256)
+            with self.assertRaisesRegex(RuntimeError, "DSV4 fixed pools"):
+                planner.calculate_pool_sizes(budget - 1, 128)
+
     def test_npu_v4_budget_uses_bf16_kv_rows(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"
         with (

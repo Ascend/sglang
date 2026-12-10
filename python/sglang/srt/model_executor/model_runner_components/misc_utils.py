@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
+import torch
+
 from sglang.srt.arg_groups.choices import (
     CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS,
 )
@@ -99,6 +101,37 @@ def resolve_pp_proxy_residual_num_blocks(
     if block_size is None:
         return None
     return (start_layer + block_size - 1) // block_size
+
+
+def validate_pp_proxy_mhc_pre(*, pp_proxy_tensors: Any, width: int) -> None:
+    """Check the proxy before copying into captured mHC buffers."""
+    if width <= 0:
+        return
+    if pp_proxy_tensors is None:
+        raise ValueError("This pipeline stage requires an mHC pre-mix proxy")
+    tensors = pp_proxy_tensors.tensors
+    pre = tensors.get("mhc_pre")
+    if pre is None:
+        raise ValueError(
+            "PP proxy is missing 'mhc_pre' required by this stage; the "
+            "previous stage must send its last sublayer's pre-mix"
+        )
+    if pre.dtype != torch.float32 or pre.dim() != 2 or pre.shape[1] != width:
+        raise ValueError(
+            "PP proxy 'mhc_pre' has the wrong layout: expected fp32 [T, "
+            f"{width}], got {pre.dtype} {tuple(pre.shape)}"
+        )
+    hidden = tensors.get("hidden_states")
+    if hidden is None:
+        raise ValueError(
+            "PP proxy is missing 'hidden_states' required by this stage; the "
+            "graph replay would keep the previous batch's rows"
+        )
+    if pre.shape[0] != hidden.shape[0]:
+        raise ValueError(
+            "PP proxy 'mhc_pre' rows must match 'hidden_states': "
+            f"{pre.shape[0]} != {hidden.shape[0]}"
+        )
 
 
 @runtime_checkable

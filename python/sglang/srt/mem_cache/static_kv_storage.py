@@ -887,13 +887,11 @@ def _static_owner_region(token_to_kv_pool) -> Region:
         ptrs, lens, item_lens = token_to_kv_pool.get_sparse_kv_buf_infos()
     else:
         ptrs, lens, item_lens = token_to_kv_pool.get_contiguous_buf_infos()
-    # Wrapped pools, MiniMax sparse pools, and NPU MLA/DSV4 pools report
-    # per-entry layer ids for the peers to pair by.
+    # NPU DSV4 pools report the layer IDs in their ratio-grouped export order.
     layer_ids = (
         token_to_kv_pool.get_kv_layer_ids()
         if token_to_kv_pool.layer_router.wrapped_view() is not None
-        or isinstance(token_to_kv_pool, MiniMaxSparseKVPool)
-        or isinstance(token_to_kv_pool, NPUMLATokenToKVPool)
+        or isinstance(token_to_kv_pool, (MiniMaxSparseKVPool, NPUMLATokenToKVPool))
         or (is_npu() and _is_dsv4_npu(token_to_kv_pool))
         else ()
     )
@@ -1065,15 +1063,32 @@ def _static_state_entries(
                         ring_item_lens,
                     )
             if hasattr(token_to_kv_pool, "get_request_state_buf_infos"):
-                c128_ptrs, c128_lens, c128_item_lens = (
+                request_ptrs, request_lens, request_item_lens = (
                     token_to_kv_pool.get_request_state_buf_infos()
                 )
-                if c128_ptrs:
+                dsv41_request_state = (
+                    is_npu()
+                    and _is_dsv4_npu(token_to_kv_pool)
+                    and 2 in token_to_kv_pool.compression_ratios[:total_kv_layers]
+                )
+                # Keep this component ahead of draft state on every V4.1 PP
+                # stage when the decode peer has ratio-2 request state.
+                needs_placeholder = (
+                    dsv41_request_state
+                    and total_kv_layers is not None
+                    and len(token_to_kv_pool.stage_layer_ids) < total_kv_layers
+                )
+                if request_ptrs or needs_placeholder:
                     add(
                         StateType.DSV4_REQUEST_STATE,
-                        c128_ptrs,
-                        c128_lens,
-                        c128_item_lens,
+                        request_ptrs,
+                        request_lens,
+                        request_item_lens,
+                        layer_ids=(
+                            token_to_kv_pool.get_request_state_layer_ids()
+                            if request_ptrs and dsv41_request_state
+                            else None
+                        ),
                     )
         elif router.wrapped_view() is not None:
             dim = (
@@ -1315,11 +1330,18 @@ def _static_state_entries(
             draft_state_type = StateType.SWA
 
         if draft_ptrs:
+            # A PP prefill stage registers only the last stage's draft entries;
+            # the ids keep the PP=1 decode peer from pairing positionally.
             add(
                 draft_state_type,
                 draft_ptrs,
                 draft_lens,
                 draft_item_lens,
+                layer_ids=(
+                    draft_token_to_kv_pool.get_swa_state_layer_ids()
+                    if hasattr(draft_token_to_kv_pool, "get_swa_state_layer_ids")
+                    else None
+                ),
             )
         row_ptrs, row_lens, row_item_lens = (
             draft_token_to_kv_pool.get_swa_valid_from_buf_infos()
