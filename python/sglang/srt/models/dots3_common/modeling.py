@@ -36,9 +36,6 @@ from typing import (
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-from transformers import PretrainedConfig
-
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.batch_overlap.two_batch_overlap import (
@@ -51,6 +48,11 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hardware_backend.npu.dots3.plan import (
+    require_dots3_device,
+    select_attn_path,
+    stored_attention_backend,
+)
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import dsa_indexer_cls
@@ -125,16 +127,19 @@ from sglang.srt.utils import (
     ceil_align,
     ceil_div,
     is_cuda,
+    is_npu,
     log_info_on_rank0,
 )
+from torch import nn
+from transformers import PretrainedConfig
 
 _is_cuda = is_cuda()
+_is_npu = is_npu()
 _is_fp8_fnuz = is_fp8_fnuz()
 
 # Import-time CUDA kernels would block processor imports on CPU CI.
 if _is_cuda:
     from sgl_kernel import merge_state_v2
-
     from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 else:
     merge_state_v2 = None
@@ -142,8 +147,86 @@ else:
 
 
 def _require_cuda() -> None:
-    if not _is_cuda:
-        raise RuntimeError("Dots3 model only supports CUDA backend.")
+    require_dots3_device(_is_cuda, _is_npu)
+
+
+def _npu_alt_stream():
+    """Side stream for Ascend. torch_npu is imported only when an NPU exists."""
+    if is_npu():
+        import torch_npu
+
+        # The import registers torch.npu. Keep the name used so it is not dropped.
+        del torch_npu
+        return torch.npu.Stream()
+    return None
+
+
+def _current_compute_stream():
+    if _is_cuda:
+        return torch.cuda.current_stream()
+    if _is_npu:
+        return torch.npu.current_stream()
+    raise RuntimeError("Dots3 model supports CUDA and Ascend NPU.")
+
+
+def _on_compute_stream(stream):
+    if _is_cuda:
+        return torch.cuda.stream(stream)
+    if _is_npu:
+        return torch.npu.stream(stream)
+    raise RuntimeError("Dots3 model supports CUDA and Ascend NPU.")
+
+
+def _merge_state_torch(output, lse, accum_output, accum_lse, tmp_output, tmp_lse):
+    """In-place merge used when the CUDA merge_state_v2 kernel is absent."""
+    p_lse = lse.to(torch.float32)
+    s_lse = accum_lse.to(torch.float32)
+    neg_inf = torch.full((), -torch.inf, dtype=torch.float32, device=p_lse.device)
+    p_lse = torch.where(torch.isinf(p_lse), neg_inf, p_lse)
+    s_lse = torch.where(torch.isinf(s_lse), neg_inf, s_lse)
+    max_lse = torch.maximum(p_lse, s_lse)
+    p_exp = torch.exp(p_lse - max_lse)
+    s_exp = torch.exp(s_lse - max_lse)
+    out_se = p_exp + s_exp
+    tmp_lse.copy_(torch.log(out_se) + max_lse)
+    p_scale = (p_exp / out_se).unsqueeze(-1)
+    s_scale = (s_exp / out_se).unsqueeze(-1)
+    merged = output.to(torch.float32) * p_scale + accum_output.to(torch.float32) * s_scale
+    tmp_output.copy_(merged.to(dtype=tmp_output.dtype))
+
+
+def _backend_is_ascend(backend) -> bool:
+    seen = set()
+    stack = [backend]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if "Ascend" in type(current).__name__:
+            return True
+        for attr in (
+            "backend",
+            "_active_backend",
+            "prefill_backend",
+            "decode_backend",
+            "swa_backend",
+            "dsa_backend",
+        ):
+            child = getattr(current, attr, None)
+            if child is not None:
+                stack.append(child)
+    return False
+
+
+def _ascend_swa_metadata_missing(backend) -> bool:
+    if not _backend_is_ascend(backend):
+        return False
+    metadata = getattr(backend, "forward_metadata", None)
+    swa_loc = (
+        getattr(metadata, "swa_out_cache_loc", None) if metadata is not None else None
+    )
+    return swa_loc is None or getattr(backend, "runner_ids", None) is None
 
 
 logger = logging.getLogger(__name__)
@@ -250,8 +333,11 @@ class Dots3MoEGate(nn.Module):
         )
 
     def forward(self, hidden_states):
-        # Use the fused router only for its tuned shapes.
-        if hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
+        # tiny_gemm_bf16 is a CUDA kernel. Other devices use the linear path.
+        if (
+            tiny_gemm_bf16 is not None
+            and hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens
+        ):
             logits = tiny_gemm_bf16(hidden_states, self.weight)
         else:
             logits = F.linear(hidden_states, self.weight, None)
@@ -386,11 +472,11 @@ class Dots3MoE(nn.Module):
 
     def forward_normal_dual_stream(self, hidden_states: torch.Tensor) -> torch.Tensor:
 
-        current_stream = torch.cuda.current_stream()
+        current_stream = _current_compute_stream()
         self.alt_stream.wait_stream(current_stream)
         shared_output = self._forward_shared_experts(hidden_states)
 
-        with torch.cuda.stream(self.alt_stream):
+        with _on_compute_stream(self.alt_stream):
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
@@ -722,16 +808,6 @@ class Dots3AttentionMLA(nn.Module):
     def dispatch_attn_forward_method(
         self, forward_batch: ForwardBatch
     ) -> Dots3AttnForwardMethod:
-        if (
-            self.use_swa
-            and forward_batch.forward_mode.is_context_parallel_extend()
-            and forward_batch.attn_cp_metadata is not None
-        ):
-            raise NotImplementedError(
-                "Dots3 SWA attention does not support context-parallel prefill yet. "
-                "Please disable --enable-prefill-cp."
-            )
-
         backend = get_attn_backend()
         from sglang.srt.layers.attention.dots_hybrid_backend import (
             DotsHybridAttnBackend,
@@ -746,35 +822,27 @@ class Dots3AttentionMLA(nn.Module):
         if isinstance(backend, DotsSWAMLAAttnBackend):
             backend = backend.selected_backend(forward_batch)
         backend_name = type(backend).__name__.lower()
-        if "flashattention" in backend_name:
-            attention_backend = "fa3"
-        elif "flashmla" in backend_name:
-            attention_backend = "flashmla"
-        elif "triton" in backend_name:
-            attention_backend = "triton"
-        elif "sparse" in backend_name or self.use_nsa:
-            attention_backend = "nsa"
-        else:
-            raise NotImplementedError(
-                f"Unsupported Dots3 attention backend: {type(backend).__name__}"
-            )
-        self.current_attention_backend = attention_backend
-
-        if attention_backend == "fa3":
-            if self.use_swa:
-                # Expanded SWA-MHA is prefill-only; other modes use paged MLA.
-                return (
-                    Dots3AttnForwardMethod.MLA
-                    if forward_batch.forward_mode.is_decode_or_idle()
-                    or forward_batch.forward_mode.is_target_verify()
-                    or forward_batch.forward_mode.is_draft_extend_v2()
-                    else Dots3AttnForwardMethod.SWA_MHA
-                )
-            if forward_batch.forward_mode.is_extend_without_speculative():
-                return Dots3AttnForwardMethod.MHA_CHUNKED_KV
-            else:
-                return Dots3AttnForwardMethod.MLA
-        return Dots3AttnForwardMethod.MLA
+        # Context-parallel SWA still raises inside select_attn_path. Pass the
+        # flag only when CP metadata exists so the CUDA condition is unchanged.
+        method_name = select_attn_path(
+            backend_name,
+            use_swa=self.use_swa,
+            is_decode_or_idle=forward_batch.forward_mode.is_decode_or_idle(),
+            is_target_verify=forward_batch.forward_mode.is_target_verify(),
+            is_draft_extend_v2=forward_batch.forward_mode.is_draft_extend_v2(),
+            is_extend_without_speculative=(
+                forward_batch.forward_mode.is_extend_without_speculative()
+            ),
+            is_context_parallel_extend=(
+                forward_batch.forward_mode.is_context_parallel_extend()
+                and forward_batch.attn_cp_metadata is not None
+            ),
+            use_nsa=self.use_nsa,
+        )
+        self.current_attention_backend = stored_attention_backend(
+            backend_name, use_nsa=self.use_nsa
+        )
+        return Dots3AttnForwardMethod[method_name]
 
     def _apply_attention_gate(self, attn_output: torch.Tensor, g: torch.Tensor):
         if attn_output.ndim != 3:
@@ -800,7 +868,7 @@ class Dots3AttentionMLA(nn.Module):
         out: torch.Tensor,
         weight_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if weight.dtype == torch.float8_e4m3fn:
+        if _is_cuda and weight.dtype == torch.float8_e4m3fn:
             import deep_gemm
 
             assert weight_scale is not None
@@ -829,6 +897,19 @@ class Dots3AttentionMLA(nn.Module):
                 DotsSWAMLAAttnBackend,
             )
 
+            selected = backend
+            if isinstance(backend, DotsHybridAttnBackend):
+                selected = backend.selected_swa_backend(forward_batch)
+            if _ascend_swa_metadata_missing(selected):
+                # Ascend metadata has no SWA id space. Write the batch cache
+                # loc. sliding_window_write_index is the tested ring-slot rule
+                # and is not a cache address, so it is not substituted here.
+                return KVWriteLoc.for_batch(
+                    forward_batch,
+                    window_locs=window_write_locs(
+                        None, forward_batch.out_cache_loc
+                    ),
+                )
             if isinstance(backend, (DotsHybridAttnBackend, DotsSWAMLAAttnBackend)):
                 backend.maybe_rebuild_metadata_after_dp_padding(forward_batch)
             if isinstance(backend, DotsHybridAttnBackend):
@@ -978,11 +1059,11 @@ class Dots3AttentionMLA(nn.Module):
 
         # overlap qk norm
         if self.alt_stream is not None and get_is_capture_mode():
-            current_stream = torch.cuda.current_stream()
+            current_stream = _current_compute_stream()
             self.alt_stream.wait_stream(current_stream)
             q = self.q_a_layernorm(q)
             q = self._maybe_apply_lora_rescale(q, self.q_lora_rank)
-            with torch.cuda.stream(self.alt_stream):
+            with _on_compute_stream(self.alt_stream):
                 k_nope = self.kv_a_layernorm(k_nope)
                 k_nope = self._maybe_apply_lora_rescale(k_nope, self.kv_lora_rank)
             current_stream.wait_stream(self.alt_stream)
@@ -1050,7 +1131,8 @@ class Dots3AttentionMLA(nn.Module):
 
         backend = get_attn_backend()
         if (
-            self.use_swa
+            _is_cuda
+            and self.use_swa
             and (
                 isinstance(backend, DotsHybridAttnBackend)
                 or (
@@ -1170,7 +1252,12 @@ class Dots3AttentionMLA(nn.Module):
             output, lse = self.attn_mha(q, k, v, forward_batch, save_kv_cache=False)
             tmp_output = torch.empty_like(accum_output)
             tmp_lse = torch.empty_like(accum_lse)
-            merge_state_v2(output, lse, accum_output, accum_lse, tmp_output, tmp_lse)
+            if _is_cuda:
+                merge_state_v2(output, lse, accum_output, accum_lse, tmp_output, tmp_lse)
+            else:
+                _merge_state_torch(
+                    output, lse, accum_output, accum_lse, tmp_output, tmp_lse
+                )
             accum_output, accum_lse = tmp_output, tmp_lse
 
         return accum_output
@@ -1192,14 +1279,15 @@ class Dots3AttentionMLA(nn.Module):
         # Only initialize the info once
         if has_extend_prefix and forward_batch.num_prefix_chunks is None:
             forward_batch.prepare_chunked_prefix_cache_info(q.device)
-            backend = get_attn_backend()
-            from sglang.srt.layers.attention.dots_hybrid_backend import (
-                DotsHybridAttnBackend,
-                DotsSWAMLAAttnBackend,
-            )
+            if _is_cuda:
+                backend = get_attn_backend()
+                from sglang.srt.layers.attention.dots_hybrid_backend import (
+                    DotsHybridAttnBackend,
+                    DotsSWAMLAAttnBackend,
+                )
 
-            if isinstance(backend, (DotsHybridAttnBackend, DotsSWAMLAAttnBackend)):
-                backend.init_mha_chunk_metadata(forward_batch)
+                if isinstance(backend, (DotsHybridAttnBackend, DotsSWAMLAAttnBackend)):
+                    backend.init_mha_chunk_metadata(forward_batch)
 
         # Zero padded V rows because FA3 tiles may read past cu_seqlens_q[-1].
         real_num_tokens = forward_batch.extend_num_tokens
@@ -1234,6 +1322,12 @@ class Dots3AttentionMLA(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ):
+        if not _is_cuda:
+            # Ascend attention reads the cache through the wrapped backend.
+            # Skip the FA3 latent-cache expansion.
+            return self.forward_normal_prepare(
+                positions, hidden_states, forward_batch, zero_allocator
+            )
         q_lora, latent_cache, g = self._split_fused_qkv_a_g_proj_out(
             self.fused_qkv_a_g_proj_with_mqa(hidden_states)[0]
         )
@@ -1301,16 +1395,19 @@ class Dots3AttentionMLA(nn.Module):
         return q, k, v, g, forward_batch
 
     def forward_swa_mha_core(self, q, k, v, g, forward_batch):
-        backend = get_attn_backend()
-        from sglang.srt.layers.attention.dots_hybrid_backend import (
-            DotsHybridAttnBackend,
-            DotsSWAMLAAttnBackend,
-        )
+        if not _is_cuda:
+            attn_output = self.attn_mha(q, k, v, forward_batch, save_kv_cache=False)
+        else:
+            backend = get_attn_backend()
+            from sglang.srt.layers.attention.dots_hybrid_backend import (
+                DotsHybridAttnBackend,
+                DotsSWAMLAAttnBackend,
+            )
 
-        assert isinstance(backend, (DotsHybridAttnBackend, DotsSWAMLAAttnBackend))
-        attn_output = backend.forward_swa_mla_expanded(
-            q, k, v, self.attn_mha, forward_batch
-        )
+            assert isinstance(backend, (DotsHybridAttnBackend, DotsSWAMLAAttnBackend))
+            attn_output = backend.forward_swa_mla_expanded(
+                q, k, v, self.attn_mha, forward_batch
+            )
         attn_output = self._apply_attention_gate(attn_output, g)
         attn_output = attn_output.reshape(-1, self.num_local_heads * self.v_head_dim)
         return self.o_proj(attn_output)[0]
@@ -1448,7 +1545,12 @@ class Dots3Model(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
-        self.alt_stream = torch.cuda.Stream() if _is_cuda else None
+        if _is_cuda:
+            self.alt_stream = torch.cuda.Stream()
+        elif _is_npu:
+            self.alt_stream = _npu_alt_stream()
+        else:
+            self.alt_stream = None
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Dots3DecoderLayer(
@@ -2273,8 +2375,12 @@ class Dots3LanguageModelForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        if _is_cuda:
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+        elif is_npu():
+            torch.npu.empty_cache()
+            torch.npu.synchronize()
 
     @staticmethod
     def sliding_layer_window_size(config):
