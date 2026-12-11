@@ -53,7 +53,11 @@ import tqdm
 from sglang.kernels.ops.attention.kv_indices import (
     create_chunked_prefix_cache_kv_indices,
 )
-from sglang.srt.configs.model_config import is_kimi_k31, is_qwen4_exp
+from sglang.srt.configs.model_config import (
+    has_deepseek_v4_vision,
+    is_kimi_k31,
+    is_qwen4_exp,
+)
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
@@ -390,6 +394,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.is_multimodal = model_runner.model_config.is_multimodal
         self.is_dsv41_model = (
             model_runner.model_config.hf_config.model_type == "deepseek_v41"
+        )
+        self.has_dsv4_vision = has_deepseek_v4_vision(
+            model_runner.model_config.hf_config
         )
         self.enable_lora = model_runner.lora_manager is not None
         # Classification/reward forwards branch on return_pooled_hidden_states;
@@ -2463,7 +2470,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         def replay_layer_forward(*args, **layer_kwargs):
             prepared_ids = layer_kwargs.get("input_ids", args[0] if args else None)
             # TODO: Add general multimodal replay tests before enabling for other models.
-            if self.is_dsv41_model and prepared_ids is not None:
+            if (
+                self.is_dsv41_model or getattr(self, "has_dsv4_vision", False)
+            ) and prepared_ids is not None:
                 static_forward_batch.input_ids[: prepared_ids.shape[0]].copy_(
                     prepared_ids
                 )

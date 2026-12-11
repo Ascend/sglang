@@ -50,6 +50,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
+from sglang.srt.configs.model_config import has_deepseek_v4_vision
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -982,10 +983,19 @@ def deepseek_v4_engram_hash_ids(
 bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_ids)
 
 
+def _has_dsv4_vision(config) -> bool:
+    return has_deepseek_v4_vision(config) and not getattr(
+        config, "language_model_only", False
+    )
+
+
 def _engram_image_token_id(config) -> Optional[int]:
-    """The image token Engram hashes as blocked and leaves ungated (V4.1 vision)."""
-    if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
-        return config.image_token_id
+    """The image token Engram hashes as blocked and leaves ungated (V4 vision)."""
+    if _has_dsv4_vision(config):
+        # getattr's default applies only when the attribute is missing.
+        # A checkpoint that sets image_token_id to null must still use 129264.
+        token_id = getattr(config, "image_token_id", None)
+        return 129264 if token_id is None else token_id
     return None
 
 
@@ -3306,9 +3316,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             routed_quant_stream=moe_routed_quant_stream,
             is_nextn=is_nextn,
             is_deepseek_v4=True,
-            vl_correction_bias=config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False),
+            vl_correction_bias=_has_dsv4_vision(config),
         )
 
         if _use_aiter:
@@ -4089,11 +4097,7 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay needs hash routing before the late layers"
             )
         # Only vision routing reads token IDs in the late layers.
-        self.late_layer_vl_routing = (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
-        )
+        self.late_layer_vl_routing = _has_dsv4_vision(config)
         self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
 
     def get_input_embeddings(self) -> nn.Module:
@@ -4465,6 +4469,10 @@ class DeepseekV4Model(nn.Module):
         multi-rank DP, and SUM_LEN padding.
         """
         from sglang.srt.layers.moe import is_tbo_enabled
+
+        # _forward_layers_tbo does not forward input_ids_global into DeepseekV2MoE.
+        if getattr(self, "late_layer_vl_routing", False):
+            return False
 
         path_ok = not is_cp_active(forward_batch) and (
             not get_moe_a2a_backend().is_none()
@@ -4841,7 +4849,18 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
 
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
+    if backend.is_none():
+        return True
+    if _is_cuda and backend.is_megamoe():
+        return True
+    return bool(
+        _is_npu
+        and (
+            backend.is_deepep()
+            or backend.is_ascend_ops()
+            or backend.is_ascend_fuseep()
+        )
+    )
 
 
 class DeepseekV4ForCausalLM(
@@ -4892,18 +4911,15 @@ class DeepseekV4ForCausalLM(
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
-        if (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
-        ):
+        if _has_dsv4_vision(config):
             if (
                 get_parallel().pp_group.world_size != 1
                 or not _v41_vision_a2a_supported()
             ):
                 raise ValueError(
                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
+                    "MoE A2A requires CUDA MegaMoE or Ascend NPU "
+                    "(deepep / ascend_ops / ascend_fuseep)"
                 )
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
@@ -5023,9 +5039,13 @@ class DeepseekV4ForCausalLM(
 
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
+        if not items:
+            return []
 
-        spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
+        patches_list = []
+        grids = []
+        r = self.config.vision_downsample_ratio
         for item in items:
             item.reconstruct(device.index)
             h, w = int(item.n_vit_h), int(item.n_vit_w)
@@ -5036,8 +5056,20 @@ class DeepseekV4ForCausalLM(
                 if plan is not None
                 else pixels.to(dtype)
             )
-            features = self.aligner(self.vision(patches, h, w), h, w)
-            r = self.config.vision_downsample_ratio
+            patches_list.append(patches)
+            grids.append((h, w))
+
+        if len(items) == 1 or not hasattr(self.vision, "forward_packed"):
+            vit_out = [
+                self.vision(patches, h, w)
+                for patches, (h, w) in zip(patches_list, grids)
+            ]
+        else:
+            vit_out = self.vision.forward_packed(patches_list, grids)
+
+        spans = []
+        for (h, w), feat in zip(grids, vit_out):
+            features = self.aligner(feat, h, w)
             types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
             span = torch.empty(
                 (len(types), self.config.hidden_size), device=device, dtype=dtype
@@ -5158,8 +5190,10 @@ class DeepseekV4ForCausalLM(
         ):
             # Decode/verify IDs are already vocabulary IDs; remap prompt image
             # hashes for Engram and routing.
+            token_id = getattr(self.config, "image_token_id", None)
             input_ids = input_ids.masked_fill(
-                input_ids >= MM_PAD_SHIFT_VALUE, self.config.image_token_id
+                input_ids >= MM_PAD_SHIFT_VALUE,
+                129264 if token_id is None else token_id,
             )
 
         return input_ids, input_embeds
@@ -5207,7 +5241,9 @@ class DeepseekV4ForCausalLM(
             aux_hidden_states = None
             if self.capture_aux_hidden_states:
                 hidden_states, aux_hidden_states = hidden_states
-            stream = torch.cuda.current_stream()
+            stream = (
+                torch.npu.current_stream() if _is_npu else torch.cuda.current_stream()
+            )
             hidden_states = cp_gather_after_forward(
                 hidden_states, forward_batch, stream
             )
@@ -5647,8 +5683,6 @@ class DeepseekV4ForCausalLM(
 
         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
         skipped_by_group: dict[str, int] = {}
-        # V4 checkpoints must load every compressor / indexer tensor.
-        is_dsv41 = getattr(self.config, "model_type", None) == "deepseek_v41"
 
         def auto_weight_loader(module):
             return getattr(module, "weight_loader", default_weight_loader)
@@ -5698,11 +5732,11 @@ class DeepseekV4ForCausalLM(
                     if _is_npu:
                         name = name.replace("weight_packed", "weight")
 
-                    # V4.1 checkpoint tensors with no module in the text model yet.
+                    # Vision tensors have no module when the text model is loaded
+                    # alone. This covers deepseek_v4 and deepseek_v41. Vision
+                    # checkpoints may still ship an unused image_pad tensor.
                     skip_group = None
-                    if not is_dsv41:
-                        pass
-                    elif self.vision is None and name.startswith(
+                    if self.vision is None and name.startswith(
                         ("vision.", "aligner.", "image_")
                     ):
                         skip_group = "vision"
@@ -5710,6 +5744,8 @@ class DeepseekV4ForCausalLM(
                         ".gate.e_score_correction_bias_vl"
                     ):
                         skip_group = "gate.bias_vl"
+                    elif self.vision is not None and name == "image_pad":
+                        skip_group = "image_pad"
                     if skip_group is not None:
                         skipped_by_group[skip_group] = (
                             skipped_by_group.get(skip_group, 0) + 1
