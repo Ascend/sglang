@@ -18,19 +18,8 @@ from typing import Iterable, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-import triton
 from torch import nn
 
-from sglang.kernels.ops.attention.dsa import hy4_flash_indexpool as indexpool_kernels
-from sglang.kernels.ops.embeddings.hy4_flash_engram import (
-    hy4_flash_engram_combine,
-    hy4_flash_engram_lookup,
-)
-from sglang.kernels.ops.layernorm.hy4_ihc import (
-    fused_hy4_ihc_post,
-    hy4_ihc_post_pre_norm,
-    ihc_fuses_out_norm,
-)
 from sglang.srt.configs.hy_v4_flash import (
     SLIDING_ATTENTION,
     HYV4FlashConfig,
@@ -77,6 +66,16 @@ from sglang.srt.models.hunyuan_v4 import (
     HYV4HCLayer,
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
+from sglang.srt.models.hy4_flash_npu import (
+    cdiv,
+    identity_pages,
+    ihc_post_torch,
+    mean_group_keys_reference,
+    select_index_groups,
+    sliding_window_indices,
+    topk_torch,
+    window_indices_torch,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
@@ -238,6 +237,39 @@ class FlashWindowIndexer(nn.Module):
         num_rows = q_lora.shape[0]
         if forward_batch.forward_mode.is_idle() or num_rows == 0:
             return q_lora.new_full((num_rows, self.index_topk), -1, dtype=torch.int32)
+        if not q_lora.is_cuda:
+            try:
+                metadata = get_attn_backend().get_indexer_metadata(
+                    layer_id, forward_batch
+                )
+            except (AttributeError, NotImplementedError, RuntimeError):
+                logger.debug(
+                    "Hy4-Flash window indexer has no NPU metadata; "
+                    "using logical ids under an identity page table",
+                    exc_info=True,
+                )
+            else:
+                layout = _row_layout(forward_batch, metadata, num_rows)
+                return window_indices_torch(
+                    layout.positions.contiguous(),
+                    metadata.get_page_table_64(),
+                    layout.row_to_batch.contiguous(),
+                    _ragged_offsets(layout),
+                    self.window,
+                    self.index_topk,
+                )
+            decode = bool(forward_batch.forward_mode.is_decode())
+            return sliding_window_indices(
+                forward_batch.seq_lens,
+                None if decode else forward_batch.extend_seq_lens,
+                decode=decode,
+                window=self.window,
+                topk=self.index_topk,
+            )
+        from sglang.kernels.ops.attention.dsa import (
+            hy4_flash_indexpool as indexpool_kernels,
+        )
+
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
         layout = _row_layout(forward_batch, metadata, num_rows)
         return indexpool_kernels.window_indices(
@@ -327,6 +359,7 @@ class FlashIndexPool(nn.Module):
         self._raw_keys: Optional[torch.Tensor] = None
         self._weights_t = None
         self._key_head_weight = None
+        self._reference_key_cache: Optional[torch.Tensor] = None
         self._direct_weight_update_error = _DIRECT_WEIGHT_UPDATE_ERROR
 
     @staticmethod
@@ -379,6 +412,10 @@ class FlashIndexPool(nn.Module):
         ), pool.index_page_size
 
     def _pool_groups(self, members, first_positions, write_slots):
+        from sglang.kernels.ops.attention.dsa import (
+            hy4_flash_indexpool as indexpool_kernels,
+        )
+
         raw_buf = self._raw_keys
         buf, page_size = self._index_buffer()
         indexpool_kernels.indexpool_pool_write(
@@ -399,6 +436,10 @@ class FlashIndexPool(nn.Module):
     def _decode_update_cache(self, raw_key_proj, forward_batch, layout: "_RowLayout"):
         """Decode: one kernel normalizes and stores the raw keys and pools the
         groups this step completes."""
+        from sglang.kernels.ops.attention.dsa import (
+            hy4_flash_indexpool as indexpool_kernels,
+        )
+
         raw_buf = self._raw_key_buffer(raw_key_proj.device)
         buf, page_size = self._index_buffer()
         rows = raw_key_proj.shape[0]
@@ -468,7 +509,9 @@ class FlashIndexPool(nn.Module):
             else:
                 num_groups = max(int(positions.max().item()) // self.ratio, 1)
         # flashinfer's top-k needs aligned rows; padded columns score -inf.
-        num_groups = triton.cdiv(num_groups, 128) * 128
+        # The torch reference top-k does not, so only the CUDA path pads.
+        if q_fp8.is_cuda:
+            num_groups = cdiv(num_groups, 128) * 128
         pages = layout.metadata.get_page_table_64()
         row_to_batch = layout.row_to_batch.contiguous()
         buf, page_size = self._index_buffer()
@@ -477,6 +520,15 @@ class FlashIndexPool(nn.Module):
         chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
 
         def score(begin, end):
+            if not q_fp8.is_cuda:
+                raise RuntimeError(
+                    "indexpool_logits is the CUDA kernel. Non-CUDA selection "
+                    "goes through FlashIndexPool._forward_reference."
+                )
+            from sglang.kernels.ops.attention.dsa import (
+                hy4_flash_indexpool as indexpool_kernels,
+            )
+
             logits = indexpool_kernels.indexpool_logits(
                 q_fp8[begin:end],
                 weights[begin:end],
@@ -501,6 +553,10 @@ class FlashIndexPool(nn.Module):
             for begin in range(0, rows, chunk):
                 end = min(rows, begin + chunk)
                 values[begin:end], picked[begin:end] = score(begin, end)
+        from sglang.kernels.ops.attention.dsa import (
+            hy4_flash_indexpool as indexpool_kernels,
+        )
+
         return indexpool_kernels.indexpool_expand(
             picked,
             values,
@@ -525,6 +581,12 @@ class FlashIndexPool(nn.Module):
         num_rows = q_lora.shape[0]
         if forward_batch.forward_mode.is_idle() or num_rows == 0:
             return q_lora.new_full((num_rows, self.index_topk), -1, dtype=torch.int32)
+        if not q_lora.is_cuda:
+            return self._forward_reference(x, q_lora, forward_batch, num_rows)
+        from sglang.kernels.ops.attention.dsa import (
+            hy4_flash_indexpool as indexpool_kernels,
+        )
+
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
         layout = _row_layout(forward_batch, metadata, num_rows)
         raw_key_proj, head_weights = self._project_key_and_head_weights(x)
@@ -545,14 +607,91 @@ class FlashIndexPool(nn.Module):
             layout, q_fp8, weights, decode=forward_batch.forward_mode.is_decode()
         )
 
+    def _forward_reference(self, x, q_lora, forward_batch, num_rows: int):
+        """One-sequence mean-key IndexPool. Not the gated FP8 CUDA pool.
+
+        Page tables are identity tables, so the returned ids are logical token
+        ids. Multi-batch paged caches stay on the CUDA kernels.
+        """
+        global _REFERENCE_INDEXPOOL_WARNED
+        if not _REFERENCE_INDEXPOOL_WARNED:
+            logger.warning(
+                "Hy4-Flash IndexPool is using the non-CUDA mean-key reference. "
+                "It is not the gated FP8 pool and has no measured NPU accuracy."
+            )
+            _REFERENCE_INDEXPOOL_WARNED = True
+        if forward_batch.batch_size != 1:
+            raise NotImplementedError(
+                "Hy4-Flash non-CUDA IndexPool supports one sequence. "
+                "Paged multi-batch FP8 IndexPool remains the CUDA Triton path."
+            )
+        _raw_key_proj, head_weights = self._project_key_and_head_weights(x)
+        keys = self.token_key_norm(_raw_key_proj)
+        decode = bool(forward_batch.forward_mode.is_decode())
+        seq_lens = forward_batch.seq_lens[:1].to(torch.int64)
+        if decode:
+            q_pos = seq_lens - 1
+        else:
+            width = int(forward_batch.extend_seq_lens[0])
+            end = int(seq_lens[0])
+            q_pos = torch.arange(end - width, end, device=keys.device)
+        if q_pos.shape[0] != keys.shape[0]:
+            raise RuntimeError(
+                "Hy4-Flash reference indexer expected "
+                f"{keys.shape[0]} positions, got {q_pos.shape[0]}"
+            )
+        need = int(q_pos.max()) + 1 if q_pos.numel() else 1
+        cache = self._reference_key_cache
+        if (
+            cache is None
+            or cache.shape[0] < need
+            or cache.device != keys.device
+            or cache.dtype != keys.dtype
+        ):
+            grown = keys.new_zeros((max(need, 1), INDEX_DIM))
+            if cache is not None:
+                keep = min(cache.shape[0], grown.shape[0])
+                grown[:keep] = cache[:keep].to(dtype=grown.dtype)
+            self._reference_key_cache = grown
+            cache = grown
+        cache[q_pos] = keys
+        group_keys, scales = mean_group_keys_reference(cache[:need], self.ratio)
+        query = self.query_projection(q_lora)[0].view(
+            num_rows, self.num_heads, INDEX_DIM
+        )
+        weights = head_weights.view(num_rows, self.num_heads)
+        pages = identity_pages(1, need, keys.device)
+        row_to_batch = torch.zeros(num_rows, dtype=torch.int64, device=keys.device)
+        return select_index_groups(
+            query,
+            weights,
+            group_keys,
+            scales,
+            q_pos,
+            pages,
+            row_to_batch,
+            ratio=self.ratio,
+            group_budget=self.group_budget,
+            index_topk=self.index_topk,
+        )
+
+
+_REFERENCE_INDEXPOOL_WARNED = False
+
 
 def _topk(logits: torch.Tensor, k: int):
-    """Unordered top-k (values, indices); -inf values mark non-candidates."""
-    if logits.shape[1] <= k:
-        idx = torch.arange(logits.shape[1], device=logits.device)
-        return logits, idx.expand(logits.shape[0], -1).contiguous()
-    import flashinfer
+    """Top-k (values, indices); -inf values mark non-candidates.
 
+    CUDA uses flashinfer when it is installed. CPU and NPU use torch.topk.
+    """
+    if not logits.is_cuda:
+        return topk_torch(logits, k)
+    if logits.shape[1] <= k or k <= 0:
+        return topk_torch(logits, k)
+    try:
+        import flashinfer
+    except ImportError:
+        return topk_torch(logits, k)
     return flashinfer.top_k(logits, k)
 
 
@@ -864,6 +1003,10 @@ class FlashEngram(nn.Module):
             return hidden
         table = self.multi_head_embedding
         if table.weight.numel() and hidden.is_cuda:
+            from sglang.kernels.ops.embeddings.hy4_flash_engram import (
+                hy4_flash_engram_lookup,
+            )
+
             x = hy4_flash_engram_lookup(
                 hashes,
                 table.head_start,
@@ -886,6 +1029,10 @@ class FlashEngram(nn.Module):
             )
         kv = _maybe_all_reduce(F.linear(x, *self._fused_kv))
         if hidden.is_cuda:
+            from sglang.kernels.ops.embeddings.hy4_flash_engram import (
+                hy4_flash_engram_combine,
+            )
+
             return hy4_flash_engram_combine(
                 kv,
                 hidden,
@@ -985,7 +1132,7 @@ class HYV4FlashAttention(HYV4Attention):
         if self.is_window_layer:
             # The window holds at most `sliding_window` keys; a selection that
             # narrow lets the sparse kernel stop scanning there.
-            width = min(config.index_topk, triton.cdiv(config.sliding_window, 64) * 64)
+            width = min(config.index_topk, cdiv(config.sliding_window, 64) * 64)
             self.indexer = FlashWindowIndexer(config.sliding_window, width)
         else:
             self.indexer = FlashIndexPool(
@@ -1178,29 +1325,45 @@ class HYV4FlashDecoderLayer(nn.Module):
     def _ihc_pre(hc_layer, norm, residual, output=None, post=None, out_norm=None):
         """iHC pre and the block's input RMSNorm, with the previous block's
         output RMSNorm (`out_norm`) and iHC post folded in when given."""
-        p = hc_layer.hc_pre
-        return hy4_ihc_post_pre_norm(
-            output,
-            residual,
-            post,
-            p.hc_fn.weight,
-            p.hc_scale,
-            p.hc_base,
-            p.magnitude,
-            p.rms_norm_eps,
-            p.hc_eps,
-            norm.weight,
-            norm.variance_epsilon,
-            out_norm.weight if out_norm is not None else None,
-            out_norm.variance_epsilon if out_norm is not None else 0.0,
-        )
+        cuda = residual.is_cuda and (output is None or output.is_cuda)
+        if cuda:
+            from sglang.kernels.ops.layernorm.hy4_ihc import hy4_ihc_post_pre_norm
+
+            p = hc_layer.hc_pre
+            return hy4_ihc_post_pre_norm(
+                output,
+                residual,
+                post,
+                p.hc_fn.weight,
+                p.hc_scale,
+                p.hc_base,
+                p.magnitude,
+                p.rms_norm_eps,
+                p.hc_eps,
+                norm.weight,
+                norm.variance_epsilon,
+                out_norm.weight if out_norm is not None else None,
+                out_norm.variance_epsilon if out_norm is not None else 0.0,
+            )
+        if output is None:
+            reduced, post_gates, _kept = hc_layer.pre(residual, norm)
+            return residual, reduced, post_gates
+        if out_norm is not None:
+            output = out_norm(output)
+        residual_out = ihc_post_torch(output, residual, post)
+        reduced, post_gates, _kept = hc_layer.pre(residual_out, norm)
+        return residual_out, reduced, post_gates
 
     @staticmethod
     def _finish_post(residual, pending):
         output, post, out_norm = pending
         if out_norm is not None:
             output = out_norm(output)
-        return fused_hy4_ihc_post(output, residual, post)
+        if output.is_cuda:
+            from sglang.kernels.ops.layernorm.hy4_ihc import fused_hy4_ihc_post
+
+            return fused_hy4_ihc_post(output, residual, post)
+        return ihc_post_torch(output, residual, post)
 
     def forward(
         self,
@@ -1213,7 +1376,14 @@ class HYV4FlashDecoderLayer(nn.Module):
     ):
         """`pending` is the previous layer's (mlp output, post gates, deferred out
         norm); its iHC post is fused into this layer's iHC pre when possible."""
-        defer_norm = ihc_fuses_out_norm(hidden_states.shape[0])
+        if hidden_states.is_cuda:
+            from sglang.kernels.ops.layernorm.hy4_ihc import ihc_fuses_out_norm
+
+            defer_norm = ihc_fuses_out_norm(hidden_states.shape[0])
+        else:
+            # Eager blocks apply their own output norm. The CUDA fuse that
+            # folds it in is not used on CPU or NPU.
+            defer_norm = False
         if pending is not None and self.engram_layer is not None:
             hidden_states = self._finish_post(hidden_states, pending)
             pending = None
