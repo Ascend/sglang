@@ -130,6 +130,42 @@ def inkling_attn_prologue_verify(
     """Returns fresh contiguous (q_normed, k_normed, v_conv) [T, dq/dkv];
     KV rows are also scattered into k_buf/v_buf at ``loc`` (the attention call
     should pass save_kv_cache=False)."""
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(qkvr):
+        from sglang.srt.hardware_backend.npu.inkling.prologue import (
+            prologue_verify as npu_prologue_verify,
+        )
+
+        return npu_prologue_verify(
+            qkvr,
+            k_cache,
+            v_cache,
+            cache_indices,
+            cache_mask,
+            k_weight,
+            v_weight,
+            k_inter,
+            v_inter,
+            q_gamma,
+            k_gamma,
+            eps,
+            loc,
+            k_buf,
+            v_buf,
+            q_off,
+            k_off,
+            v_off,
+            dq,
+            dkv,
+            draft_token_num,
+            activation=activation,
+            use_residual=use_residual,
+            do_store=do_store,
+            mxfp8_quant=mxfp8_quant,
+            log_scaling_tau=log_scaling_tau,
+        )
+
     q_out, k_out, v_out, sfq_u8, sfk_u8, sfv_u8 = _prologue_buffers(
         qkvr=qkvr,
         k_buf=k_buf,
@@ -229,6 +265,43 @@ def inkling_attn_prologue_extend(
     to disable). Returns fresh contiguous (q_normed, k_normed, v_conv) and
     scatters KV rows into k_buf/v_buf at ``loc`` when ``do_store`` (the
     attention call should then pass save_kv_cache=False)."""
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(qkvr):
+        from sglang.srt.hardware_backend.npu.inkling.prologue import (
+            prologue_extend as npu_prologue_extend,
+        )
+
+        return npu_prologue_extend(
+            qkvr,
+            k_cache,
+            v_cache,
+            cache_indices,
+            cache_mask,
+            has_initial_state,
+            cu,
+            si,
+            k_weight,
+            v_weight,
+            q_gamma,
+            k_gamma,
+            eps,
+            loc,
+            k_buf,
+            v_buf,
+            q_off,
+            k_off,
+            v_off,
+            dq,
+            dkv,
+            activation=activation,
+            use_residual=use_residual,
+            do_store=do_store,
+            mxfp8_quant=mxfp8_quant,
+            do_cache_update=do_cache_update,
+            log_scaling_tau=log_scaling_tau,
+        )
+
     q_out, k_out, v_out, sfq_u8, sfk_u8, sfv_u8 = _prologue_buffers(
         qkvr=qkvr,
         k_buf=k_buf,
@@ -325,6 +398,41 @@ def inkling_attn_prologue_decode(
     The k/v conv caches are shift-updated in place (fused_decode_update
     semantics). With ``do_store`` the KV rows are scattered into k_buf/v_buf at
     ``loc``; MXFP8 mode also quantizes Q and writes interleaved K/V scales."""
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(qkvr):
+        from sglang.srt.hardware_backend.npu.inkling.prologue import (
+            prologue_decode as npu_prologue_decode,
+        )
+
+        return npu_prologue_decode(
+            qkvr,
+            k_cache,
+            v_cache,
+            cache_indices,
+            cache_mask,
+            k_weight,
+            v_weight,
+            q_gamma,
+            k_gamma,
+            eps,
+            loc,
+            k_buf,
+            v_buf,
+            q_off,
+            k_off,
+            v_off,
+            dq,
+            dkv,
+            activation=activation,
+            use_residual=use_residual,
+            track_mask=track_mask,
+            track_indices=track_indices,
+            do_store=do_store,
+            mxfp8_quant=mxfp8_quant,
+            log_scaling_tau=log_scaling_tau,
+        )
+
     q_out, k_out, v_out, sfq_u8, sfk_u8, sfv_u8 = _prologue_buffers(
         qkvr=qkvr,
         k_buf=k_buf,

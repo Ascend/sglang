@@ -52,6 +52,26 @@ def causal_conv1d(
     tensor). Metadata args (cache_mask, safe_idx, cu, si) are precomputed once
     per forward pass and reused across layers.
     """
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(x):
+        from sglang.srt.hardware_backend.npu.inkling.sconv import (
+            causal_conv1d as npu_causal_conv1d,
+        )
+
+        return npu_causal_conv1d(
+            x,
+            weight,
+            sconv_cache,
+            cache_mask,
+            safe_idx,
+            cu,
+            si,
+            activation=activation,
+            use_residual=use_residual,
+            is_decode=is_decode,
+        )
+
     if activation == "swish":
         activation = "silu"
 
@@ -95,6 +115,18 @@ def update_sconv_cache(
     ``[old_state(gated) ++ x[start:end]]``; PAD / empty lanes are untouched. Pure
     bit-exact select/copy.
     """
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(x):
+        from sglang.srt.hardware_backend.npu.inkling.sconv import (
+            update_sconv_cache as npu_update_sconv_cache,
+        )
+
+        npu_update_sconv_cache(
+            x, sconv_cache, cache_indices, has_initial_state, query_start_loc
+        )
+        return
+
     W1 = sconv_cache.shape[1]
     module = _jit_update_sconv_cache_module(W1, x.dtype)
     module.update_sconv_cache(
@@ -126,6 +158,18 @@ def fused_gather_scatter_to_sconv_cache(
     ``sconv_cache[dst_indices[b], w]`` in-place; masked-out lanes untouched.
     Bit-exact copy. (track int32, dst int64, per the model contract.)
     """
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(hidden_states):
+        from sglang.srt.hardware_backend.npu.inkling.sconv import (
+            fused_gather_scatter_to_sconv_cache as npu_gather_scatter,
+        )
+
+        npu_gather_scatter(
+            hidden_states, sconv_cache, track_conv_indices, mask, dst_indices
+        )
+        return
+
     W1 = sconv_cache.shape[1]
     module = _jit_gather_scatter_sconv_module(W1, hidden_states.dtype)
     module.gather_scatter(
@@ -164,6 +208,25 @@ def fused_causal_conv1d_update_decode(
     Decode conv (W-1 cached taps + current token) fused with the cache shift-update
     (+ optional prefix-cache track-copy). Returns a contiguous ``[T, D]`` output.
     """
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(x):
+        from sglang.srt.hardware_backend.npu.inkling.sconv import (
+            fused_causal_conv1d_update_decode as npu_decode,
+        )
+
+        return npu_decode(
+            x,
+            weight,
+            sconv_cache,
+            cache_indices,
+            cache_mask,
+            activation=activation,
+            use_residual=use_residual,
+            track_mask=track_mask,
+            track_indices=track_indices,
+        )
+
     if activation == "swish":
         activation = "silu"
     T, D = x.shape
@@ -218,6 +281,26 @@ def fused_draft_extend_sconv_cache(
     tracking, at ``track_step[b]`` into ``mamba_track_indices[b]`` where crossed).
     Bit-exact copy.
     """
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(hidden_states):
+        from sglang.srt.hardware_backend.npu.inkling.sconv import (
+            fused_draft_extend_sconv_cache as npu_draft_extend,
+        )
+
+        npu_draft_extend(
+            hidden_states,
+            sconv_cache,
+            cache_indices,
+            num_accepted_tokens,
+            draft_token_num,
+            do_tracking=do_tracking,
+            crossed=crossed,
+            track_step=track_step,
+            mamba_track_indices=mamba_track_indices,
+        )
+        return
+
     W1 = sconv_cache.shape[1]
     module = _jit_draft_extend_sconv_module(W1, do_tracking, hidden_states.dtype)
     dev = hidden_states.device

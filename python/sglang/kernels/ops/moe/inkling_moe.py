@@ -197,6 +197,20 @@ def silu_and_mul(
     Returns:
         Output tensor of shape (batch_size, hidden_size // 2)
     """
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(gateup_output):
+        from sglang.srt.hardware_backend.npu.inkling.moe import (
+            silu_and_mul as npu_silu_and_mul,
+        )
+
+        return npu_silu_and_mul(
+            gateup_output,
+            topk_weights=topk_weights,
+            out_dtype=out_dtype,
+            use_interleaved=use_interleaved,
+        )
+
     assert gateup_output.ndim == 2, f"{gateup_output.shape=}"
     assert gateup_output.stride(1) == 1, f"{gateup_output.stride()=}"
     M, hidden_size = gateup_output.shape
@@ -948,6 +962,17 @@ def grouped_gemm_triton(
     expert_block_schedule: torch.Tensor,  # [max_num_blocks]
     block_size_m: int = BLOCK_SIZE_M,  # must match the schedule's build value
 ) -> torch.Tensor:
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(a):
+        from sglang.srt.hardware_backend.npu.inkling.moe import (
+            grouped_gemm as npu_grouped_gemm,
+        )
+
+        return npu_grouped_gemm(
+            a, b, num_experts, num_tokens_per_expert, expert_token_offs
+        )
+
     assert a.is_contiguous(), f"{a.shape=} {a.stride()=}"
     assert b.is_contiguous(), f"{b.shape=} {b.stride()=}"
 
