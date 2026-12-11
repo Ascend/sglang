@@ -1,0 +1,346 @@
+---
+title: "Paged MoE"
+metatags:
+    description: "SGLang PagedMoE keeps a hard device-memory budget around a two-tier expert cache, with async H2D and D2D overlap and pluggable next-layer predictors."
+---
+
+PagedMoE is a generic expert-offload manager. It keeps every expert in a host
+registry, admits a bounded working set onto the device, and prefetches the
+next layer's experts while the current layer computes. Device-resident bytes,
+including D2D staging, never exceed `device_memory_budget_bytes`.
+
+This page describes the `sglang.srt.layers.moe.paged_moe` library. It is a
+different mechanism from [Paged Experts](paged_experts), which is the serving
+path behind `--enable-paged-experts`.
+
+## Why a paged manager?
+
+Expert weights dominate an MoE checkpoint, but each token uses only `top_k` of
+the `E` experts in a layer. Three storage choices show up in practice:
+
+| Approach | Device footprint | What is wrong with it for offload |
+|---|---|---|
+| Full resident | Every expert of every layer | Device memory grows with `E`, not with the routed working set |
+| Flat LRU (`paged_experts` K slots) | `K` slots per layer, fixed at load | One recency list. A bad prefetch can evict a hot expert, and the slot count is not a byte budget shared with staging |
+| PagedMoE | Byte budget shared by probation, protected, and D2D staging | Hot experts sit in a protected segment. Speculative pages are capped and cannot evict pinned or protected pages |
+
+PagedMoE is aimed at runtimes that already have their own MoE kernel and want a
+device-agnostic cache in front of it. The reference compute path is
+`swiglu_moe` (`down(silu(gate) * up)`). On Ascend the same manager is wrapped
+by `AscendPagedMoEAdapter`.
+
+## Architecture
+
+```
+host weights --stream--> HostExpertRegistry
+                              |
+                         H2D on h2d_stream
+                              |
+                    HierarchicalLRUCache
+                    probation | protected
+                              |
+              +---------------+---------------+
+              |                               |
+        demand fetch                    prefetch_next_layer
+        (pin for request)               (ExpertPredictor)
+              |                               |
+        compute_stream waits            compute_stream does not wait
+              |
+        optional D2D staging on d2d_stream
+              |
+        swiglu_moe / caller kernel
+```
+
+### ExpertOffloadManager
+
+`ExpertOffloadManager` owns the host registry, the cache, three streams, an
+event pool, the predictor, and the telemetry counters. `request_scope` pins
+the experts a request touches and unpins them if the body raises. Nested
+scopes on the same `request_id` share one pin set: the inner exit does not
+drop the outer pins or delete the request. `fetch_experts` returns device
+tensors. A resident page, including a speculative probation page, is a hit. A
+miss copies on the H2D stream and waits on the compute stream.
+`execute_moe_layer` fetches, launches the next layer prefetch, optionally
+stages D2D copies, runs `swiglu_moe`, then releases the pins it took. `close`
+is idempotent and leaves no stream or event in use.
+
+### Streaming host registry
+
+`HostExpertRegistry.register_expert` and `register_layer` ingest one expert at
+a time and drop the source mapping before the next expert is read. Contiguous
+CPU storage is adopted in place when pinning is off or unavailable, so the
+host high-water mark does not hold a second full copy of the layer. The
+invariant checked by the unit tests is:
+
+```text
+peak_host_bytes <= total_registered_bytes + max_expert_nbytes
+```
+
+`finalize_loading` freezes registration. After that, `guard_no_runtime_disk_read`
+and `register_expert` raise `RuntimeDiskReadError`. A rejected read increments
+the attempt counter and does not increment `runtime_disk_reads`, because the
+read does not happen.
+
+### Two-tier cache
+
+`HierarchicalLRUCache` splits the budget that remains after D2D staging
+(`effective_budget`) into a protected segment (`protected_ratio`) and a
+probation segment. Probation may borrow unused protected capacity. The hard
+cap is:
+
+```text
+allocated_bytes + reserved_staging_bytes <= device_memory_budget_bytes
+```
+
+Admission rules:
+
+- A demand miss enters probation. A later demand hit promotes it to protected.
+- When protected bytes exceed `protected_budget_bytes` and more than one
+  protected page exists, the oldest unpinned protected page is demoted to
+  probation (`evictions_protected_demotions`).
+- Speculative prefetching never evicts protected or pinned pages
+  (`allow_protected=False`). It also skips in-flight pages and returns without
+  blocking when those pages are the only way to make room.
+- A demand miss evicts unpinned probation pages first (`evictions_probation`).
+  Only when probation cannot free enough bytes under the hard budget does it
+  demote and evict the oldest unpinned protected page. Otherwise a full
+  protected segment would deadlock demand paging. Pinned pages are never
+  evicted.
+- If a demand miss cannot fit without evicting a pinned page, the cache raises
+  `AllPagesPinnedError` and the manager does not count a cache miss.
+- A single expert larger than `effective_budget` raises
+  `CacheBudgetExceededError`, also without counting a cache miss.
+
+Speculative prefetch uses `reserve_for_prefetch`. The pollution cap is:
+
+```text
+speculative_bytes <= effective_budget * prefetch_pollution_cap_ratio
+```
+
+If the new page would exceed that cap, or would exceed the byte budget even
+after dropping every unpinned probation page, `reserve_for_prefetch` returns
+`None` and does not modify probation or protected. It never evicts a pinned
+page or a protected page, so a predictor with zero accuracy cannot knock hot
+or in-use experts out of the cache. `max_prefetches_per_layer`,
+`max_inflight_h2d_bytes`, and an invalid `estimated_bytes` increment
+`prefetches_throttled` instead of issuing the copy. The in-flight cap and the
+cache reservation always use the host registry's byte size, so an
+under-reported `estimated_bytes` cannot reserve fewer bytes than the expert.
+
+### Streams and events
+
+`StreamPool` tracks `compute_stream`, `h2d_stream`, and `d2d_stream`.
+`StreamPool.close` is idempotent and leaves `active_stream_count == 0`.
+
+`EventPool` never hands out an event whose `query()` is false. With
+`auto_complete_events=False`, or a `CPUEventHandle(pending=True)`, a recorded
+CPU event stays incomplete until `mark_completed` or `synchronize`. The pool
+grows from `event_pool_initial_size` up to `event_pool_max_size` and raises
+`EventPoolExhaustedError` when every event is still in use. The H2D and D2D
+paths acquire that event before they allocate a destination tensor or enqueue
+the copy, so an exhausted pool does not leave an orphan transfer.
+`prefetch_next_layer` counts a throttle and does not admit the page.
+`EventPool.close` synchronizes outstanding events and leaves `in_use_count == 0`.
+
+On a real accelerator, `TorchAcceleratorEventHandle.wait_on_stream` enqueues
+`stream.wait_event` and does not force `query()` to true. That enqueue is not
+a host-blocking wait, so it contributes `0` to `exposed_wait_time_ms`.
+`stage_experts_d2d` is the intra-device path: it queues every staging copy on
+`d2d_stream`, then records one batch completion event. A page that is still
+`PREFETCHING` waits on `d2d_stream` before it is read. The batch event is
+returned through `event_pool.release` and is not `mark_completed` on the
+success path, so a still-running D2D copy cannot be recycled.
+
+`transfer_expert_d2d_to` is the cross-device path. It copies one resident
+expert onto another `ExpertOffloadManager`, reserves the target hard budget,
+and returns `False` when the target cannot fit the expert. An expert the
+target already holds returns `True` without a second copy.
+
+CPU tests do not sleep. `h2d_bandwidth_bytes_per_ms` and
+`d2d_bandwidth_bytes_per_ms` advance a virtual clock. A value of `0` completes
+the copy at the current logical time. A positive value schedules completion in
+the future. `simulate_overlap_work_ms` on `execute_moe_layer` occupies the
+compute stream for that many virtual milliseconds without calling
+`synchronize` on it.
+
+### Predictors
+
+`ExpertPredictor.predict` returns the next layer's experts, highest confidence
+first. `ExpertPredictor.update` receives the ids that were actually routed.
+
+- `NullPredictor` returns `[]`. It is the on-demand baseline.
+- `RouterLookaheadPredictor` applies the next layer's router to every token.
+  Rank 1 is one vector. Rank 2 `[T, H]` and rank 3 `[B, T, H]` score each
+  token, take the union of the per-token top-k experts, and rank that union
+  by the maximum confidence. The router weight is moved to the activation
+  device and to float32 before the matmul, so a CPU-resident gate can score
+  an NPU activation. `[E, H]` is the native layout. `[H, E]` is accepted when
+  the hidden size matches. Candidates below `min_confidence` are dropped, then
+  the list is capped by `max_prefetches`. When the router weight or the
+  activation is missing, the predictor falls back to frequency and transitions
+  recorded by `update` for that `request_id` only. A missing `request_id`
+  keeps its own timeline, and a two-argument `update` override still works.
+  The predictor does not blend router scores with history when both the weight
+  and the activation are present.
+
+`prefetch_next_layer` does not synchronize the compute stream. A prefetch that
+is later evicted without a demand hit increments `useless_prefetches` once.
+`close` counts any still-unresolved speculative page, and it does not count a
+page that eviction already resolved.
+
+### Multi-device budgets
+
+`MultiDeviceCacheCoordinator` is the extension point.
+`HeatLoadBudgetCoordinator.allocate_budgets` gives every device
+`min_budget_per_device`, then splits the remainder in proportion to
+
+```text
+weight = (1 + total_expert_heat) / (1 + used_compute_ratio + 0.1 * queue_depth)
+```
+
+using integer largest-remainder arithmetic. Allocations are clamped to
+`max_budget_per_device` and leftover slack is redistributed to devices that
+still have room. The sum is always `<= global_budget_bytes`.
+
+`recommend_d2d_migrations` suggests up to four hottest experts on the
+highest-pressure device, to be copied toward the lowest-pressure peer.
+Pressure is
+
+```text
+used_compute_ratio + 0.1 * queue_depth + 0.5 * resident_fill
+```
+
+Empty snapshots, duplicate `device_id`, a non-integer or negative `device_id`,
+a `used_compute_ratio` that is non-finite or outside `[0, 1]`, negative
+`expert_heat`, `resident_bytes > total_capacity_bytes`,
+`count * min_budget_per_device > global_budget_bytes`, and
+`max_budget_per_device < min_budget_per_device` raise `ValueError`.
+
+### Ascend adapter
+
+`discover_moe_layers` walks a module tree and returns MoE layers in forward
+order. A module matches when it stores `w13_weight` and `w2_weight`, or when
+its `experts` container does. Children of a match are not visited, so a fused
+pack and a `ModuleList` of experts are each one layer. Nested expert modules
+are not reported again.
+
+`AscendPagedMoEAdapter` streams those layers into one manager and drops the
+source parameters when `free_source_weights` is set. `from_model` is the same
+path after discovery. `forward_model` runs each layer inside `request_scope`,
+routing with `router_fn` or with the layer `gate` weight.
+
+The public package re-exports the entry points:
+
+```python
+from sglang.srt.layers.moe import (
+    AscendPagedMoEAdapter,
+    ExpertOffloadManager,
+    PagedMoEConfig,
+    discover_moe_layers,
+)
+```
+
+## Configuration
+
+`PagedMoEConfig` rejects a `bool` passed where an `int` is required, and it
+rejects a `device` that is not a `str` or `torch.device`, with `TypeError`.
+Out-of-range numbers raise `ValueError`.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `device_memory_budget_bytes` | required | Hard cap on resident expert bytes plus D2D staging. Must be `> 0`. |
+| `protected_ratio` | `0.6` | Fraction of the post-staging budget reserved for the protected segment. Range `(0, 1)`. |
+| `prefetch_pollution_cap_ratio` | `0.25` | Cap on speculative bytes as a fraction of the effective budget. Range `[0, 1]`. |
+| `max_prefetches_per_layer` | `2` | Maximum prefetch copies issued for one layer. Further predictions increment `prefetches_throttled`. |
+| `max_inflight_h2d_bytes` | `256 * 1024 * 1024` | Maximum H2D bytes in flight. Further prefetches are throttled. |
+| `min_prefetch_confidence` | `0.15` | Predictions below this confidence are throttled. Range `[0, 1]`. |
+| `enable_prefetch` | `True` | Turn next-layer prefetch on or off. |
+| `enable_d2d_staging` | `True` | Copy resident experts into D2D staging slots before compute. |
+| `d2d_staging_slots` | `2` | Maximum number of staging slots. `0` disables staging. |
+| `pin_host_memory` | `True` | Pin host expert storage when the process can pin memory. CPU-only builds fall back to pageable CPU tensors. |
+| `event_pool_initial_size` | `16` | Events created up front. Must be `>= 1`. |
+| `event_pool_max_size` | `256` | Pool cap. Must be `>= event_pool_initial_size`. |
+| `forbid_runtime_disk_reads` | `True` | After `finalize_loading`, disk reads and late registration raise `RuntimeDiskReadError`. |
+| `heat_ema_decay` | `0.9` | EMA decay for per-expert heat. Range `[0, 1)`. |
+| `device` | `"cpu"` | `torch.device` or string. `"cpu"` uses the virtual-clock backend. |
+| `h2d_bandwidth_bytes_per_ms` | `0.0` | CPU virtual-clock H2D rate. `0` completes immediately. Must be `>= 0`. |
+| `d2d_bandwidth_bytes_per_ms` | `0.0` | CPU virtual-clock D2D rate. Must be `>= 0`. |
+| `auto_complete_events` | `True` | When false, CPU events stay incomplete until `mark_completed` or `synchronize`. |
+
+## Telemetry
+
+`TelemetryCollector.snapshot`, `to_dict`, and `format_report` expose the same
+counters. Rates are recomputed under the collector lock.
+
+`cache_hit_rate` is `cache_hits / (cache_hits + cache_misses)`, or `0` when
+nothing has been demanded. Prefetch copies are not misses.
+
+`prefetch_accuracy` is `prefetches_hit / (prefetches_hit + useless_prefetches)`,
+or `0` when no prefetch has been resolved. In-flight prefetches are excluded
+until they are consumed or discarded.
+
+| Field | Meaning |
+|---|---|
+| `cache_hits` | Demand fetches served from a resident page. |
+| `cache_misses` | Demand fetches that allocated a new page. Rejected admissions are not misses. |
+| `cache_hit_rate` | `cache_hits / (cache_hits + cache_misses)`. |
+| `prefetches_issued` | Prefetch copies that were armed. |
+| `prefetches_hit` | Prefetches later consumed by a demand fetch. Counted once. |
+| `useless_prefetches` | Speculative pages evicted or dropped at `close` before a demand hit. Counted once. |
+| `prefetches_throttled` | Predictions skipped by confidence, the per-layer cap, the in-flight byte cap, an invalid `estimated_bytes`, the pollution cap, or an exhausted event pool. |
+| `prefetch_accuracy` | Resolved-prefetch hit ratio. |
+| `h2d_bytes` | Bytes copied host to device. |
+| `h2d_transfers` | Number of H2D copies. |
+| `d2d_bytes` | Bytes copied into D2D staging slots. |
+| `d2d_transfers` | Number of D2D staging copies. |
+| `exposed_wait_time_ms` | Simulated virtual milliseconds the CPU clock charged while the compute stream waited. On a real accelerator, `stream.wait_event` is an on-device dependency and adds 0 host milliseconds. |
+| `overlapped_transfer_time_ms` | Simulated virtual transfer time that completed during other CPU-clock work and was not waited on. It is not an NPU measurement. |
+| `peak_device_memory_bytes` | High-water mark of resident bytes plus staging. |
+| `current_device_memory_bytes` | Latest resident bytes plus staging. |
+| `runtime_disk_reads` | Disk reads that were allowed after loading. A rejected read stays at `0`. |
+| `evictions_probation` | Pages removed from the cache. |
+| `evictions_protected_demotions` | Protected pages demoted to probation. |
+
+## Evaluation
+
+Two checks are specified, and they are not the same measurement.
+
+### CPU virtual clock
+
+`test/registered/unit/layers/moe/test_paged_moe.py` and
+`test_cpu_simulation_on_demand_vs_lookahead_e2e` in
+`test/registered/ascend/test_npu_paged_moe.py` run on CPU. Copies take time
+only on the virtual clock (`h2d_bandwidth_bytes_per_ms > 0` and
+`simulate_overlap_work_ms > 0`). They check:
+
+- Bit-identical outputs against `NullPredictor` and against unpaged `swiglu_moe`, including an empty `[0, H]` batch and `-1` padded `topk_ids` (`torch.equal`, absolute and relative tolerance `0`).
+- `peak_device_memory_bytes <= device_memory_budget_bytes` for H2D paging and D2D staging.
+- `runtime_disk_reads == 0` after `finalize_loading`.
+- With `RouterLookaheadPredictor`, at least a 10 percent lower `exposed_wait_time_ms` than the on-demand baseline, a higher `cache_hit_rate`, a positive `overlapped_transfer_time_ms`, and `compute_stream.synchronize_count == 0` during prefetch.
+
+Those quantities are logical milliseconds on the CPU virtual clock. They are
+simulated virtual time. They are not device latency and they are not NPU
+throughput.
+
+### Atlas 800T A2/A3 hardware
+
+End-to-end numbers for Atlas 800T A2/A3 (`8x910B3`) are pending execution on
+NPU hardware. This document does not state a latency, an inter-token latency,
+or a throughput for that platform.
+
+`test_ascend_npu_on_demand_vs_lookahead_e2e` is a registered Ascend NPU
+micro-E2E parity and smoke test. It is skipped unless `torch_npu` exposes
+`npu:0`. On that hardware it runs one untimed warmup step, then the same
+multi-layer decode as the CPU simulation. It checks bit-identical outputs
+against the `NullPredictor` baseline, checks the hard device budget and zero
+runtime disk reads, and prints the telemetry report, the measured wall-clock
+decode interval, and `torch.npu.max_memory_allocated()`. It does not hard-code
+an NPU latency or throughput. Full serving-workload ITL and throughput
+validation on 8x910B3 remains a pending hardware run. Run:
+
+```bash
+pytest -v test/registered/ascend/test_npu_paged_moe.py
+```
+
+Do not treat a CPU virtual-clock delta as an Atlas 800T A2/A3 result. Publish
+hardware figures only from that pytest invocation on the NPU machine.
