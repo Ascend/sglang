@@ -1,0 +1,73 @@
+---
+title: "Jais 3 dense"
+metatags:
+  description: "Serve dense Jais 3 checkpoints through the existing xLLM path on Ascend NPU. NPU accuracy is not measured in this page."
+---
+
+## Introduction
+
+Jais 3 dense checkpoints (`IFM/Jais-3-0.9B`, `IFM/Jais-3-3.7B`, `IFM/Jais-3-7B`, and `IFM/Jais-3-32B`) are K2 Horizon models. SGLang already loads them with `K2HorizonForCausalLM` in `python/sglang/srt/models/xllm.py`. This page does not add a second implementation.
+
+On Ascend NPU the shared xLLM attention path keeps a YaRN cos/sin cache in fp32. The GPU path already keeps that cache in fp32. The NPU default was the activation dtype, which is bf16 for these checkpoints.
+
+<Warning>
+No Ascend A2, A3, or A5 run was collected for this page. Do not treat the commands below as a measured accuracy or speed result.
+</Warning>
+
+## Scope
+
+| Checkpoint | This NPU change | Attention |
+| --- | --- | --- |
+| IFM/Jais-3-0.9B | Code path only | Dense, full-head YaRN |
+| IFM/Jais-3-3.7B | Code path only | Dense, full-head YaRN |
+| IFM/Jais-3-7B | Code path only | Dense, full-head YaRN |
+| IFM/Jais-3-32B | Code path only | Dense, full-head YaRN |
+| IFM/Jais-3-MoVA-36B-A4B | Not in this change | Routed value attention stays on the existing GPU loader |
+| IFM/Jais-3-375B-A23B | Excluded | MoE checkpoint above the 32B scope |
+
+The published H100 recipes use `--attention-backend fa3`. On NPU use `ascend` instead. `python/sglang/srt/models/jais3_npu.py` rejects `fa3` for this adaptation.
+
+Tensor parallel widths below come from the bf16 weight size, not from an NPU benchmark. 0.9B, 3.7B, and 7B start at `--tp 1`. 32B weights are about 64 GiB before the KV cache, so the command uses `--tp 2`.
+
+## Serve
+
+The loader is native. Do not copy the MoVA router override onto these dense checkpoints. That override is only for `IFM/Jais-3-MoVA-36B-A4B`, which this page does not cover.
+
+```bash
+sglang serve \
+  --model-path IFM/Jais-3-0.9B \
+  --tp 1 \
+  --dtype bfloat16 \
+  --attention-backend ascend \
+  --reasoning-parser k2_horizon \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+Replace the model path with `IFM/Jais-3-3.7B` or `IFM/Jais-3-7B` for the other single-card-sized dense checkpoints. For 32B:
+
+```bash
+sglang serve \
+  --model-path IFM/Jais-3-32B \
+  --tp 2 \
+  --dtype bfloat16 \
+  --attention-backend ascend \
+  --reasoning-parser k2_horizon \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+`python/sglang/test/ascend/jais3_npu_repro.sh` prints the same command and exits 2 when no NPU is visible. It does not launch the server.
+
+## Published GPU reference
+
+The SGLang H100 cookbook reports GSM8K means for these checkpoints. Those numbers were not reproduced here, and they are not NPU results:
+
+| Checkpoint | Published H100 GSM8K mean | NPU result |
+| --- | ---: | --- |
+| 0.9B | 83.70% | not measured |
+| 3.7B | 96.25% | not measured |
+| 7B | 95.87% | not measured |
+| 32B | 96.63% | not measured |
+
+Source: the Jais 3 cookbook in this repository, `docs/cookbook/autoregressive/IFM/Jais-3.mdx`.
