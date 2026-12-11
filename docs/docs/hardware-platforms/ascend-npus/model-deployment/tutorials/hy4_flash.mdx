@@ -1,0 +1,64 @@
+---
+title: "Hy4-flash"
+metatags:
+  description: "Hy4-flash on Ascend NPU: architecture delta, 8x 910B3 weight plan, and what this patch does not measure."
+---
+
+## Introduction
+
+**Hy4-flash** (`tencent/Hy4-flash`, architecture `HYV4FlashForConditionalGeneration`) keeps Hy4's iHC residual streams, gated MLA and learnable attention sinks. On top of that it adds:
+
+- hybrid attention: sliding-window layers (64 heads, window 512) between DeepSeek-style sparse layers
+- a coarse IndexPool on the sparse layers (one pooled key per 4 tokens, plus the query's own group)
+- Engram n-gram tables on a few layers
+- latent routed experts and sandwich norms
+
+The CUDA kernels for IndexPool, Engram and fused iHC stay in place. On CPU and NPU this patch uses PyTorch reference code for the published window and expand contracts, the existing eager Engram path, and the existing eager iHC post. The non-CUDA IndexPool scores the **mean of raw token keys**. That is not the gated FP8 pool, and it is not an accuracy result.
+
+Hy4-Flash's `compressed_indexer_compress_ratio` is not DeepSeek `index_kpool`. The Ascend DSA KPool backend is selected only when the checkpoint itself sets `index_kpool > 1`. The default config keeps `index_kpool` unset, so the generic Ascend attention backend is used.
+
+## What was run
+
+CPU unit tests in `test/registered/unit/models/test_hy4_flash_npu_reference.py` check the window contract, IndexPool expand, causal group masking, eager iHC post, and the memory arithmetic below.
+
+No Ascend device was available for this change. There is no NPU latency, throughput, or accuracy number in this document.
+
+## 8×910B3 weight plan
+
+Public 910B3 devices have 64 GiB each. Eight of them hold 512 GiB. A 220 GiB FP8 checkpoint, tensor-parallel across 8 devices, is 27.5 GiB of weights per device and leaves 36.5 GiB per device for KV cache, Engram tables, activations and runtime. This is division, not a measured fit. KV bytes depend on sequence length and the Engram tables are extra if they are not already inside the 220 GiB file.
+
+BF16 at about 440 GiB would be 55 GiB of weights per device and leave about 9 GiB. Prefer the FP8 checkpoint when the goal is to load weights on 8×910B3.
+
+A checkpoint of 512 GiB or more does not leave weight headroom under this arithmetic.
+
+## Launch shape
+
+This command is the intended single-node shape. It has not been executed on NPU here.
+
+```bash
+python -m sglang.launch_server \
+  --model-path tencent/Hy4-flash-FP8 \
+  --tp 8 \
+  --attention-backend ascend \
+  --trust-remote-code \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+`--attention-backend ascend` selects the generic Ascend backend for the default Hy4-flash config. Do not set `index_kpool` to the compress ratio to force `AscendDSAAttnBackend`; that backend implements DeepSeek KPool, not the Hy4-Flash IndexPool.
+
+On the first non-CUDA IndexPool forward the process logs that it is using the mean-key reference and that NPU accuracy was not measured.
+
+## CPU check
+
+```bash
+PYTHONPATH=python python -m pytest \
+  test/registered/unit/models/test_hy4_flash_npu_reference.py -q
+```
+
+## Still required on device
+
+- Load `tencent/Hy4-flash-FP8` on 8×910B3 or on Ascend A3.
+- Compare accuracy with the ModelScope or GPU reference. Record the numbers from that run.
+- Replace the mean-key IndexPool reference with a real NPU pooled-key kernel before quoting accuracy.
+- Physical KV slots need a real page table. The CPU tests use an identity page table, so the ids are logical token ids.
