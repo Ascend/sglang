@@ -1,0 +1,51 @@
+---
+title: "Dots3-Note"
+metatags:
+  description: "Ascend NPU code path for Dots3-Note. Device accuracy is not yet measured."
+---
+
+## Introduction
+
+[Issue 1461](https://github.com/Ascend/sglang/issues/1461) asks SGLang to serve
+`dots-studio/dots3-note-prev` on Ascend NPU. The BF16 checkpoint is a planning
+figure of about 577 GiB. One 8×910B node is 8×64 GiB = 512 GiB, so a resident
+full-BF16 model is not the plan.
+
+The serving plan is the FP8 checkpoint `dots-studio/dots3-note-prev-fp8`, with
+time-sliced prefill/extend and decode, and a shared-target draft. The MTP layer
+reuses the target LM head. A second full copy of the weights is not the plan.
+This page does not state an FP8 byte size, because that size was not measured here.
+
+This machine did not run the model. There are no TTFT, throughput, or accuracy numbers.
+
+## Code path
+
+Attention dispatch treats an Ascend backend like the FA3 prefill/decode split:
+prefill can use chunked MHA or expanded SWA-MHA, and decode uses absorbed MLA.
+Those paths call the wrapped attention backend (`self.attn_mqa` / `self.attn_mha`).
+When Ascend metadata has no SWA id space, the cache write uses the batch
+`out_cache_loc`. `position % window` is a tested ring-slot helper and is not
+written as a cache address. Model init accepts CUDA or Ascend NPU. FP8 absorbed
+BMM still uses the CUDA DeepGEMM kernel; the NPU path does not claim an FP8
+einsum result.
+
+The policy helpers live in `python/sglang/srt/hardware_backend/npu/dots3/plan.py`.
+They do not import `torch_npu`.
+
+## Suggested launch flags
+
+The flags below are unverified. They are a starting point for a later A3 / 8×910B
+run, not a result from this machine.
+
+```bash
+python -m sglang.launch_server \
+  --model-path dots-studio/dots3-note-prev-fp8 \
+  --tp 8 \
+  --attention-backend ascend \
+  --mem-fraction-static 0.87
+```
+
+## CPU test
+
+Device accuracy is not measured. The CPU policy test is
+`test/registered/unit/models/test_dots3_npu_schedule.py`.
