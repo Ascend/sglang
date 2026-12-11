@@ -64,9 +64,15 @@ def _with_cache_lock(method):
 
 
 def _is_inflight_page(entry: PageEntry) -> bool:
-    """True when ``entry`` still has an incomplete copy event."""
+    """True when ``entry`` still owns an incomplete copy event.
+
+    A pooled event can be reclaimed and checked out again. Only the generation
+    stored with the page is that page's copy.
+    """
     event = entry.inflight_event
-    return event is not None and not event.query()
+    if event is None or event.query():
+        return False
+    return int(getattr(event, "pool_generation", 0)) == int(entry.inflight_generation)
 
 
 class HierarchicalLRUCache:

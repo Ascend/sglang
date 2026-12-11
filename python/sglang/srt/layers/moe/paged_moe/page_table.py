@@ -114,7 +114,8 @@ class PageEntry:
         device_tensors: dict[str, torch.Tensor] | None = None,
         staging_slot: int | None = None,
         inflight_event: EventHandle | None = None,
-        d2d_read_events: list[EventHandle] | None = None,
+        inflight_generation: int = 0,
+        d2d_read_events: list[tuple[EventHandle, int]] | None = None,
         last_access_step: int = 0,
         hit_count: int = 0,
         heat_score: float = 0.0,
@@ -130,7 +131,12 @@ class PageEntry:
         self.device_tensors = device_tensors
         self.staging_slot = staging_slot
         self.inflight_event = inflight_event
-        # Batch D2D completion events that still read ``device_tensors``.
+        # Checkout generation that owns ``inflight_event``. A later checkout of
+        # the same pooled object is a different operation.
+        self.inflight_generation = int(inflight_generation)
+        # ``(event, pool_generation)`` for batch D2D reads of ``device_tensors``.
+        # The generation is the pool checkout that recorded the copy. A later
+        # checkout of the same object must not be treated as this read.
         self.d2d_read_events = [] if d2d_read_events is None else list(d2d_read_events)
         self.last_access_step = int(last_access_step)
         self.hit_count = int(hit_count)

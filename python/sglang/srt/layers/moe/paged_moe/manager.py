@@ -302,9 +302,12 @@ class ExpertOffloadManager:
         Slots are limited by ``d2d_staging_slots`` and by whatever device bytes
         remain under the hard budget. Experts that do not fit are omitted.
         Every copy in the batch is queued on ``d2d_stream`` before one
-        completion event is recorded. A page that is still prefetching waits
-        on ``d2d_stream`` before it is read. The event is acquired before any
-        staging allocation or copy. D2D bytes are not added to H2D exposed wait.
+        completion event is recorded. Completed prefetches are reaped before
+        that event is acquired, so a finished H2D event is not handed out
+        while a page still names it. A page that still owns an in-flight
+        prefetch waits on ``d2d_stream`` before it is read. The event is
+        acquired before any staging allocation or copy. D2D bytes are not
+        added to H2D exposed wait.
 
         A slot published to compute is not overwritten or freed until
         ``d2d_stream`` has waited for that compute stream. The prefetch path
@@ -313,6 +316,7 @@ class ExpertOffloadManager:
         self._check_open()
         if not self.config.enable_d2d_staging or self.config.d2d_staging_slots <= 0:
             return {}
+        self.reap_completed_prefetches()
         compute = compute_stream or self.stream_pool.compute_stream
         d2d = self.stream_pool.d2d_stream
         event = self.event_pool.acquire()
@@ -327,8 +331,9 @@ class ExpertOffloadManager:
                 entry = self.cache.get_entry(key)
                 if entry is None or not entry.device_tensors:
                     continue
-                if entry.inflight_event is not None:
-                    d2d.wait_event(entry.inflight_event)
+                owned = self._owned_inflight(entry)
+                if owned is not None:
+                    d2d.wait_event(owned)
                 slot = self._claim_staging_slot(entry, held, d2d)
                 if slot is None:
                     continue
@@ -443,12 +448,12 @@ class ExpertOffloadManager:
         """Release events whose H2D prefetch has finished. Does not change hit stats."""
         finished: list[ExpertKey] = []
         for key, entry in list(self._inflight.items()):
-            event = entry.inflight_event
+            event = self._owned_inflight(entry)
             if event is not None and not event.query():
                 continue
             if event is not None:
                 self.event_pool.release(event)
-                entry.inflight_event = None
+            self._clear_inflight(entry)
             self._inflight.pop(key, None)
             self._inflight_h2d_bytes = max(0, self._inflight_h2d_bytes - entry.nbytes)
             if entry.state == PageState.PREFETCHING:
@@ -497,12 +502,19 @@ class ExpertOffloadManager:
         """Run one paged MoE layer and prefetch the next layer during compute.
 
         The prefetch is launched before the optional overlap window and the
-        expert GEMM, and it does not synchronize the compute stream. Pins taken
-        for this call are released in ``finally``.
+        expert GEMM, and it does not synchronize the compute stream. Only pins
+        taken by this call are released in ``finally``. A pin that already
+        belonged to the request, and an expert this call never fetched, stay.
         """
         self._check_open()
-        self._require_request(request_id)
+        state = self._require_request(request_id)
         expert_ids = _expert_ids_from_topk(topk_ids)
+        pins_before = {
+            ExpertKey(layer_id, expert_id): state.active_pins.get(
+                ExpertKey(layer_id, expert_id), 0
+            )
+            for expert_id in expert_ids
+        }
         try:
             fetched = self.fetch_experts(layer_id, expert_ids, request_id)
             context = self._build_context(
@@ -536,8 +548,14 @@ class ExpertOffloadManager:
             self._history.setdefault(request_id, {})[layer_id] = list(expert_ids)
             return output
         finally:
-            if expert_ids:
-                self.release_experts(layer_id, expert_ids, request_id)
+            acquired = [
+                expert_id
+                for expert_id in expert_ids
+                if state.active_pins.get(ExpertKey(layer_id, expert_id), 0)
+                > pins_before[ExpertKey(layer_id, expert_id)]
+            ]
+            if acquired:
+                self.release_experts(layer_id, acquired, request_id)
 
     @_with_manager_lock
     def device_load_snapshot(
@@ -653,7 +671,7 @@ class ExpertOffloadManager:
         except Exception:
             self._abort_event(event, enqueued, self.stream_pool.h2d_stream)
             entry.device_tensors = None
-            entry.inflight_event = None
+            self._clear_inflight(entry)
             try:
                 del tensors
             except UnboundLocalError:
@@ -683,12 +701,12 @@ class ExpertOffloadManager:
             entry.speculative = True
             entry.prefetch_resolved = False
             entry.state = PageState.PREFETCHING
-            entry.inflight_event = event
+            self._bind_inflight(entry, event)
             self._layer_table(entry.key.layer_id).insert(entry)
             self.telemetry.add_h2d(payload.nbytes, 1)
             if event.query():
                 self.event_pool.release(event)
-                entry.inflight_event = None
+                self._clear_inflight(entry)
                 entry.state = PageState.PROBATION
             else:
                 self._inflight[entry.key] = entry
@@ -697,7 +715,7 @@ class ExpertOffloadManager:
         except Exception:
             self._abort_event(event, enqueued, self.stream_pool.h2d_stream)
             entry.device_tensors = None
-            entry.inflight_event = None
+            self._clear_inflight(entry)
             try:
                 del tensors
             except UnboundLocalError:
@@ -710,12 +728,14 @@ class ExpertOffloadManager:
             raise
 
     def _await_inflight(self, entry: PageEntry, compute_stream: StreamHandle) -> float:
-        event = entry.inflight_event
+        event = self._owned_inflight(entry)
         if event is None:
             return 0.0
+        generation = entry.inflight_generation
         wait_ms = float(compute_stream.wait_event(event))
-        self.event_pool.release(event)
-        entry.inflight_event = None
+        if int(getattr(event, "pool_generation", 0)) == generation and event.query():
+            self.event_pool.release(event)
+        self._clear_inflight(entry)
         if entry.key in self._inflight:
             self._inflight.pop(entry.key, None)
             self._inflight_h2d_bytes = max(0, self._inflight_h2d_bytes - entry.nbytes)
@@ -934,8 +954,9 @@ class ExpertOffloadManager:
         entry = self.cache.get_entry(key)
         if entry is None or not entry.device_tensors:
             return False
-        if entry.inflight_event is not None:
-            self.stream_pool.d2d_stream.wait_event(entry.inflight_event)
+        owned = self._owned_inflight(entry)
+        if owned is not None:
+            self.stream_pool.d2d_stream.wait_event(owned)
         held = target_manager.cache.get_entry(key)
         if held is not None and held.device_tensors is not None:
             return True
@@ -948,8 +969,9 @@ class ExpertOffloadManager:
         event: EventHandle | None = None
         try:
             event = target_manager.event_pool.acquire()
-            if entry.inflight_event is not None:
-                target_manager.stream_pool.d2d_stream.wait_event(entry.inflight_event)
+            owned = self._owned_inflight(entry)
+            if owned is not None:
+                target_manager.stream_pool.d2d_stream.wait_event(owned)
             tensors = {
                 name: target_manager.backend.allocate_device_tensor(
                     tuple(tensor.shape), tensor.dtype
@@ -965,10 +987,10 @@ class ExpertOffloadManager:
             reserved.device_tensors = tensors
             reserved.prefetch_resolved = True
             reserved.speculative = False
-            reserved.inflight_event = event
+            self._bind_inflight(reserved, event)
             event.synchronize()
             target_manager.event_pool.release(event)
-            reserved.inflight_event = None
+            self._clear_inflight(reserved)
             reserved.state = PageState.PROBATION
             event = None
         except EventPoolExhaustedError:
@@ -986,7 +1008,7 @@ class ExpertOffloadManager:
                     target_manager.stream_pool.d2d_stream,
                 )
             reserved.device_tensors = None
-            reserved.inflight_event = None
+            self._clear_inflight(reserved)
             try:
                 del tensors
             except UnboundLocalError:
@@ -1056,40 +1078,84 @@ class ExpertOffloadManager:
         """Remember an incomplete batch D2D event on each source page."""
         if event.query():
             return
+        generation = int(getattr(event, "pool_generation", 0))
         for entry in entries:
-            if event not in entry.d2d_read_events:
-                entry.d2d_read_events.append(event)
+            if any(
+                existing is event and seen == generation
+                for existing, seen in entry.d2d_read_events
+            ):
+                continue
+            entry.d2d_read_events.append((event, generation))
+
+    def _bind_inflight(self, entry: PageEntry, event: EventHandle) -> None:
+        """Remember the checkout that owns this page's H2D event."""
+        entry.inflight_event = event
+        entry.inflight_generation = int(getattr(event, "pool_generation", 0))
+
+    def _clear_inflight(self, entry: PageEntry) -> None:
+        entry.inflight_event = None
+        entry.inflight_generation = 0
+
+    def _owned_inflight(self, entry: PageEntry) -> EventHandle | None:
+        """Return the H2D event this page still owns.
+
+        A mismatched ``pool_generation`` means the pool already handed the same
+        object to a newer operation. Drop the stale token and leave that
+        operation alone.
+        """
+        event = entry.inflight_event
+        if event is None:
+            return None
+        if int(getattr(event, "pool_generation", 0)) != int(entry.inflight_generation):
+            self._clear_inflight(entry)
+            return None
+        return event
 
     def _release_page_events(self, entry: PageEntry) -> None:
         """Finish H2D and D2D uses of ``entry`` before its tensors are dropped."""
-        inflight = entry.inflight_event
-        entry.inflight_event = None
+        generation = int(entry.inflight_generation)
+        inflight = self._owned_inflight(entry)
+        tracked = entry.key in self._inflight
+        self._clear_inflight(entry)
         if inflight is not None:
             if not inflight.query():
                 self._synchronize_recorded_copy(inflight, self.stream_pool.h2d_stream)
-            if entry.key in self._inflight:
-                self._inflight.pop(entry.key, None)
-                self._inflight_h2d_bytes = max(
-                    0, self._inflight_h2d_bytes - entry.nbytes
-                )
-            if inflight.query():
+            if (
+                int(getattr(inflight, "pool_generation", 0)) == generation
+                and inflight.query()
+            ):
                 self.event_pool.release(inflight)
+        if tracked:
+            self._inflight.pop(entry.key, None)
+            self._inflight_h2d_bytes = max(0, self._inflight_h2d_bytes - entry.nbytes)
         pending = list(entry.d2d_read_events)
         entry.d2d_read_events = []
-        for event in pending:
-            self._release_d2d_read(event)
+        for event, generation in pending:
+            self._release_d2d_read(event, generation)
 
-    def _release_d2d_read(self, event: EventHandle) -> None:
+    def _release_d2d_read(self, event: EventHandle, generation: int) -> None:
+        """Drop one recorded D2D read token.
+
+        A mismatched ``pool_generation`` means the pool already handed the same
+        object to a newer operation. Leave that operation alone.
+        """
+        self._forget_d2d_token(event, generation)
+        if int(getattr(event, "pool_generation", 0)) != generation:
+            return
         if not event.query():
             self._synchronize_recorded_copy(event, self.stream_pool.d2d_stream)
-        for other in self.cache.all_entries():
-            if event in other.d2d_read_events:
-                other.d2d_read_events = [
-                    item for item in other.d2d_read_events if item is not event
-                ]
-        # Never recycle an event whose query() is still false.
-        if event.query():
+        # Never recycle an event whose query() is still false, and never
+        # release an event whose generation moved during the wait.
+        if int(getattr(event, "pool_generation", 0)) == generation and event.query():
             self.event_pool.release(event)
+
+    def _forget_d2d_token(self, event: EventHandle, generation: int) -> None:
+        for other in self.cache.all_entries():
+            other.d2d_read_events = [
+                item
+                for item in other.d2d_read_events
+                if not (item[0] is event and item[1] == generation)
+            ]
 
     def _note_memory(self) -> None:
         current = self.cache.allocated_bytes + self._staging_bytes

@@ -729,6 +729,10 @@ class EventPool:
         event.reset_for_reuse()
         if not event.query():
             raise PagedMoEError("event remained incomplete after reset")
+        # A page may still name this object after the previous copy completed.
+        # Bump the generation so that stale page token cannot sync or release
+        # the operation that owns the event now.
+        event.pool_generation = int(getattr(event, "pool_generation", 0)) + 1
         ident = id(event)
         if ident in self._handed_out:
             self.reuse_count += 1

@@ -2672,7 +2672,7 @@ class TestPagedMoENegative(unittest.TestCase):
             entry = manager.cache.get_entry(ExpertKey(0, 0))
             assert entry is not None
             self.assertTrue(entry.d2d_read_events)
-            d2d_event = entry.d2d_read_events[0]
+            d2d_event = entry.d2d_read_events[0][0]
             event_box[0] = d2d_event
             self.assertFalse(d2d_event.query())
             self.assertTrue(all(ref() is not None for ref in source_refs))
@@ -2696,6 +2696,276 @@ class TestPagedMoENegative(unittest.TestCase):
             self.assertTrue(syncs)
             self.assertLess(min(syncs), min(drops))
             self.assertTrue(all(log[index][2] is True for index in drops))
+            manager.end_request("miss")
+        finally:
+            manager.close()
+
+    def test_execute_failure_keeps_pins_it_did_not_take(self) -> None:
+        """A failed execute must not unpin an expert this call never fetched."""
+        manager = ExpertOffloadManager(
+            make_config(enable_prefetch=False, enable_d2d_staging=False)
+        )
+        try:
+            manager.register_expert(0, 0, make_expert(1))
+            manager.register_expert(0, 1, make_expert(2))
+            manager.finalize_loading()
+            manager.begin_request("req")
+            manager.fetch_experts(0, [1], "req")
+            held = manager.cache.get_entry(ExpertKey(0, 1))
+            assert held is not None
+            self.assertEqual(held.pin_count, 1)
+
+            def fail_load(*_args: object, **_kwargs: object) -> dict[str, torch.Tensor]:
+                raise RuntimeError("load A failed")
+
+            with (
+                mock.patch.object(manager, "_demand_load", side_effect=fail_load),
+                self.assertRaises(RuntimeError),
+            ):
+                manager.execute_moe_layer(
+                    0,
+                    torch.ones(1, HIDDEN),
+                    torch.tensor([[0, 1]]),
+                    torch.ones(1, 2),
+                    "req",
+                )
+            self.assertEqual(held.pin_count, 1)
+            self.assertIn(ExpertKey(0, 1), manager._requests["req"].active_pins)
+            missing = manager.cache.get_entry(ExpertKey(0, 0))
+            if missing is not None:
+                self.assertEqual(missing.pin_count, 0)
+            manager.end_request("req")
+            self.assertEqual(held.pin_count, 0)
+        finally:
+            manager.close()
+
+    def test_reused_d2d_event_is_not_released_by_stale_page(self) -> None:
+        """Evicting an old source must not sync a reused pool event."""
+        syncs: list[int] = []
+
+        class RawEvent:
+            def __init__(self) -> None:
+                self.done = False
+                self.syncs = 0
+
+            def query(self) -> bool:
+                return self.done
+
+            def record(self, stream: object) -> None:
+                del stream
+                self.done = False
+
+            def wait(self, stream: object) -> None:
+                del stream
+
+            def synchronize(self) -> None:
+                self.syncs += 1
+                syncs.append(self.syncs)
+                self.done = True
+
+        class RawStream:
+            def synchronize(self) -> None:
+                return None
+
+            def wait_stream(self, other: object) -> None:
+                del other
+
+        class Backend(CPUDeviceBackend):
+            def create_event(self) -> TorchAcceleratorEventHandle:
+                return TorchAcceleratorEventHandle(RawEvent())
+
+            def create_stream(self, name: str) -> CPUStreamHandle:
+                stream = super().create_stream(name)
+                stream.raw = RawStream()
+                return stream
+
+        manager = ExpertOffloadManager(
+            make_config(
+                device_memory_budget_bytes=2 * EXPERT_NBYTES,
+                enable_prefetch=False,
+                enable_d2d_staging=True,
+                d2d_staging_slots=1,
+                event_pool_initial_size=4,
+                event_pool_max_size=8,
+            ),
+            backend=Backend(),
+        )
+        try:
+            manager.register_expert(0, 0, make_expert(1))
+            manager.register_expert(0, 1, make_expert(2))
+            manager.finalize_loading()
+            manager.begin_request("pin")
+            manager.fetch_experts(0, [0], "pin")
+            manager.stage_experts_d2d(0, [0])
+            entry = manager.cache.get_entry(ExpertKey(0, 0))
+            assert entry is not None
+            stale, generation = entry.d2d_read_events[0]
+            self.assertFalse(stale.query())
+            stale.raw.done = True
+            self.assertTrue(stale.query())
+            reused = None
+            held: list[TorchAcceleratorEventHandle] = []
+            for _ in range(4):
+                nxt = manager.event_pool.acquire()
+                if nxt is stale:
+                    reused = nxt
+                    break
+                held.append(nxt)
+            for extra in held:
+                manager.event_pool.release(extra)
+            self.assertIs(reused, stale)
+            self.assertNotEqual(getattr(reused, "pool_generation", 0), generation)
+            reused.record(manager.stream_pool.d2d_stream)
+            self.assertFalse(reused.query())
+            syncs.clear()
+            manager.end_request("pin")
+            manager.begin_request("miss")
+            manager.fetch_experts(0, [1], "miss")
+            self.assertFalse(reused.query())
+            self.assertEqual(syncs, [])
+            self.assertIn(reused, manager.event_pool._in_use)
+            manager.event_pool.release(reused)
+            manager.end_request("miss")
+        finally:
+            manager.close()
+
+    def test_stage_reaps_completed_h2d_before_reusing_it(self) -> None:
+        """A finished prefetch event is reaped before staging acquires one."""
+        manager = ExpertOffloadManager(
+            make_config(
+                device_memory_budget_bytes=2 * EXPERT_NBYTES,
+                prefetch_pollution_cap_ratio=1.0,
+                max_prefetches_per_layer=1,
+                enable_prefetch=True,
+                enable_d2d_staging=True,
+                d2d_staging_slots=1,
+                auto_complete_events=False,
+            ),
+            predictor=_ScriptedPredictor([0]),
+        )
+        try:
+            manager.register_expert(0, 0, make_expert(3))
+            manager.finalize_loading()
+            issued = manager.prefetch_next_layer(
+                PredictionContext(current_layer_id=0, next_layer_id=0, top_k=1)
+            )
+            self.assertEqual(issued, [ExpertKey(0, 0)])
+            entry = manager.cache.get_entry(ExpertKey(0, 0))
+            assert entry is not None and entry.inflight_event is not None
+            event = entry.inflight_event
+            generation = entry.inflight_generation
+            event.mark_completed()
+            self.assertTrue(event.query())
+            waited: list[object] = []
+            d2d = manager.stream_pool.d2d_stream
+            original_wait = d2d.wait_event
+
+            def spy(seen: object) -> float:
+                waited.append(seen)
+                return original_wait(seen)
+
+            d2d.wait_event = spy  # type: ignore[method-assign]
+            staged = manager.stage_experts_d2d(0, [0])
+            self.assertIn(0, staged)
+            self.assertEqual(waited, [])
+            self.assertIsNone(entry.inflight_event)
+            if entry.d2d_read_events:
+                tracked, seen_generation = entry.d2d_read_events[0]
+                if tracked is event:
+                    self.assertNotEqual(seen_generation, generation)
+        finally:
+            manager.close()
+
+    def test_reused_h2d_event_is_not_released_by_stale_page(self) -> None:
+        """Evicting a page must not sync an H2D event the pool already reused."""
+        syncs: list[int] = []
+
+        class RawEvent:
+            def __init__(self) -> None:
+                self.done = False
+                self.syncs = 0
+
+            def query(self) -> bool:
+                return self.done
+
+            def record(self, stream: object) -> None:
+                del stream
+                self.done = False
+
+            def wait(self, stream: object) -> None:
+                del stream
+
+            def synchronize(self) -> None:
+                self.syncs += 1
+                syncs.append(self.syncs)
+                self.done = True
+
+        class RawStream:
+            def synchronize(self) -> None:
+                return None
+
+            def wait_stream(self, other: object) -> None:
+                del other
+
+        class Backend(CPUDeviceBackend):
+            def create_event(self) -> TorchAcceleratorEventHandle:
+                return TorchAcceleratorEventHandle(RawEvent())
+
+            def create_stream(self, name: str) -> CPUStreamHandle:
+                stream = super().create_stream(name)
+                stream.raw = RawStream()
+                return stream
+
+        manager = ExpertOffloadManager(
+            make_config(
+                device_memory_budget_bytes=EXPERT_NBYTES,
+                enable_prefetch=True,
+                enable_d2d_staging=False,
+                prefetch_pollution_cap_ratio=1.0,
+                max_prefetches_per_layer=1,
+                event_pool_initial_size=4,
+                event_pool_max_size=8,
+            ),
+            backend=Backend(),
+            predictor=_ScriptedPredictor([0]),
+        )
+        try:
+            manager.register_expert(0, 0, make_expert(1))
+            manager.register_expert(0, 1, make_expert(2))
+            manager.finalize_loading()
+            issued = manager.prefetch_next_layer(
+                PredictionContext(current_layer_id=0, next_layer_id=0, top_k=1)
+            )
+            self.assertEqual(issued, [ExpertKey(0, 0)])
+            entry = manager.cache.get_entry(ExpertKey(0, 0))
+            assert entry is not None and entry.inflight_event is not None
+            stale = entry.inflight_event
+            generation = entry.inflight_generation
+            self.assertFalse(stale.query())
+            stale.raw.done = True
+            self.assertTrue(stale.query())
+            reused = None
+            held: list[TorchAcceleratorEventHandle] = []
+            for _ in range(4):
+                nxt = manager.event_pool.acquire()
+                if nxt is stale:
+                    reused = nxt
+                    break
+                held.append(nxt)
+            for extra in held:
+                manager.event_pool.release(extra)
+            self.assertIs(reused, stale)
+            self.assertNotEqual(getattr(reused, "pool_generation", 0), generation)
+            reused.record(manager.stream_pool.h2d_stream)
+            self.assertFalse(reused.query())
+            syncs.clear()
+            manager.begin_request("miss")
+            manager.fetch_experts(0, [1], "miss")
+            self.assertIsNone(manager.cache.get_entry(ExpertKey(0, 0)))
+            self.assertFalse(reused.query())
+            self.assertEqual(syncs, [])
+            self.assertIn(reused, manager.event_pool._in_use)
+            manager.event_pool.release(reused)
             manager.end_request("miss")
         finally:
             manager.close()
