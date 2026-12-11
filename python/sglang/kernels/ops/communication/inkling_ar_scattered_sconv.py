@@ -95,6 +95,36 @@ def inkling_ar_scattered_sconv(
     still runs column-sharded; phase 3 updates/tracks ALL H cache columns on
     every rank (window rows re-ld_reduced full-width) so the replicated cache
     stays coherent. Verify (``need_scratch``) is unsupported full-width."""
+    from sglang.srt.hardware_backend.npu.inkling.dispatch import use_inkling_npu_path
+
+    if use_inkling_npu_path(in_buffer):
+        from sglang.srt.hardware_backend.npu.inkling.residual import (
+            npu_ar_scattered_sconv,
+        )
+
+        npu_ar_scattered_sconv(
+            in_buffer,
+            sconv_cache,
+            safe_idx,
+            cache_mask,
+            cache_indices,
+            has_initial_state,
+            cu,
+            si,
+            weight,
+            activation=activation,
+            use_residual=use_residual,
+            world_size=world_size,
+            out_local=out_local,
+            norm_gamma=norm_gamma,
+            norm_residual=norm_residual,
+            norm_out=norm_out,
+            norm_eps=norm_eps,
+            full_update=full_update,
+            cache_col0=cache_col0,
+        )
+        return
+
     w = weight.shape[1]
     use_silu = activation in ("silu", "swish")
     module = _jit_ar_scattered_sconv_module(
