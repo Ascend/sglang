@@ -1,7 +1,10 @@
+import base64
+import io
 import logging
 import unittest
 
 import requests
+from PIL import Image
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ascend.test_ascend_utils import QWEN3_VL_4B_INSTRUCT_WEIGHTS_PATH
@@ -20,7 +23,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-register_npu_ci(est_time=400, suite="full-1-npu-a3", nightly=True)
+register_npu_ci(est_time=400, suite="full-1-npu-a3-verify", nightly=True)
+def _make_test_image_data_uri() -> str:
+    """Create a small in-memory PNG data URI for multimodal /encode tests."""
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(220, 20, 20)).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 class TestNpuApi(CustomTestCase):
@@ -90,13 +98,13 @@ class TestNpuApi(CustomTestCase):
             f"{DEFAULT_URL_FOR_TEST}/encode",
             json={
                 "rid": "4",
-                "text": "show me the words",
-                "image_data": "https://miaobi-lite.bj.bcebos.com/miaobi/5mao/b%27b2Ny6K%2BG5Yir5Luj56CBXzE3MzQ2MzcyNjAuMzgxNDk5NQ%3D%3D%27/0.png",
+                "text": "<|vision_start|><|image_pad|><|vision_end|>show me the words",
+                "image_data": _make_test_image_data_uri(),
                 "sampling_params": {"temperature": 0, "max_new_tokens": 200},
             },
         )
         logger.info("Test 03 response keys: %s", response.json().keys())
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["meta_info"]["id"], "4")
 
     def test_api_encode_04(self):
