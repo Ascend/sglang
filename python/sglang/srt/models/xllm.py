@@ -85,7 +85,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.jais3_npu import (
+    pin_xllm_npu_yarn_to_reference,
+    xllm_npu_yarn_rope_context,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils.device import is_npu
 
 _XLLM_SOURCE_ROUTER_PARTITIONS_CONFIG_KEY = "xllm_source_router_gemm_partitions"
 _XLLM_SOURCE_ROUTER_PARTITIONS_MISSING = object()
@@ -1129,14 +1134,19 @@ class XllmAttention(nn.Module):
         # on the rope slice, then recombine and permute back.
         self.rope_head_dim = rope_head_dim
         self.use_xllm_partial_rope = rope_head_dim < head_dim
-        self.rotary_emb = get_rope(
-            self.rope_head_dim if self.use_xllm_partial_rope else self.head_dim,
-            rotary_dim=rope_head_dim,
-            max_position=max_position_embeddings,
-            base=rope_theta,
-            rope_scaling=rope_scaling,
-            is_neox_style=True,
-        )
+        # Dense Jais 3 is YaRN. On NPU, keep that cos/sin cache in fp32 so it
+        # matches the GPU reference. Other rope kinds are unchanged.
+        on_npu = is_npu()
+        with xllm_npu_yarn_rope_context(rope_scaling, on_npu=on_npu):
+            self.rotary_emb = get_rope(
+                self.rope_head_dim if self.use_xllm_partial_rope else self.head_dim,
+                rotary_dim=rope_head_dim,
+                max_position=max_position_embeddings,
+                base=rope_theta,
+                rope_scaling=rope_scaling,
+                is_neox_style=True,
+            )
+        pin_xllm_npu_yarn_to_reference(self.rotary_emb, on_npu=on_npu)
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
