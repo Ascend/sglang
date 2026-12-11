@@ -26,6 +26,10 @@ def vision_topk(
     num_token_non_padded=None,
     expert_location_dispatch_info=None,
 ):
+    if logits.shape[0] == 0:
+        return moe.topk.empty_topk_output(logits.device)
+    token_id = getattr(moe.config, "image_token_id", None)
+    image_token_id = 129264 if token_id is None else token_id
     bound, dispatch_info = moe.topk.routing_inputs()
     if num_token_non_padded is None:
         num_token_non_padded = bound
@@ -69,7 +73,7 @@ def vision_topk(
             num_fused_shared_experts=num_shared_topk_slots,
             bias_alt=correction_bias_vl,
             input_ids=input_ids,
-            bias_alt_token_id=moe.config.image_token_id,
+            bias_alt_token_id=image_token_id,
             renormalize=config.renormalize and config.top_k > 1,
             renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
             routed_scaling_factor=config.routed_scaling_factor,
@@ -90,12 +94,20 @@ def vision_topk(
         if packed_topk is not None:
             return StandardTopKOutputPacked(weights, indices, logits, packed_topk)
         return StandardTopKOutput(weights, indices, logits)
+    if input_ids is not None:
+        if input_ids.shape[0] > logits.shape[0]:
+            input_ids = input_ids[: logits.shape[0]]
+        if input_ids.shape[0] < logits.shape[0]:
+            raise ValueError(
+                f"vision_topk input_ids length ({input_ids.shape[0]}) < "
+                f"router logits rows ({logits.shape[0]})"
+            )
     scores = F.softplus(logits.float()).sqrt()
     if input_ids is None:
         bias = correction_bias
     else:
         bias = torch.where(
-            (input_ids == moe.config.image_token_id)[:, None],
+            (input_ids == image_token_id)[:, None],
             correction_bias_vl,
             correction_bias,
         )

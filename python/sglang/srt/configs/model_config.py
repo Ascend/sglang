@@ -480,6 +480,13 @@ def is_deepseek_v4(config) -> bool:
     )
 
 
+def has_deepseek_v4_vision(config) -> bool:
+    return (
+        getattr(config, "model_type", None) in ("deepseek_v4", "deepseek_v41")
+        and int(getattr(config, "vision_n_layers", 0) or 0) > 0
+    )
+
+
 def is_ernie5_5(config) -> bool:
     return _hf_arch(config) in ERNIE5_5_ARCHS
 
@@ -973,17 +980,14 @@ class ModelConfig:
                 or hasattr(self.hf_config, "audio_config")
             )
         )
-        has_dsv41_vision = (
-            self.hf_config.model_type == "deepseek_v41"
-            and self.hf_config.vision_n_layers > 0
-        )
+        has_dsv4_vision = has_deepseek_v4_vision(self.hf_config)
         self.is_multimodal = (
             enable_multimodal
             and not self.is_lm_only
             and (
                 is_multimodal_model(self.hf_config.architectures)
                 or has_multimodal_subconfig
-                or has_dsv41_vision
+                or has_dsv4_vision
             )
         )
         self.is_audio_model = enable_multimodal and is_audio_model(
@@ -1002,7 +1006,7 @@ class ModelConfig:
             self.is_multimodal
             and getattr(self.hf_config, "vision_config", None) is not None
         )
-        if self.is_multimodal and has_dsv41_vision:
+        if self.is_multimodal and has_dsv4_vision:
             self.is_image_understandable_model = True
 
         # Models expose audio_config at different nesting levels:

@@ -23,6 +23,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 from sglang.srt.runtime_context import get_mm
 from sglang.srt.rust_extensions import load_rust_extension
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +60,9 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                     patchify_image_rust, resize_patchify=resize_patchify
                 )
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
-        self.image_token_id = hf_config.image_token_id
+        # An explicit null is the same as an omitted field: both mean 129264.
+        token_id = getattr(hf_config, "image_token_id", None)
+        self.image_token_id = 129264 if token_id is None else token_id
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=_processor.convert_ids_to_tokens(self.image_token_id),
             image_token_id=self.image_token_id,
@@ -110,7 +113,14 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                     self.cpu_patchify, image, self.hf_config
                 )
             if self.keep_mm_features_on_device:
-                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+                device_type = (
+                    "npu"
+                    if is_npu() or getattr(self.server_args, "device", None) == "npu"
+                    else "cuda"
+                )
+                patches = patches.to(
+                    torch.device(device_type, self.server_args.base_gpu_id)
+                )
             metadata = {"n_vit_h": h, "n_vit_w": w}
             if plan is not None:
                 metadata[GPU_PLAN_KEY] = plan

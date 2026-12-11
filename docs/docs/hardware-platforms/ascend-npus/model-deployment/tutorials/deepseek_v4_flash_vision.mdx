@@ -1,0 +1,127 @@
+---
+title: "DeepSeek-V4-Flash-Vision"
+metatags:
+  description: "Draft deployment of DeepSeek-V4-Flash-Vision-Exp with SGLang on 8x910B3 / Atlas 800T A3. Physical NPU accuracy and performance benchmarks are pending."
+---
+
+## Introduction
+
+DeepSeek-V4-Flash-Vision-Exp (`deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`) adds a vision tower to DeepSeek-V4-Flash. The language model stays a Mixture-of-Experts model with hybrid sparse attention. Images are patchified, encoded by a ViT, aligned into `image_start` / `image` / `image_newline` / `image_end` spans, and mixed with text tokens. The image token id used for Engram masking and visual MoE routing is `129264` when the checkpoint omits `image_token_id`.
+
+This page is a draft adaptation for Ascend NPUs. CPU and mock unit tests cover config defaults, image materialization, packed vision attention, mixed-batch routing, and weight skipping. Physical 8x910B3 / Atlas 800T A3 MMMU accuracy and performance benchmarks have not been run, so this page does not publish those numbers.
+
+The text-only sibling is documented in [DeepSeek-V4-Flash](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash).
+
+## Supported features
+
+| Feature | Example usage |
+| --- | --- |
+| Attention backend | `--attention-backend dsv4` |
+| Tensor parallelism | `--tp-size 8` |
+| DP attention | `--attn-dp-size 8` |
+| Expert parallelism | `--moe-a2a-backend deepep --deepep-mode auto` |
+| Multimodal inputs | `--enable-multimodal` |
+| Quantization | `--quantization modelslim` |
+| Activation dtype | `--dtype bfloat16` |
+
+<Note>
+Two-batch overlap stays off while late-layer visual routing is active, because that path needs global input ids inside the MoE gate. On NPU, vision MoE all-to-all is supported for `none`, `deepep`, `ascend_ops`, and `ascend_fuseep`.
+</Note>
+
+## Prerequisites
+
+Complete one of these before launching the server:
+
+- [Ascend NPU Quickstart](/docs/hardware-platforms/ascend-npus/getting-started/quick_start)
+- [SGLang Installation with NPU Support](/docs/hardware-platforms/ascend-npus/getting-started/installation)
+
+### Model weights
+
+Download `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp` and check the checkpoint size before you reserve disk. A typical local path on the test node is:
+
+```text
+/root/.cache/modelscope/hub/models/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp
+```
+
+The recommended device is 8 dies of 910B3 (Atlas 800T A3, `--tp-size 8`). This draft has not been validated on that node.
+
+## Installation
+
+Use the same A3 container image and driver mounts as the [DeepSeek-V4-Flash](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash) tutorial. Mount the vision checkpoint into the container. That image procedure is shared with the text model. It is not a claim that this vision checkpoint has been benchmarked inside the image.
+
+## Online service deployment
+
+### Single-node 8x910B3 / Atlas 800T A3
+
+Run this inside the container after the Ascend environment scripts from the text-model tutorial. The flags below are the recommended draft launch. Treat them as unverified on hardware until an A3 run completes.
+
+```bash
+# MODEL_PATH: DeepSeek-V4-Flash-Vision-Exp weights
+
+MODEL_PATH=/path/to/DeepSeek-V4-Flash-Vision-Exp
+
+python3 -m sglang.launch_server \
+    --model-path "${MODEL_PATH}" \
+    --host 127.0.0.1 --port 6688 \
+    --device npu \
+    --attention-backend dsv4 \
+    --moe-a2a-backend deepep --deepep-mode auto \
+    --tp-size 8 \
+    --attn-dp-size 8 \
+    --trust-remote-code \
+    --enable-multimodal \
+    --quantization modelslim \
+    --dtype bfloat16
+```
+
+### Send a multimodal request
+
+The OpenAI Chat Completions body carries one or more images plus text. This request only checks that the server accepts a multimodal payload. It is not an accuracy target.
+
+```bash
+python3 - <<'PY'
+import base64
+import io
+import requests
+from PIL import Image
+
+image = Image.new("RGB", (448, 448), "red")
+buffer = io.BytesIO()
+image.save(buffer, format="PNG")
+encoded = base64.b64encode(buffer.getvalue()).decode()
+response = requests.post(
+    "http://127.0.0.1:6688/v1/chat/completions",
+    json={
+        "model": "/path/to/DeepSeek-V4-Flash-Vision-Exp",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64," + encoded},
+                    },
+                    {
+                        "type": "text",
+                        "text": "Name the main color of the image.",
+                    },
+                ],
+            }
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+    },
+    timeout=600,
+)
+response.raise_for_status()
+print(response.json()["choices"][0]["message"]["content"])
+PY
+```
+
+## Verification status
+
+Draft behavior is covered by CPU and mock unit tests in `test/registered/unit/npu/models/test_npu_deepseek_v4_vision.py`. Those tests do not use `torch_npu` hardware.
+
+The nightly hardware test is `test/registered/npu/vlm_models/test_npu_deepseek_v4_flash_vision.py` (`suite=full-test-8-npu-a3`). It launches with the flags above, sends a single image, a multi-image request with long text, and concurrent requests that reuse image embeddings. It records no accuracy or throughput threshold.
+
+Physical 8x910B3 / Atlas 800T A3 MMMU accuracy and performance benchmarks are pending a hardware run. Do not fill those results in until that run exists.

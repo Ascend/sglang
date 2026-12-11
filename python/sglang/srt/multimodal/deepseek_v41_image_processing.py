@@ -15,6 +15,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_vision import materialize_image_npu
 
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
@@ -175,6 +176,8 @@ def prepare_image_gpu(image, args):
 
 def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
     """Resize, pad, normalize and patchify on the input tensor's device."""
+    if pixels.device.type == "npu":
+        return materialize_image_npu(pixels, plan)
     x = pixels.unsqueeze(0).float()
     target = (plan["resize_h"], plan["resize_w"])
     # PIL resizes separably, rounding and clamping to uint8 after each pass;

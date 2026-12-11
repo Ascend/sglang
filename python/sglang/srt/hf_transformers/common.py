@@ -239,6 +239,10 @@ try:
         engram_head_dim = 0
         engram_pad_token_id = 2
         engram_compressed_vocab_size = 0
+        # Text-only deepseek_v4 configs omit these. Flash-Vision-Exp sets
+        # vision_n_layers in the checkpoint and leaves image_token_id unset.
+        vision_n_layers = 0
+        image_token_id = 129264
 
     _CONFIG_REGISTRY["deepseek_v32"] = _DeepseekV32ConfigAlias
     _CONFIG_REGISTRY["deepseek_v4"] = _DeepseekV4ConfigAlias

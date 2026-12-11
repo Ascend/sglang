@@ -11,6 +11,7 @@ from sglang.srt.layers.attention.vision import (
     VisionAttentionMetadata,
     prepare_vision_attention_metadata,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_vision import pack_dsv4_vision_inputs
 from sglang.srt.layers.layernorm import RMSNorm
 
 
@@ -58,6 +59,7 @@ class Attention(VisionAttention):
             projection_size=args.vision_dim,
             use_qkv_parallel=True,
             use_data_parallel=True,
+            flatten_batch=True,
             customized_position_embedding_applier=apply_vision_rotary,
         )
 
@@ -72,6 +74,7 @@ class Attention(VisionAttention):
             super()
             .forward(
                 x,
+                cu_seqlens=metadata.cu_seqlens,
                 position_embeddings=(cos, sin),
                 forward_metadata=metadata,
             )
@@ -125,14 +128,47 @@ class ViT(nn.Module):
         cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
         cos, sin = cos.to(x.device), sin.to(x.device)
         # Passing the known length avoids device-to-host length discovery per layer.
+        # actual_seq_lengths_cpu skips a cu_seqlens D2H sync in every ViT block.
         metadata = prepare_vision_attention_metadata(
             torch.tensor([0, x.shape[0]], dtype=torch.int32),
             x.device,
             max_seqlen=x.shape[0],
+            actual_seq_lengths_cpu=[int(x.shape[0])],
         )
         for block in self.blocks:
             x = block(x, cos, sin, metadata)
         return self.norm(x)
+
+    def forward_packed(
+        self, patches_list: list[torch.Tensor], grids: list[tuple[int, int]]
+    ) -> list[torch.Tensor]:
+        """Run every image in one packed forward, then split per image."""
+        if not patches_list:
+            return []
+        if len(patches_list) == 1:
+            n_h, n_w = grids[0]
+            return [self.forward(patches_list[0], n_h, n_w)]
+        packed_patches, cos, sin, cu_seqlens, actual_seq_lengths_cpu, max_seqlen = (
+            pack_dsv4_vision_inputs(
+                patches_list,
+                grids,
+                self.rope_dim,
+                self.rope_theta,
+                get_vision_cos_sin,
+            )
+        )
+        x = self.patch_embed(packed_patches)
+        metadata = prepare_vision_attention_metadata(
+            cu_seqlens,
+            x.device,
+            max_seqlen=max_seqlen,
+            actual_seq_lengths_cpu=actual_seq_lengths_cpu,
+        )
+        for block in self.blocks:
+            x = block(x, cos, sin, metadata)
+        x = self.norm(x)
+        lengths = [n_h * n_w for n_h, n_w in grids]
+        return list(x.split(lengths, dim=0))
 
 
 class Aligner(nn.Module):
