@@ -141,20 +141,39 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
     def _decode_update_attr_name(self):
         runner = self._decode_runner
+        attn_backend = getattr(runner, "attn_backend", None) or getattr(
+            runner.model_runner, "attn_backend", None
+        )
+        is_hybrid_swa = getattr(attn_backend, "is_hybrid_swa", None)
+        if is_hybrid_swa is None:
+            is_hybrid_swa = getattr(runner.model_runner, "is_hybrid_swa", False)
+        # Mellum and other hybrid-SWA models use FIA V2 (actual_seq_kvlen)
+        # when use_fia is on, and FIA V1 .out (actual_seq_lengths_kv) otherwise.
+        use_hybrid_swa_fia_v2 = bool(
+            is_hybrid_swa and getattr(attn_backend, "use_fia", False)
+        )
         architectures = runner.model_runner.model_config.hf_config.architectures or []
-        use_v2 = any(
-            arch
-            in ("MiMoV2ForCausalLM", "MiMoV2FlashForCausalLM", "Step3p5ForCausalLM")
-            for arch in architectures
-        ) or (
-            envs.SGLANG_NPU_USE_FIAS_V2_BSND.get()
-            and runner.model_runner.spec_algorithm.is_dspark()
-            and runner.capture_forward_mode.is_target_verify()
-            and not getattr(
-                get_mla_dcp_backend(getattr(runner, "attn_backend", None)),
-                "dense_mla_dcp_target",
-                False,
+        use_v2 = (
+            any(
+                arch
+                in (
+                    "MiMoV2ForCausalLM",
+                    "MiMoV2FlashForCausalLM",
+                    "Step3p5ForCausalLM",
+                )
+                for arch in architectures
             )
+            or (
+                envs.SGLANG_NPU_USE_FIAS_V2_BSND.get()
+                and runner.model_runner.spec_algorithm.is_dspark()
+                and runner.capture_forward_mode.is_target_verify()
+                and not getattr(
+                    get_mla_dcp_backend(getattr(runner, "attn_backend", None)),
+                    "dense_mla_dcp_target",
+                    False,
+                )
+            )
+            or use_hybrid_swa_fia_v2
         )
         return "actual_seq_kvlen" if use_v2 else "actual_seq_lengths_kv"
 

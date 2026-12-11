@@ -56,15 +56,19 @@ from sglang.srt.models.utils import (
     enable_fused_set_kv_buffer,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_npu
 
 _is_cuda = is_cuda()
+_is_npu = is_npu()
 
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qknorm_rope import (
         can_use_fused_qk_norm_rope,
         fused_qk_norm_rope,
     )
+
+if _is_npu:
+    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +133,24 @@ def get_attention_sliding_window_size(config: PretrainedConfig) -> Optional[int]
     return None
 
 
+def _rope_start_layer(
+    layer_id: int,
+    start_layer: int,
+    config: Optional[PretrainedConfig],
+) -> int:
+    """First local layer of this attention type on the current PP rank.
+
+    Sliding and full attention keep separate ``get_rope`` modules. Each module
+    is primed once, on the first layer of that type that this rank owns.
+    """
+    layer_types = getattr(config, "layer_types", None) if config is not None else None
+    if layer_types is None or layer_id >= len(layer_types):
+        return layer_id
+    if layer_id < start_layer:
+        return layer_id
+    return layer_types.index(layer_types[layer_id], start_layer)
+
+
 class MellumMLP(Qwen3MoeMLP):
     # Qwen3MoeDecoderLayer.forward calls self.mlp(x, forward_batch).
     def forward(self, x, forward_batch=None):
@@ -147,6 +169,7 @@ class MellumAttention(Qwen3MoeAttention):
         num_kv_heads: int,
         layer_id: int = 0,
         start_layer: int = 0,
+        layer_type: Optional[str] = None,
         rope_params: Optional[Dict[str, Any]] = None,
         max_position_embeddings: int = 8192,
         head_dim: Optional[int] = None,
@@ -164,6 +187,8 @@ class MellumAttention(Qwen3MoeAttention):
 
         self.hidden_size = hidden_size
         self.start_layer = start_layer
+        self.layer_type = layer_type
+        self.rope_start_layer = _rope_start_layer(layer_id, start_layer, config)
 
         attn_tp_size = get_parallel().attn_tp_size
 
@@ -251,16 +276,52 @@ class MellumAttention(Qwen3MoeAttention):
             sliding_window_size=sliding_window_size,
             prefix=add_prefix("attn", prefix),
         )
+        if (
+            _is_npu
+            and quant_config is not None
+            and quant_config.get_name() == "modelslim"
+        ):
+            quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
 
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.alt_stream = alt_stream
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
-        raise NotImplementedError(
-            "Mellum per-layer RoPE is incompatible with the shared rotary "
-            "cos/sin priming in Qwen3MoeAttention.forward_prepare_npu"
+        # Per-type RoPE modules cannot share Qwen3MoeAttention's single
+        # start_layer prime. Prime the first local layer of this type, and
+        # again if a standalone or partial-rank call has no cache yet.
+        qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            self.attn.layer_id == self.rope_start_layer
+            or self.rotary_emb.position_cos is None
+            or self.rotary_emb.position_sin is None
+        ):
+            pos = positions.view(-1) if positions.ndim != 1 else positions
+            self.rotary_emb.get_cos_sin_with_position(pos)
+        cos = self.rotary_emb.position_cos
+        sin = self.rotary_emb.position_sin
+        # SGLANG_ROPE_CACHE_FP32 keeps the table in float32 while qkv is bf16/fp16.
+        if cos.device != qkv.device or cos.dtype != qkv.dtype:
+            cos = cos.to(device=qkv.device, dtype=qkv.dtype)
+        if sin.device != qkv.device or sin.dtype != qkv.dtype:
+            sin = sin.to(device=qkv.device, dtype=qkv.dtype)
+        q, k, v = split_qkv_rmsnorm_rope(
+            qkv,
+            sin,
+            cos,
+            self.q_size,
+            self.kv_size,
+            self.head_dim,
+            eps=self.q_norm.variance_epsilon,
+            q_weight=self.q_norm.weight,
+            k_weight=self.k_norm.weight,
+            q_bias=getattr(self.q_norm, "bias", None),
+            k_bias=getattr(self.k_norm, "bias", None),
         )
+        # NPU RoPE does not store KV. forward_core must keep save_kv_cache=True.
+        self._used_fused_qk_norm_rope_last_call = False
+        return None, forward_batch, (q, k, v, forward_batch)
 
     def apply_qk_norm_rope(self, qkv, positions, forward_batch):
         # Overridden to use pre-computed per-layer YaRN params.
@@ -382,6 +443,7 @@ class MellumDecoderLayer(Qwen3MoeDecoderLayer):
             num_kv_heads=cfg.num_key_value_heads,
             layer_id=layer_id,
             start_layer=start_layer,
+            layer_type=layer_type,
             rope_params=rope_params,
             max_position_embeddings=max_position_embeddings,
             head_dim=head_dim,

@@ -32,13 +32,16 @@ for _ in (
 ):
     sys.modules.setdefault(_, MagicMock())
 
+from sglang.srt.hardware_backend.npu.attention import ascend_backend as ascend_mod
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+    FULL_ATTENTION_WINDOW,
     AscendAttnBackend,
     AscendAttnMaskBuilder,
     ForwardMetadata,
     _expand_dsa_sparse_indices,
     _reshape_kv_for_fia_nz,
 )
+from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
@@ -1069,6 +1072,334 @@ class TestMlaPrefixFia(unittest.TestCase):
         for dtype in (torch.float16, torch.bfloat16):
             with self.subTest(dtype=dtype):
                 self._check_prefix([3, 1], [16, 32], dtype, 0, 4, page_size=16)
+
+
+class TestHybridSwaDecodeGraph(unittest.TestCase):
+    def _backend(self, *, use_fia):
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_fia = use_fia
+        backend.is_hybrid_swa = True
+        backend.use_mla = False
+        backend.use_quant_flash_attn = False
+        backend.page_size = 16
+        backend.runner_ids = None
+        backend.fia_mask = torch.ones(8, 8, dtype=torch.bool)
+        key = torch.zeros(4, backend.page_size, 2 * 16)
+        value = torch.zeros(4, backend.page_size, 2 * 16)
+        pool = MagicMock()
+        pool.get_key_buffer.return_value = key
+        pool.get_value_buffer.return_value = value
+        backend.token_to_kv_pool = pool
+        backend.forward_metadata = SimpleNamespace(
+            block_tables=torch.arange(8, dtype=torch.int32).reshape(2, 4),
+            block_tables_swa=torch.arange(100, 108, dtype=torch.int32).reshape(2, 4),
+            swa_mask=torch.zeros(2, 1, 32, dtype=torch.bool),
+            swa_out_cache_loc=None,
+            seq_lens_cpu_int=None,
+            seq_lens_cpu_list=[4, 6],
+            seq_lens=torch.tensor([4, 6]),
+        )
+        return backend
+
+    def _layer(self, sliding_window_size):
+        return RadixAttention(
+            num_heads=4,
+            head_dim=16,
+            scaling=0.25,
+            num_kv_heads=2,
+            layer_id=1,
+            sliding_window_size=sliding_window_size,
+        )
+
+    def _qkv(self):
+        q = torch.arange(2 * 64, dtype=torch.float32).reshape(2, 64)
+        return q, torch.zeros_like(q), torch.zeros_like(q)
+
+    def _v2(self, calls):
+        def score(*args, **kwargs):
+            query = args[0]
+            calls.append({"query": query, **kwargs})
+            if query.dim() == 4:
+                out = torch.zeros(
+                    query.shape[0], 1, query.shape[2], query.shape[3], dtype=query.dtype
+                )
+            else:
+                out = torch.zeros_like(query)
+            return out, None
+
+        return score
+
+    def _non_graph_backend(self):
+        """Decode backend that stays on the eager ``forward_decode`` path."""
+        backend = self._backend(use_fia=True)
+        backend.graph_mode = False
+        backend.enable_torch_compile = False
+        backend.dense_mla_dcp_target = False
+        builder = AscendAttnMaskBuilder.__new__(AscendAttnMaskBuilder)
+        builder.device = torch.device("cpu")
+        backend.ascend_attn_mask_builder = builder
+        return backend
+
+    def _decode_batch(self):
+        return SimpleNamespace(
+            batch_size=2,
+            out_cache_loc=torch.arange(2, dtype=torch.int64),
+        )
+
+    def test_hybrid_swa_without_sinks_uses_bsnd_fia_v2(self):
+        backend = self._backend(use_fia=True)
+        q, k, v = self._qkv()
+        calls = []
+        batch = SimpleNamespace()
+        with (
+            patch.object(
+                ascend_mod.torch_npu,
+                "npu_fused_infer_attention_score_v2",
+                self._v2(calls),
+            ),
+            patch.object(ascend_mod, "attention_sinks") as sinks_fn,
+        ):
+            swa_out = backend.forward_decode_graph(
+                q,
+                k,
+                v,
+                self._layer(127),
+                batch,
+                save_kv_cache=False,
+                sinks=None,
+            )
+            full_out = backend.forward_decode_graph(
+                q,
+                k,
+                v,
+                self._layer(-1),
+                batch,
+                save_kv_cache=False,
+                sinks=None,
+            )
+        sinks_fn.assert_not_called()
+        self.assertEqual(swa_out.shape, (2, 64))
+        self.assertEqual(full_out.shape, (2, 64))
+        self.assertEqual(len(calls), 2)
+        swa, full = calls
+        self.assertEqual(swa["input_layout"], "BSND")
+        self.assertEqual(tuple(swa["query"].shape), (2, 1, 4, 16))
+        self.assertIs(swa["block_table"], backend.forward_metadata.block_tables_swa)
+        self.assertIs(swa["atten_mask"], backend.forward_metadata.swa_mask)
+        self.assertEqual(swa["sparse_mode"], 0)
+        self.assertEqual(swa["pre_tokens"], 127)
+        self.assertEqual(swa["next_tokens"], 0)
+        self.assertIsNone(swa["learnable_sink"])
+        self.assertEqual(swa["actual_seq_qlen"], [1, 1])
+        self.assertEqual(swa["actual_seq_kvlen"], [4, 6])
+        self.assertEqual(full["input_layout"], "BSND")
+        self.assertIs(full["block_table"], backend.forward_metadata.block_tables)
+        self.assertIsNone(full["atten_mask"])
+        self.assertEqual(full["sparse_mode"], 0)
+        self.assertEqual(full["pre_tokens"], FULL_ATTENTION_WINDOW)
+        self.assertEqual(full["next_tokens"], FULL_ATTENTION_WINDOW)
+        self.assertIsNone(full["learnable_sink"])
+
+    def test_hybrid_swa_without_fia_uses_bsh_and_skips_attention_sinks(self):
+        backend = self._backend(use_fia=False)
+        q, k, v = self._qkv()
+        with (
+            patch.object(ascend_mod, "attention_sinks") as sinks_fn,
+            patch.object(
+                ascend_mod.torch_npu,
+                "_npu_fused_infer_attention_score_get_max_workspace",
+                return_value=torch.empty(1),
+            ),
+            patch.object(
+                ascend_mod.torch_npu.npu_fused_infer_attention_score, "out"
+            ) as out_fn,
+            patch.object(
+                ascend_mod.torch_npu, "npu_fused_infer_attention_score_v2"
+            ) as v2,
+        ):
+            swa_output = backend.forward_decode_graph(
+                q,
+                k,
+                v,
+                self._layer(127),
+                SimpleNamespace(),
+                save_kv_cache=False,
+                sinks=None,
+            )
+            full_output = backend.forward_decode_graph(
+                q,
+                k,
+                v,
+                self._layer(-1),
+                SimpleNamespace(),
+                save_kv_cache=False,
+                sinks=None,
+            )
+        sinks_fn.assert_not_called()
+        v2.assert_not_called()
+        self.assertEqual(out_fn.call_count, 2)
+        swa_kwargs = out_fn.call_args_list[0].kwargs
+        full_kwargs = out_fn.call_args_list[1].kwargs
+        self.assertEqual(swa_kwargs["input_layout"], "BSH")
+        self.assertIs(
+            swa_kwargs["block_table"], backend.forward_metadata.block_tables_swa
+        )
+        self.assertIs(swa_kwargs["atten_mask"], backend.forward_metadata.swa_mask)
+        self.assertEqual(swa_kwargs["sparse_mode"], 0)
+        self.assertEqual(swa_kwargs["actual_seq_lengths_kv"], [4, 6])
+        self.assertEqual(swa_output.shape, (2, 64))
+        self.assertEqual(full_kwargs["input_layout"], "BSH")
+        self.assertIs(full_kwargs["block_table"], backend.forward_metadata.block_tables)
+        self.assertIsNot(
+            full_kwargs["block_table"], backend.forward_metadata.block_tables_swa
+        )
+        self.assertIsNone(full_kwargs["atten_mask"])
+        self.assertEqual(full_output.shape, (2, 64))
+
+    def test_forward_decode_swa_without_sinks_uses_fia_v2_swa_mask(self):
+        """Non-graph SWA decode builds the FIA v2 mask via ``get_swa_mask``."""
+        backend = self._non_graph_backend()
+        q, k, v = self._qkv()
+        calls = []
+        batch = self._decode_batch()
+        builder = backend.ascend_attn_mask_builder
+        real_get_swa_mask = builder.get_swa_mask
+        seen = {}
+
+        def _get_swa_mask(*args, **kwargs):
+            mask = real_get_swa_mask(*args, **kwargs)
+            seen["args"] = args
+            seen["mask"] = mask
+            return mask
+
+        with (
+            patch.object(builder, "get_swa_mask", _get_swa_mask),
+            patch.object(
+                ascend_mod.torch_npu,
+                "npu_fused_infer_attention_score_v2",
+                self._v2(calls),
+            ),
+            patch.object(ascend_mod, "attention_sinks") as sinks_fn,
+        ):
+            output = backend.forward_decode(
+                q,
+                k,
+                v,
+                self._layer(127),
+                batch,
+                save_kv_cache=True,
+                sinks=None,
+            )
+        sinks_fn.assert_not_called()
+        backend.token_to_kv_pool.set_kv_buffer.assert_called_once()
+        self.assertEqual(output.shape, (2, 64))
+        self.assertEqual(len(calls), 1)
+        swa = calls[0]
+        max_model_len = (
+            backend.forward_metadata.block_tables_swa.shape[-1] * backend.page_size
+        )
+        self.assertIs(seen["args"][0], backend.forward_metadata.seq_lens)
+        self.assertEqual(seen["args"][1], max_model_len)
+        self.assertEqual(seen["args"][2], 127)
+        self.assertEqual(swa["input_layout"], "BSND")
+        self.assertIs(swa["block_table"], backend.forward_metadata.block_tables_swa)
+        self.assertIs(swa["atten_mask"], seen["mask"])
+        self.assertEqual(swa["sparse_mode"], 4)
+        self.assertEqual(swa["pre_tokens"], 127)
+        self.assertEqual(swa["next_tokens"], 0)
+        self.assertNotEqual(swa["pre_tokens"], -1)
+        self.assertIsNone(swa["learnable_sink"])
+        self.assertEqual(swa["actual_seq_qlen"], [1, 1])
+        self.assertEqual(swa["actual_seq_kvlen"], [4, 6])
+
+    def test_forward_decode_full_attention_with_sinks_uses_full_window(self):
+        """Full-attention decode must not pass sliding_window_size=-1 to FIA."""
+        backend = self._non_graph_backend()
+        # Exercise the seq_lens_cpu_int branch of forward_decode.
+        backend.forward_metadata.seq_lens_cpu_int = torch.tensor([4, 6])
+        q, k, v = self._qkv()
+        sinks = torch.zeros(4)
+        calls = []
+        batch = self._decode_batch()
+        with (
+            patch.object(
+                backend.ascend_attn_mask_builder, "get_swa_mask"
+            ) as get_swa_mask,
+            patch.object(
+                ascend_mod.torch_npu,
+                "npu_fused_infer_attention_score_v2",
+                self._v2(calls),
+            ),
+            patch.object(ascend_mod, "attention_sinks") as sinks_fn,
+        ):
+            output = backend.forward_decode(
+                q,
+                k,
+                v,
+                self._layer(-1),
+                batch,
+                save_kv_cache=True,
+                sinks=sinks,
+            )
+        sinks_fn.assert_not_called()
+        get_swa_mask.assert_not_called()
+        backend.token_to_kv_pool.set_kv_buffer.assert_called_once()
+        self.assertEqual(output.shape, (2, 64))
+        self.assertEqual(len(calls), 1)
+        full = calls[0]
+        self.assertEqual(full["input_layout"], "BSND")
+        self.assertIs(full["block_table"], backend.forward_metadata.block_tables)
+        self.assertIsNot(full["block_table"], backend.forward_metadata.block_tables_swa)
+        self.assertIsNone(full["atten_mask"])
+        self.assertEqual(full["sparse_mode"], 0)
+        self.assertEqual(full["pre_tokens"], FULL_ATTENTION_WINDOW)
+        self.assertEqual(full["next_tokens"], FULL_ATTENTION_WINDOW)
+        self.assertNotEqual(full["pre_tokens"], -1)
+        self.assertNotEqual(full["next_tokens"], -1)
+        self.assertIs(full["learnable_sink"], sinks)
+        self.assertEqual(full["actual_seq_qlen"], [1, 1])
+        self.assertEqual(full["actual_seq_kvlen"], [4, 6])
+
+    def test_sinks_next_tokens_polarity(self):
+        backend = self._backend(use_fia=True)
+        q, k, v = self._qkv()
+        sinks = torch.zeros(4)
+        calls = []
+        with patch.object(
+            ascend_mod.torch_npu,
+            "npu_fused_infer_attention_score_v2",
+            self._v2(calls),
+        ):
+            backend.forward_decode_graph(
+                q,
+                k,
+                v,
+                self._layer(127),
+                SimpleNamespace(),
+                save_kv_cache=False,
+                sinks=sinks,
+            )
+            backend.forward_decode_graph(
+                q,
+                k,
+                v,
+                self._layer(-1),
+                SimpleNamespace(),
+                save_kv_cache=False,
+                sinks=sinks,
+            )
+        swa, full = calls
+        self.assertEqual(swa["input_layout"], "TND")
+        self.assertEqual(swa["next_tokens"], 0)
+        self.assertEqual(swa["pre_tokens"], 127)
+        self.assertEqual(swa["sparse_mode"], 4)
+        self.assertIs(swa["learnable_sink"], sinks)
+        self.assertEqual(swa["atten_mask"].dtype, torch.int8)
+        self.assertEqual(full["input_layout"], "TND")
+        self.assertEqual(full["next_tokens"], FULL_ATTENTION_WINDOW)
+        self.assertEqual(full["pre_tokens"], FULL_ATTENTION_WINDOW)
+        self.assertEqual(full["sparse_mode"], 3)
+        self.assertIs(full["learnable_sink"], sinks)
 
 
 if __name__ == "__main__":

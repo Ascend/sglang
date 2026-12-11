@@ -193,6 +193,57 @@ class TestNPUCudaGraphBackend(unittest.TestCase):
         self.assertEqual(update_input, [{"actual_seq_lengths_kv": [5, 3]}])
         graph.replay.assert_called_once_with()
 
+    def _mellum_runner(self, *, use_fia, architectures=("MellumForCausalLM",)):
+        runner = _make_decode_runner()
+        runner.model_runner.model_config.hf_config.architectures = architectures
+        runner.model_runner.is_hybrid_swa = True
+        runner.attn_backend = SimpleNamespace(
+            is_hybrid_swa=True,
+            use_fia=use_fia,
+            needs_cpu_seq_lens=True,
+        )
+        return runner
+
+    def _replay_decode(self, runner):
+        backend, _ = _make_backend(runner)
+        graph = mock.Mock()
+        shape_key = ShapeKey(size=2)
+        backend._graphs[shape_key] = graph
+        backend._outputs[shape_key] = "output"
+        output = backend.replay(
+            shape_key,
+            SimpleNamespace(
+                forward_mode=SimpleNamespace(
+                    is_target_verify=mock.Mock(return_value=False),
+                    is_idle=mock.Mock(return_value=False),
+                ),
+                seq_lens_cpu=torch.tensor([5, 3]),
+            ),
+        )
+        update_input = graph.update.call_args.kwargs["cpu_update_input"]
+        return backend, output, update_input
+
+    def test_mellum_hybrid_swa_fia_v2_updates_actual_seq_kvlen(self):
+        runner = self._mellum_runner(use_fia=True)
+        backend, output, update_input = self._replay_decode(runner)
+        self.assertEqual(backend._decode_update_attr_name(), "actual_seq_kvlen")
+        self.assertEqual(output, "output")
+        self.assertEqual(update_input, [{"actual_seq_kvlen": [5, 3]}])
+
+    def test_mellum_hybrid_swa_fia_v1_updates_actual_seq_lengths_kv(self):
+        runner = self._mellum_runner(use_fia=False)
+        backend, output, update_input = self._replay_decode(runner)
+        self.assertEqual(backend._decode_update_attr_name(), "actual_seq_lengths_kv")
+        self.assertEqual(output, "output")
+        self.assertEqual(update_input, [{"actual_seq_lengths_kv": [5, 3]}])
+
+    def test_missing_architecture_and_attn_backend_keeps_v1_lengths(self):
+        runner = _make_decode_runner()
+        runner.model_runner.model_config.hf_config.architectures = None
+        runner.attn_backend = None
+        backend, _ = _make_backend(runner)
+        self.assertEqual(backend._decode_update_attr_name(), "actual_seq_lengths_kv")
+
 
 if __name__ == "__main__":
     unittest.main()
