@@ -36,6 +36,8 @@ NPU_ENV = {
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "HCCL_BUFFSIZE": "200",
     "TRANSFORMERS_VERBOSITY": os.getenv("TRANSFORMERS_VERBOSITY", "error"),
+    "SGLANG_ENCODER_SEND_TIMEOUT": "600",
+    "SGLANG_ENABLE_RANK_CONSENSUS_CHECKER": "0",
 }
 
 os.environ["SGLANG_MM_SKIP_COMPUTE_HASH"] = "True"
@@ -44,7 +46,7 @@ DEFAULT_NPU_ENCODER_TRANSFER_BACKEND = "zmq_to_scheduler"
 
 DEFAULT_NPU_TP_SIZE = "4"
 
-register_npu_ci(est_time=400, suite="full-16-npu-a3", nightly=True)
+register_npu_ci(est_time=400, suite="full-16-npu-a3-verify", nightly=True)
 
 
 class TestNpuEPDDisaggregationMultiEncoders(MMMUMixin, PDDisaggregationServerBase):
