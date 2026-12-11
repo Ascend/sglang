@@ -163,6 +163,7 @@ jobs:
 #      use_coverage_runner: ${{ needs.set-image-config.outputs.coverage_mode == 'true' }}
 #      upload_coverage_artifact: ${{ needs.set-image-config.outputs.coverage_mode == 'true' }}
 #    secrets: inherit
+
   full-16-npu-a3-verify:
     name: full-16-npu-a3-verify
     if: ${{ (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') }}
