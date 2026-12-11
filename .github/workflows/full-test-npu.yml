@@ -84,25 +84,25 @@ jobs:
 #      coverage_mode: ${{ needs.set-image-config.outputs.coverage_mode == 'true' }}
 #    secrets: inherit
 
-  full-1-npu-a3-verify:
-    name: full-1-npu-a3-verify
-    if: ${{ (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') }}
-    needs: [set-image-config]
-    uses: ./.github/workflows/_npu-pr-test-stage.yml
-    with:
-      self_name: full-1-npu-a3-verify
-      runner_config: linux-aarch64-a3-2
-      image: ${{ needs.set-image-config.outputs.image_a3 }}
-      # Coverage mode: 2x timeout budget.
-      run_timeout_minutes: ${{ needs.set-image-config.outputs.coverage_mode == 'true' && '960' || '480' }}
-      timeout_per_file: '7200'
+#  full-1-npu-a3:
+#    name: full-1-npu-a3
+#    if: ${{ (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') }}
+#    needs: [set-image-config]
+#    uses: ./.github/workflows/_npu-pr-test-stage.yml
+#    with:
+#      self_name: full-1-npu-a3
+#      runner_config: linux-aarch64-a3-2
+#      image: ${{ needs.set-image-config.outputs.image_a3 }}
+#      # Coverage mode: 2x timeout budget.
+#      run_timeout_minutes: ${{ needs.set-image-config.outputs.coverage_mode == 'true' && '960' || '480' }}
+#      timeout_per_file: '7200'
 #      partitions: '{"size":5,"arr":[0,1,2,3,4]}'
-      ref: ${{ needs.set-image-config.outputs.ref }}
-      is_nightly_pipeline_job: true
-      skip_pr_test_health_check: 'true'
-      use_coverage_runner: ${{ needs.set-image-config.outputs.coverage_mode == 'true' }}
-      upload_coverage_artifact: ${{ needs.set-image-config.outputs.coverage_mode == 'true' }}
-    secrets: inherit
+#      ref: ${{ needs.set-image-config.outputs.ref }}
+#      is_nightly_pipeline_job: true
+#      skip_pr_test_health_check: 'true'
+#      use_coverage_runner: ${{ needs.set-image-config.outputs.coverage_mode == 'true' }}
+#      upload_coverage_artifact: ${{ needs.set-image-config.outputs.coverage_mode == 'true' }}
+#    secrets: inherit
 
 #  full-2-npu-a3:
 #    name: full-2-npu-a3

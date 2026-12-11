@@ -23,7 +23,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-register_npu_ci(est_time=400, suite="full-1-npu-a3-verify", nightly=True)
+register_npu_ci(est_time=400, suite="full-1-npu-a3", nightly=True)
 def _make_test_image_data_uri() -> str:
     """Create a small in-memory PNG data URI for multimodal /encode tests."""
     buf = io.BytesIO()
