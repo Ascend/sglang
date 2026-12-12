@@ -28,6 +28,7 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
 from sglang.test.test_utils import (
+    ADMIN_HEADERS_FOR_TEST,
     ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     popen_launch_pd_server,
@@ -278,7 +279,7 @@ class TestDisaggregationAccuracy(DisaggregationTestBase, PauseResumeInPlaceMixin
             model="dummy",
             prompt=prompt,
             logit_bias={stop_token_id: 42},
-            stop=[" hello"],
+            stop=[" hello"]
         ).model_dump()
 
         assert res["usage"]["completion_tokens"] == 1, (
@@ -376,6 +377,8 @@ class TestDisaggregationPauseResumeDecodeRetract(DisaggregationTestBase):
     """Test the pause/resume functionality of the Decode node in Retract mode within a PD separation scenario."""
 
     model = LLAMA_3_1_8B_INSTRUCT_WEIGHTS_PATH
+    prefill_extra_args = [*ADMIN_LAUNCH_ARGS_FOR_TEST]
+    decode_extra_args = [*ADMIN_LAUNCH_ARGS_FOR_TEST]
 
     def test_retract_pause_decode_running_batch(self):
         """Retract-mode pause on a disagg decode node must preserve in-flight
@@ -421,10 +424,12 @@ class TestDisaggregationPauseResumeDecodeRetract(DisaggregationTestBase):
         max_new_tokens = 512
         prompt = "Write a detailed numbered explanation of distributed inference. " * 12
 
-        async def _post(session, url, json_data, timeout=30):
+        async def _post(session, url, json_data, timeout=30, admin=False):
+            headers = dict(ADMIN_HEADERS_FOR_TEST) if admin else None
             async with session.post(
                 url,
                 json=json_data,
+                headers=headers,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as resp:
                 resp.raise_for_status()
@@ -465,6 +470,7 @@ class TestDisaggregationPauseResumeDecodeRetract(DisaggregationTestBase):
                     session,
                     self.decode_url + "/pause_generation",
                     {"mode": mode},
+                    admin=True,
                 )
                 decode_paused = True
                 await asyncio.sleep(1)
@@ -481,13 +487,16 @@ class TestDisaggregationPauseResumeDecodeRetract(DisaggregationTestBase):
                         self.decode_url + "/update_weights_from_disk",
                         {"model_path": self.model},
                         timeout=180,
+                        admin=True,
                     )
                     self.assertTrue(
                         wu.get("success", False),
                         f"update_weights_from_disk failed during retract pause: {wu}",
                     )
 
-                await _post(session, self.decode_url + "/continue_generation", {})
+                await _post(
+                    session, self.decode_url + "/continue_generation", {}, admin=True
+                )
                 decode_paused = False
 
                 responses = await asyncio.wait_for(asyncio.gather(*tasks), timeout=180)
@@ -495,7 +504,10 @@ class TestDisaggregationPauseResumeDecodeRetract(DisaggregationTestBase):
                 if decode_paused:
                     try:
                         await _post(
-                            session, self.decode_url + "/continue_generation", {}
+                            session,
+                            self.decode_url + "/continue_generation",
+                            {},
+                            admin=True,
                         )
                     except Exception:
                         pass
@@ -508,6 +520,7 @@ class TestDisaggregationPauseResumeDecodeRetract(DisaggregationTestBase):
                                 session,
                                 url + "/abort_request",
                                 {"abort_all": True},
+                                admin=True,
                             )
                         except Exception:
                             pass
@@ -541,8 +554,8 @@ class TestDisaggregationPauseResumePrefillLeak(DisaggregationTestBase):
         str(MAX_RUNNING),
         "--enable-metrics",
     ]
-    prefill_extra_args = spec_agrs
-    decode_extra_args = spec_agrs
+    prefill_extra_args = [*spec_agrs, *ADMIN_LAUNCH_ARGS_FOR_TEST]
+    decode_extra_args = [*spec_agrs, *ADMIN_LAUNCH_ARGS_FOR_TEST]
 
     def test_retract_pause_no_leak_on_prefill(self):
         """Retract-mode pause on a disagg prefill node must not leak prefill
@@ -563,12 +576,14 @@ class TestDisaggregationPauseResumePrefillLeak(DisaggregationTestBase):
             async with session.post(
                 self.prefill_url + "/pause_generation",
                 json={"mode": mode},
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 resp.raise_for_status()
             async with session.post(
                 self.prefill_url + "/continue_generation",
                 json={},
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 resp.raise_for_status()
@@ -632,10 +647,12 @@ class TestDisaggregationPauseResumePrefillLeak(DisaggregationTestBase):
                     pass
                 seq += 1
 
-        async def _post(session, url, json_data):
+        async def _post(session, url, json_data, admin=False):
+            headers = dict(ADMIN_HEADERS_FOR_TEST) if admin else None
             async with session.post(
                 url,
                 json=json_data,
+                headers=headers,
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 resp.raise_for_status()
@@ -653,21 +670,23 @@ class TestDisaggregationPauseResumePrefillLeak(DisaggregationTestBase):
                     session,
                     self.prefill_url + "/pause_generation",
                     {"mode": mode},
+                    admin=True,
                 )
                 await _post(
                     session,
                     self.prefill_url + "/continue_generation",
                     {},
+                    admin=True,
                 )
                 await asyncio.sleep(0.1)
 
             # Stop workers and abort all in-flight requests
             cancel_event.set()
             await _post(
-                session, self.prefill_url + "/abort_request", {"abort_all": True}
+                session, self.prefill_url + "/abort_request", {"abort_all": True}, admin=True
             )
             await _post(
-                session, self.decode_url + "/abort_request", {"abort_all": True}
+                session, self.decode_url + "/abort_request", {"abort_all": True}, admin=True
             )
             await asyncio.gather(*workers, return_exceptions=True)
 
