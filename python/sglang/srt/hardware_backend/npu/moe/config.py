@@ -39,6 +39,9 @@ class AscendOpsConfig:
     fused_op_max_tokens_per_rank: Optional[int] = None
 
     def __post_init__(self) -> None:
+        capacity = self.fused_op_max_tokens_per_rank
+        if capacity is not None and (type(capacity) is not int or capacity <= 0):
+            raise ValueError("fused_op_max_tokens_per_rank must be a positive integer")
         if self.prefill not in self.PREFILL_CHOICES:
             raise ValueError(
                 f"invalid moe-ascend-ops-config prefill mode {self.prefill!r}; "
