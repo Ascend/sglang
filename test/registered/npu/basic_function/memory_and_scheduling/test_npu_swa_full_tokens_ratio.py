@@ -20,7 +20,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=400, suite="full-16-npu-a3", nightly=True)
+register_npu_ci(est_time=400, suite="full-16-npu-a3-verify", nightly=True)
 
 _MIMO_BASE_ARGS = [
     "--tp-size",
@@ -85,6 +85,7 @@ _MIMO_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_DEEPEP_BF16_DISPATCH": "0",
     "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
+    "DEEPEP_HYBRID_DEPLOYMENT": "1",
 }
 
 _POOL_LOG_PATTERN = re.compile(
