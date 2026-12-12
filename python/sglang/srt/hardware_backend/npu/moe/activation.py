@@ -1,3 +1,5 @@
+import inspect
+import os
 from abc import ABC, abstractmethod
 from typing import Any, Optional, Tuple
 
@@ -116,6 +118,20 @@ class NPUSwigluQuantWithScales(BaseActivation):
         return hidden_states, swiglu_out_scale
 
 
+def _supports_clamp_before_silu(fn: Any) -> bool:
+    """Feature-detect the fused clamp-before-SiLU kernel.
+
+    sgl_kernel_npu 2026.11.0.post4 ships ``swiglu_quant(x, group_list,
+    group_list_type, need_quant, do_limit, limit, *, impl)`` and rejects the
+    ``clamp_before_silu`` keyword, so on that wheel we must keep the eager
+    ``_clipped_swiglu_quant`` path instead of raising TypeError at runtime.
+    """
+    try:
+        return "clamp_before_silu" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 class NPUSwigluDeepEPKernel(BaseActivation):
     """DeepEP grouped SwiGLU for the Ascend MoE runner; picks ``swiglu_quant`` vs the MiniMax
     SwiGLU-OAI variant (``swiglu_oai_quant``: ``gate*sigmoid(gate*alpha)*(up+1)`` w/ clamping)
@@ -144,7 +160,13 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         if swiglu_limit is not None and not fused_limit:
             from sgl_kernel_npu.operators.activation import swiglu_quant
 
-            self._fused_clipped_quant = swiglu_quant
+            # Only take the fused path when the installed kernel accepts
+            # clamp_before_silu; otherwise _apply_activation falls back to the
+            # eager _clipped_swiglu_quant implementation.
+            if _supports_clamp_before_silu(swiglu_quant) and os.getenv(
+                "SGLANG_DISABLE_FUSED_CLIPPED_SWIGLU", "0"
+            ) not in ("1", "true", "True"):
+                self._fused_clipped_quant = swiglu_quant
             return
         if self._use_oai:
             from sgl_kernel_npu.operators.activation import swiglu_oai_quant
