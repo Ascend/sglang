@@ -13,6 +13,9 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
 
 
+_ALLOC_EXTEND_MIN_JIT_BOUND = 2048
+
+
 class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     def __init__(
         self,
@@ -42,11 +45,18 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             )
 
         if num_new_pages is None:
-            num_new_pages_tensor = (
-                (seq_lens + self.roundup) // self.page_size
-                - (prefix_lens + self.roundup) // self.page_size
-            ).sum()
-            num_new_pages_item = num_new_pages_tensor.item()
+            if seq_lens_cpu is not None and prefix_lens_cpu is not None:
+                num_new_pages_item = get_num_new_pages(
+                    seq_lens=seq_lens_cpu,
+                    page_size=self.page_size,
+                    prefix_lens=prefix_lens_cpu,
+                )
+            else:
+                num_new_pages_tensor = (
+                    (seq_lens + self.roundup) // self.page_size
+                    - (prefix_lens + self.roundup) // self.page_size
+                ).sum()
+                num_new_pages_item = num_new_pages_tensor.item()
         else:
             num_new_pages_item = num_new_pages
         if num_new_pages_item > len(self.free_pages):
@@ -63,7 +73,9 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                 dtype=torch.int64,
                 device=self.device,
             )
-            max_num_extend_tokens = next_power_of_2(extend_num_tokens)
+            max_num_extend_tokens = max(
+                _ALLOC_EXTEND_MIN_JIT_BOUND, next_power_of_2(extend_num_tokens)
+            )
             alloc_extend_indices(
                 prefix_lens,
                 seq_lens,
@@ -93,7 +105,8 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)
 
-        self.free_pages = self.free_pages[num_new_pages_item:]
+        if num_new_pages_item > 0:
+            self.free_pages = self.free_pages[num_new_pages_item:]
         return out_indices.int()
 
     def alloc_decode(
@@ -118,13 +131,14 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if num_new_pages > len(self.free_pages):
             return None
 
-        need_new_pages = (seq_lens % self.page_size == 1).int()
-        end_new_pages = torch.cumsum(need_new_pages, 0)
-        start_new_pages = end_new_pages - need_new_pages
         if num_new_pages == 0:
             out_indices = last_loc + 1
         else:
-            start_new_pages = start_new_pages.clamp(max=num_new_pages - 1)
+            need_new_pages = (seq_lens % self.page_size == 1).int()
+            end_new_pages = torch.cumsum(need_new_pages, 0)
+            start_new_pages = (end_new_pages - need_new_pages).clamp(
+                max=num_new_pages - 1
+            )
             out_indices = (last_loc + 1) * (1 - need_new_pages) + self.free_pages[
                 start_new_pages
             ] * self.page_size * need_new_pages
@@ -132,7 +146,8 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)
 
-        self.free_pages = self.free_pages[num_new_pages:]
+        if num_new_pages > 0:
+            self.free_pages = self.free_pages[num_new_pages:]
         return out_indices.int()
 
     def free(self, free_index: torch.Tensor):
