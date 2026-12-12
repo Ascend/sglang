@@ -1,5 +1,5 @@
 name: Single Test (NPU)
-# test round 1: run test_npu_batch_matmul_transpose on cann9.2.0-a3-B062
+# test round 2: rerun test_npu_batch_matmul_transpose on cann9.2.0-a3-B062
 
 on:
   pull_request:
