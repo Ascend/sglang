@@ -4480,19 +4480,8 @@ class AscendAttnBackend(AttentionBackend):
                         )
                     block_size = self.page_size
 
-                    if sinks is not None:
-                        mask = self.fia_mask
-                    else:
-                        max_model_len = block_tables.shape[-1] * block_size
-                        mask = self.ascend_attn_mask_builder.get_swa_mask(
-                            self.forward_metadata.seq_lens,
-                            max_model_len,
-                            layer.sliding_window_size,
-                        )
-
                     attn_out, _ = torch_npu.npu_fused_infer_attention_score_v2(
-                        q.view(
-                            forward_batch.batch_size,
+                        q.reshape(
                             -1,
                             layer.tp_q_head_num,
                             layer.qk_head_dim,
@@ -4505,15 +4494,21 @@ class AscendAttnBackend(AttentionBackend):
                         ),
                         num_query_heads=layer.tp_q_head_num,
                         num_key_value_heads=layer.tp_k_head_num,
-                        input_layout="BSND",
+                        input_layout="TND",
                         block_size=block_size,
-                        atten_mask=(mask if layer.sliding_window_size != -1 else None),
+                        atten_mask=(
+                            self.fia_mask if layer.sliding_window_size != -1 else None
+                        ),
                         sparse_mode=4 if layer.sliding_window_size != -1 else 0,
                         softmax_scale=layer.scaling,
                         block_table=block_tables,
-                        actual_seq_qlen=[1] * len(self.forward_metadata.seq_lens),
+                        actual_seq_qlen=list(range(1, len(actual_seq_len_kv) + 1)),
                         actual_seq_kvlen=actual_seq_len_kv,
-                        pre_tokens=layer.sliding_window_size,
+                        pre_tokens=(
+                            layer.sliding_window_size
+                            if layer.sliding_window_size != -1
+                            else FULL_ATTENTION_WINDOW
+                        ),
                         next_tokens=0,
                         learnable_sink=sinks,
                     )
