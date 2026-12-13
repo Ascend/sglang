@@ -1367,6 +1367,8 @@ class Envs:
     # the vendored arch22 ascendc op and standard NPU TopK contract are active.
     # Opt-in for A/B; unsupported configurations fall back to the full prep path.
     SGLANG_NPU_MEGA_MOE_FAST_PREP = EnvBool(False)
+    # Opt in to paged C1 rescoring for arch22 verification and hot extends.
+    SGLANG_NPU_DSV41_PAGED_INDEXER = EnvBool(False)
 
     # ===================================================================
     # MUSA
