@@ -3408,6 +3408,25 @@ class TestAscendOpsArgs(CustomTestCase):
             {"speculative_moe_a2a_backend": "ascend_ops"},
         )
 
+    def test_speculative_ascend_ops_shares_target_configuration(self):
+        from sglang.srt.hardware_backend.npu.moe.config import (
+            AscendOpsConfig,
+            _effective_modes,
+        )
+
+        target, draft = _effective_modes(
+            '{"prefill":"fused_op","decode":"fused_op",'
+            '"fused_op_max_tokens_per_rank":96}',
+            None,
+            prefill_only=False,
+        )
+        self.assertEqual((target.prefill, target.decode), ("fused_op", "fused_op"))
+        self.assertEqual(target.fused_op_max_tokens_per_rank, 96)
+        self.assertEqual(draft, target)
+        for invalid in (0, -1, True, "96"):
+            with self.subTest(capacity=invalid), self.assertRaises(ValueError):
+                AscendOpsConfig(fused_op_max_tokens_per_rank=invalid)
+
     # Protects the inverse invariant: a non-Ascend main backend cannot use
     # Ascend Ops only for the speculative draft model.
     def test_non_ascend_ops_rejects_ascend_ops_draft_backend(self):
