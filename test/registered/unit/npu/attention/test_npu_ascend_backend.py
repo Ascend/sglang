@@ -1247,5 +1247,77 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
 
 
+class TestFiaSwaDecodeMask(CustomTestCase):
+    def test_eager_fia_swa_decode_without_sinks_uses_fia_mask(self):
+        """Eager FIA SWA decode without sinks uses TND and fia_mask for sparse_mode=4."""
+        backend = object.__new__(AscendAttnBackend)
+        backend.use_mla = False
+        backend.graph_mode = False
+        backend.use_quant_flash_attn = False
+        backend.is_hybrid_swa = True
+        backend.use_fia = True
+        backend.page_size = 128
+        backend.fia_mask = torch.zeros((2048, 2048), dtype=torch.bool)
+        backend.ascend_attn_mask_builder = MagicMock()
+
+        k_cache = torch.zeros((2, 128, 4, 256), dtype=torch.bfloat16)
+        v_cache = torch.zeros((2, 128, 4, 256), dtype=torch.bfloat16)
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_key_buffer=lambda _: k_cache,
+            get_value_buffer=lambda _: v_cache,
+        )
+
+        block_tables_full = torch.zeros((2, 12), dtype=torch.int32)
+        block_tables_swa = torch.ones((2, 12), dtype=torch.int32)
+        backend.forward_metadata = SimpleNamespace(
+            block_tables=block_tables_full,
+            block_tables_swa=block_tables_swa,
+            seq_lens=torch.tensor([8, 1500], dtype=torch.int32),
+            seq_lens_cpu_int=None,
+            seq_lens_cpu_list=[8, 1500],
+        )
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            sliding_window_size=1024,
+            tp_q_head_num=8,
+            tp_k_head_num=4,
+            tp_v_head_num=4,
+            qk_head_dim=256,
+            v_head_dim=256,
+            scaling=256**-0.5,
+        )
+        forward_batch = SimpleNamespace(batch_size=2)
+        q = torch.zeros((2, 8 * 256), dtype=torch.bfloat16)
+        mock_out = torch.zeros((2, 8, 256), dtype=torch.bfloat16)
+
+        module_name = "sglang.srt.hardware_backend.npu.attention.ascend_backend"
+        with (
+            patch(f"{module_name}.is_mla_preprocess_enabled", return_value=False),
+            patch(
+                f"{module_name}.torch_npu.npu_fused_infer_attention_score_v2",
+                return_value=(mock_out, None),
+            ) as mock_fia,
+        ):
+            out = backend.forward_decode(
+                q, None, None, layer, forward_batch, save_kv_cache=False, sinks=None
+            )
+
+        self.assertEqual(out.shape, (2, 8 * 256))
+        mock_fia.assert_called_once()
+        self.assertEqual(mock_fia.call_args.args[0].shape, (2, 8, 256))
+        kwargs = mock_fia.call_args.kwargs
+        self.assertEqual(kwargs["input_layout"], "TND")
+        self.assertIs(kwargs["atten_mask"], backend.fia_mask)
+        self.assertEqual(kwargs["sparse_mode"], 4)
+        self.assertEqual(kwargs["actual_seq_qlen"], [1, 2])
+        self.assertEqual(kwargs["actual_seq_kvlen"], [8, 1500])
+        self.assertEqual(kwargs["pre_tokens"], 1024)
+        self.assertEqual(kwargs["next_tokens"], 0)
+        self.assertIs(kwargs["block_table"], block_tables_swa)
+        self.assertIsNone(kwargs["learnable_sink"])
+        backend.ascend_attn_mask_builder.get_swa_mask.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
