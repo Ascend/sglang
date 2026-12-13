@@ -8,18 +8,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.runtime_context import get_buffer, get_resources
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
 )
 from sglang.srt.runtime_context import get_buffer, get_forward, get_resources
-from sglang.srt.utils.device import is_npu
-
-if is_npu():
-    from sgl_kernel_npu.operators.data_move import format_cast
-
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
