@@ -52,10 +52,14 @@ for mod in (
     except Exception:
         sys.modules[mod] = MagicMock()
 
-# Stub deepseek_v2._is_hip to avoid importing the heavy model.
-_ds2_stub = ModuleType("sglang.srt.models.deepseek_v2")
-_ds2_stub._is_hip = False
-sys.modules.setdefault("sglang.srt.models.deepseek_v2", _ds2_stub)
+# Prefer the real deepseek_v2: a bare _is_hip stub shadows the whole module
+# for other tests in this process; fall back to the stub only if it fails.
+try:
+    import sglang.srt.models.deepseek_v2  # noqa: F401
+except Exception:
+    _ds2_stub = ModuleType("sglang.srt.models.deepseek_v2")
+    _ds2_stub._is_hip = False
+    sys.modules["sglang.srt.models.deepseek_v2"] = _ds2_stub
 
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
@@ -322,6 +326,8 @@ class TestC4StateTransferLayout(unittest.TestCase):
     def _pool(stage_layers, c4_layers, c128_layers=(), ring_size=8):
         pool = DSV4NPUTokenToKVPool.__new__(DSV4NPUTokenToKVPool)
         pool.stage_layer_ids = tuple(stage_layers)
+        # Model-wide ratios; no request-scoped layer sits outside this stage.
+        pool.compression_ratios = [0, 0, 4, 128, 4]
         pool.sources_by_ratio = {4: list(c4_layers), 128: list(c128_layers)}
         pool.swa_kv_pool = SimpleNamespace(
             kv_buffer=[
@@ -846,6 +852,7 @@ class TestSparseAttentionMetadata(unittest.TestCase):
             backend._dsv4_has_c4 = False
             backend._dsv4_has_c128 = False
             backend.token_to_kv_pool = SimpleNamespace(swa_valid_from=None)
+            backend._is_dspark_draft_worker = False
 
             forward_batch = SimpleNamespace(
                 spec_info=SimpleNamespace(draft_token_num=2),

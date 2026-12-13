@@ -5,7 +5,6 @@ import functools
 import logging
 import math
 from contextlib import contextmanager
-from copy import copy
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
@@ -405,7 +404,7 @@ class CompressorAscendBackendMixin:
         fm = self.forward_metadata
         fm.dsv4_cycle_state_block_table = (
             _build_cycle_state_block_table(forward_batch.req_pool_indices)
-            if 2 in self._dsv4_compress_ratios
+            if 2 in self._dsv4_unique_compress_ratios
             else None
         )
         forward_mode = forward_batch.forward_mode
@@ -1917,6 +1916,24 @@ class LowRatioCompressAscendBackendMixin:
             return final[:bs].to(torch.int64)
         return forward_batch.seq_lens.to(torch.int64)
 
+    def _keep_graph_metadata(self, out: dict, key: str, metadata: torch.Tensor) -> None:
+        """Keep capture addresses stable and reject missing replay buffers."""
+        buf = self.forward_metadata.kernel_metadata.get(key)
+        if buf is None:
+            if getattr(self, "graph_mode", False):
+                raise RuntimeError(
+                    f"Graph metadata buffer missing during replay: {key}"
+                )
+            out[key] = metadata
+            return
+        if buf.shape != metadata.shape:
+            raise RuntimeError(
+                f"Graph metadata shape changed for {key}: "
+                f"{tuple(buf.shape)} -> {tuple(metadata.shape)}"
+            )
+        buf.copy_(metadata)
+        out[key] = buf
+
     def _dsv41_index_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
         """QLI dispatch tables, one per low ratio (the ``[1024]`` int32 tensor
         the compute entry point requires). Built from the batch's final KV
@@ -1935,12 +1952,7 @@ class LowRatioCompressAscendBackendMixin:
         out: dict = {}
 
         def keep(key: str, metadata: torch.Tensor) -> None:
-            # aclgraph binds the address at capture: refresh in place.
-            buf = fm.kernel_metadata.get(key)
-            if buf is not None and buf.shape == metadata.shape:
-                buf.copy_(metadata)
-                metadata = buf
-            out[key] = metadata
+            self._keep_graph_metadata(out, key, metadata)
 
         batch_size = int(forward_batch.batch_size)
         for ratio in self._dsv41_low_ratios():
@@ -2197,11 +2209,7 @@ class LowRatioCompressAscendBackendMixin:
                     cmp_topk=self._dsv4_index_topk if ratio else 0,
                     **self._dsv41_a3_attention_kwargs(forward_batch, ratio),
                 )
-                buf = fm.kernel_metadata.get(key)
-                if buf is not None:
-                    buf.copy_(metadata)
-                    metadata = buf
-                out[key] = metadata
+                self._keep_graph_metadata(out, key, metadata)
             return out
         _, win_lengths = self._dsv41_window_indices(forward_batch)
         ds41 = _ds41_ops()
@@ -2219,6 +2227,12 @@ class LowRatioCompressAscendBackendMixin:
                 cmp_lengths = self._dsv41_cmp_topk_length(forward_batch, ratio)
             key = f"{attention_type}_metadata"
             metadata = ds41.mixed_quant_sparse_flash_mla_metadata_dsl(
+                seqused_ori_kv=fm.actual_seq_lengths_kv,
+                **(
+                    {"seqused_cmp_kv": fm.actual_seq_lengths_kv // ratio}
+                    if ratio
+                    else {}
+                ),
                 ori_topk_length=win_lengths,
                 cmp_topk_length=cmp_lengths,
                 cu_seqlens_q=cu_seqlens_q,
@@ -2231,12 +2245,7 @@ class LowRatioCompressAscendBackendMixin:
                 has_ori_kv=True,
                 has_cmp_kv=ratio > 0,
             )
-            # aclgraph binds the address at capture: refresh in place.
-            buf = fm.kernel_metadata.get(key)
-            if buf is not None and buf.shape == metadata.shape:
-                buf.copy_(metadata)
-                metadata = buf
-            out[key] = metadata
+            self._keep_graph_metadata(out, key, metadata)
         return out
 
     def _dsv41_query_row_count(self, forward_batch) -> int | None:
@@ -2451,20 +2460,27 @@ class LowRatioCompressAscendBackendMixin:
     _DSV41_SLOT_SKIP = -1
 
     def _dsv41_low_ratios(self) -> list:
+        # Stage-scoped: a PP stage may hold only one of ratio 1 / ratio 2.
         return [r for r in self._dsv4_unique_compress_ratios if r in (1, 2)]
 
     def _dsv41_candidate_ratio(self) -> Optional[int]:
-        """The compression ratio of the layer that publishes candidate blocks."""
+        """Ratio of the candidate-publishing layer, or None outside this stage."""
         layer_id = self._dsv41_candidate_source_layer
         if layer_id < 0 or layer_id >= len(self._dsv4_compress_ratios):
+            return None
+        if layer_id not in self._dsv4_stage_layer_ids:
             return None
         return self._dsv4_compress_ratios[layer_id]
 
     def _dsv41_has_candidate_consumers(self) -> bool:
-        """Whether any later index source layer rescoring inside the candidates."""
+        """Whether a later index source layer on this stage rescoring inside
+        the candidates. PP keeps the candidate source with its consumers."""
         source = self._dsv41_candidate_source_layer
-        return self._dsv41_candidate_ratio() is not None and any(
-            layer > source for layer in self._dsv41_index_source_layers
+        if self._dsv41_candidate_ratio() is None:
+            return False
+        return any(
+            source < layer and layer in self._dsv4_stage_layer_ids
+            for layer in self._dsv41_index_source_layers
         )
 
     def _build_low_ratio_compress_metadata(self, forward_batch: ForwardBatch) -> None:
@@ -2710,6 +2726,12 @@ class LowRatioCompressAscendBackendMixin:
         for ratio in (0, *self._dsv41_low_ratios()):
             attention_type = "win" if ratio == 0 else f"c{ratio}a"
             probe = ds41.mixed_quant_sparse_flash_mla_metadata_dsl(
+                seqused_ori_kv=metadata.actual_seq_lengths_kv,
+                **(
+                    {"seqused_cmp_kv": metadata.actual_seq_lengths_kv // ratio}
+                    if ratio
+                    else {}
+                ),
                 ori_topk_length=metadata.dsv41_win_topk_length,
                 cmp_topk_length=probe_cmp_lengths,
                 cu_seqlens_q=cu_seqlens_q,
@@ -3058,13 +3080,17 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_is_v41_model = any(ratio in (1, 2) for ratio in hf.compress_ratios)
         if getattr(model_runner, "is_draft_worker", False):
             self._dsv4_compress_ratios = type(hf.compress_ratios)()
+        self._dsv4_stage_layer_ids = frozenset(
+            getattr(self.token_to_kv_pool, "stage_layer_ids", ())
+        )
+        stage_ratios = self._dsv4_compress_ratios
+        if self._dsv4_is_v41_model and not self.is_draft_worker:
+            stage_ratios = [stage_ratios[i] for i in self._dsv4_stage_layer_ids]
         self._dsv4_has_c4 = 4 in self._dsv4_compress_ratios
         self._dsv4_has_c128 = 128 in self._dsv4_compress_ratios
         # DeepSeek-V4.1 generation signal. Both generations report KVLayout.V4
         # on NPU, so the ratios themselves are the only discriminator.
-        self._dsv4_has_low_ratio = any(
-            ratio in (1, 2) for ratio in self._dsv4_compress_ratios
-        )
+        self._dsv4_has_low_ratio = self._dsv4_is_v41_model and not self.is_draft_worker
         if self._dsv4_has_low_ratio:
             if is_npu_arch35():
                 # MQSMLA fixes N1 = 64 and does not shard query heads over TP.
@@ -3086,9 +3112,7 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_sliding_window_size = (
             cfg.sliding_window_size if cfg.sliding_window_size is not None else 128
         )
-        self._dsv4_unique_compress_ratios = list(
-            dict.fromkeys(self._dsv4_compress_ratios)
-        )
+        self._dsv4_unique_compress_ratios = list(dict.fromkeys(stage_ratios))
         self._is_dspark_algorithm = bool(
             model_runner.spec_algorithm is not None
             and model_runner.spec_algorithm.is_dspark()
@@ -3172,8 +3196,9 @@ class DeepseekV4AscendAttnBackend(
         # coverage is handled by the speculative runner.
         if self.is_draft_worker:
             return False
-        # The captured prefill state has no C1/C2 index or candidate buffers.
-        if self._dsv4_has_low_ratio and not is_npu_arch35():
+        # The captured path rebuilds only the V4 tables; a V4.1 forward reads
+        # win/c1a/c2a, so it keeps the eager metadata path on every replay.
+        if self._dsv4_is_v41_model:
             return False
         parallel = get_parallel()
         if parallel.attn_cp_size != 1 or parallel.attn_dcp_size != 1:
@@ -3819,7 +3844,7 @@ class DeepseekV4AscendAttnBackend(
         # C2 addresses a bank per request; C4/C128 use explicit token locations.
         metadata.dsv4_cycle_state_block_table = (
             torch.zeros(bs, dtype=torch.int32, device=device)
-            if 2 in self._dsv4_compress_ratios
+            if 2 in self._dsv4_unique_compress_ratios
             else None
         )
         metadata.dsv4_explicit_state_block_tables = {
@@ -4581,6 +4606,8 @@ class DeepseekV4AscendAttnBackend(
         ):
             if key in kernel_metadata_new:
                 fm.kernel_metadata[key].copy_(kernel_metadata_new[key])
+        # Only a stage with a C4 pool registers this buffer (and keeps C4
+        # consumers); a draft worker and every V4.1 stage skip it.
         if self._dsv4_has_c4:
             fm.c4_topk_indices.fill_(-1)
 
@@ -4706,7 +4733,7 @@ class DeepseekV4AscendAttnBackend(
         tail_lens_cpu: list[int],
         tail_start_lens: list[int],
     ) -> ForwardBatch:
-        view = copy(forward_batch)
+        view = copy.copy(forward_batch)
         view.positions = positions
         view.out_cache_loc = out_cache_loc
         view.extend_seq_lens = torch.tensor(
@@ -5016,7 +5043,6 @@ class DeepseekV4AscendAttnBackend(
             elif (
                 forward_batch.forward_mode.is_target_verify()
                 and self._dsv4_has_low_ratio
-                and not is_npu_arch35()
             ):
                 # DSpark supplies the committed device prefix. Request slot 0
                 # is padding and does not own any rows of the verify block.

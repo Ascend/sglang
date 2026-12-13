@@ -49,6 +49,7 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
+    get_dsv41_spec_layout,
     get_qsa_pending_state_indices,
     poll_and_all_reduce,
     poll_and_all_reduce_attn_cp_tp_group,
@@ -1896,7 +1897,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         transfer_data.assert_not_called()
 
 
-class TestQwen4StateWire(unittest.TestCase):
+class TestQwen4StateWire(CustomTestCase):
     @staticmethod
     def _qsa_pool(layer_id: int):
         pool = object.__new__(QSATokenToKVPool)
@@ -2277,6 +2278,35 @@ class TestQwen4StateWire(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual([kw["state_type"] for kw in manager.sent], expected)
             self.assertTrue(all(kw["force_flat"] for kw in manager.sent))
+
+    def test_empty_dsv4_request_state_on_either_peer_sends_no_bytes(self):
+        req = SimpleNamespace(
+            room=42, mooncake_session_id="session", dst_state_indices=[[5]]
+        )
+        for src, dst in (([], [2000]), ([1000], [])):
+            with self.subTest(src=src, dst=dst):
+                manager = self._qsa_compressed_manager(src_item_len=16)
+                manager.kv_args.state_types = [StateType.DSV4_REQUEST_STATE]
+                manager.kv_args.state_data_ptrs = [src]
+                manager.kv_args.state_item_lens = [[16] if src else []]
+                manager.kv_args.state_layer_ids = [[24] if src else []]
+                info = SimpleNamespace(
+                    dst_attn_tp_size=4,
+                    dst_state_item_lens=[[16] if dst else []],
+                    dst_state_dim_per_tensor=[[]],
+                    dst_state_layer_ids=[[24] if dst else []],
+                )
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(Mock(return_value=0)),
+                    state=[src],
+                    peer_state=[dst],
+                )
+                rc = manager.maybe_send_extra(
+                    req, [[3, 4]], None, target_rank_registration_info=info
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(manager.sent, [])
 
     def test_replicated_state_tp_policy(self):
         for src_tp, dst_tp, rank, expected in (
@@ -3842,7 +3872,76 @@ def _make_dsv4_draft(*, unified, mapping=None, swa_valid_from=None):
     return pool
 
 
-class TestDSV4DraftStateRegistration(unittest.TestCase):
+class TestDSV4DraftStateRegistration(CustomTestCase):
+    def test_heterogeneous_pp_checks_only_shared_dspark_layout_fields(self):
+        for prefill_pp, decode_pp in ((2, 1), (1, 2), (2, 2)):
+            with self.subTest(prefill_pp=prefill_pp, decode_pp=decode_pp):
+                manager = object.__new__(CommonKVManager)
+                manager.prefill_info_table = {}
+                manager.kv_args = KVArgs()
+                manager.kv_args.page_size = 128
+                manager.pp_size = decode_pp
+                manager.kv_cache_dtype_str = "bfloat16"
+                manager.kv_layout = None
+                manager.dsv41_spec_layout = {
+                    "num_draft_tokens": 7,
+                    "compression_ratios": [0, 2, 1],
+                    "kv_layer_ids": [1, 2],
+                }
+                peer = {
+                    "attn_tp_size": 1,
+                    "attn_cp_size": 1,
+                    "dp_size": 1,
+                    "pp_size": prefill_pp,
+                    "page_size": 128,
+                    "kv_cache_dtype": "bfloat16",
+                    "follow_bootstrap_room": False,
+                    "dsv41_spec_layout": {
+                        "num_draft_tokens": 8,
+                        "compression_ratios": [0, 2, 1],
+                        "kv_layer_ids": [1],
+                    },
+                }
+                with patch(
+                    "sglang.srt.disaggregation.common.conn.requests.get",
+                    return_value=Mock(status_code=200, json=lambda: peer),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "layout mismatch"
+                    ) as error:
+                        manager.try_ensure_parallel_info("localhost:1234")
+                self.assertIn("(num_draft_tokens)", str(error.exception))
+                self.assertNotIn("kv_layer_ids", str(error.exception))
+                self.assertEqual(manager.prefill_info_table, {})
+
+    def test_dspark_pp_only_last_stage_registers_draft_swa(self):
+        kv_args = KVArgs()
+        kv_args.mla_compression_ratios = [0, 2, 1]
+        layout = {"num_draft_tokens": 7, "compression_ratios": [0, 2, 1]}
+        parallel = SimpleNamespace(
+            pp_size=2, pp_rank=0, pp_group=SimpleNamespace(is_last_rank=False)
+        )
+        spec = SimpleNamespace(
+            speculative_algorithm="DSPARK", speculative_num_draft_tokens=7
+        )
+        module = "sglang.srt.disaggregation.utils"
+        with (
+            patch(f"{module}.get_parallel", return_value=parallel),
+            patch(f"{module}.get_spec", return_value=spec),
+        ):
+            kv_args.state_types = [StateType.SWA, StateType.DSV4_REQUEST_STATE]
+            self.assertEqual(get_dsv41_spec_layout(kv_args), layout)
+            parallel.pp_rank = 1
+            parallel.pp_group.is_last_rank = True
+            with self.assertRaisesRegex(RuntimeError, "stage 1.*expected 2"):
+                get_dsv41_spec_layout(kv_args)
+            kv_args.state_types.append(StateType.SWA)
+            self.assertEqual(get_dsv41_spec_layout(kv_args), layout)
+            parallel.pp_rank = 0
+            parallel.pp_group.is_last_rank = False
+            with self.assertRaisesRegex(RuntimeError, "stage 0.*expected 1"):
+                get_dsv41_spec_layout(kv_args)
+
     def test_draft_state_is_a_separate_component(self):
         mapping = torch.arange(16)
         cases = [

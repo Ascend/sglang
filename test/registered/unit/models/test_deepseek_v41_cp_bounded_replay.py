@@ -1,6 +1,7 @@
 """CP bounded replay preserves compact global rows through logits and DSpark."""
 
 import contextlib
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -9,12 +10,17 @@ import torch
 
 from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
-from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import eager_runner
 from sglang.srt.models import deepseek_v4, deepseek_v4_nextn
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel, get_server_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -83,7 +89,7 @@ class TestCpBoundedReplayOutput(CustomTestCase):
                     )
                     torch.nn.Module.__init__(body)
                     body.pp_group = SimpleNamespace(
-                        is_first_rank=False, is_last_rank=True
+                        is_first_rank=False, is_last_rank=True, world_size=2
                     )
                     body.hc_mult, body.hidden_size = 1, 2
                     body.dspark_layers_to_capture = [0] if capture else None
@@ -91,15 +97,21 @@ class TestCpBoundedReplayOutput(CustomTestCase):
                     body._can_run_tbo = mock.Mock(return_value=False)
                     body.norm = torch.nn.Identity()
 
-                    def layers(*args):
+                    def layers(*args, **kwargs):
+                        self.assertIs(args[3], ids)
+                        torch.testing.assert_close(
+                            kwargs["prev_pre"], torch.ones(local_tokens, 1)
+                        )
                         packer = args[-1]
                         if packer is not None:
                             packer.slot(markers).copy_(markers + 5000)
                         return markers[:, None, :], None, tail
 
                     body._forward_layers_hc_pre_from_prev = layers
-                    batch = SimpleNamespace()
-                    ids = torch.arange(local_tokens)
+                    # Non-first PP stages retain the global Engram token IDs,
+                    # while the proxy contains only this CP rank's rows.
+                    ids = torch.arange(num_tokens)
+                    batch = SimpleNamespace(input_ids=ids)
                     with (
                         mock.patch.object(deepseek_v4, "_is_cuda", True),
                         mock.patch.object(deepseek_v4, "_is_npu", False),
@@ -118,13 +130,16 @@ class TestCpBoundedReplayOutput(CustomTestCase):
                         ),
                     ):
                         output = body._forward_impl(
-                            ids,
+                            None,  # Breakable capture uses the batch IDs on this stage.
                             ids,
                             batch,
                             None,
-                            pp_proxy_tensors={
-                                "hidden_states": torch.zeros(local_tokens, 1, 2)
-                            },
+                            pp_proxy_tensors=PPProxyTensors(
+                                {
+                                    "hidden_states": torch.zeros(local_tokens, 1, 2),
+                                    "mhc_pre": torch.ones(local_tokens, 1),
+                                }
+                            ),
                         )
                     if capture:
                         (hidden, pre), aux = output
@@ -405,6 +420,68 @@ class TestEagerCpOutputHook(CustomTestCase):
 
 
 class TestCpBoundedReplayConfiguration(CustomTestCase):
+    def test_pp_partition_keeps_shared_producers_local(self):
+        hf = SimpleNamespace(
+            num_hidden_layers=4,
+            vision_n_layers=0,
+            compress_ratios=[0, 2, 2, 1],
+            kv_source_layer_ids=[1, 3],
+            index_source_layer_ids=[1, 3],
+            candidate_source_layer_id=1,
+        )
+        for partition, error in (("1,3", None), ("2,2", "local KV"), ("0,4", "empty")):
+            with (
+                self.subTest(partition=partition),
+                mock.patch.dict(os.environ, {"SGLANG_PP_LAYER_PARTITION": partition}),
+            ):
+                if error is None:
+                    deepseek_v4_hook.validate_dsv41_pp_partition(
+                        hf, pp_size=2, language_model_only=True
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        deepseek_v4_hook.validate_dsv41_pp_partition(
+                            hf, pp_size=2, language_model_only=True
+                        )
+
+    def test_dspark_pp_requires_prefill(self):
+        hf = SimpleNamespace(
+            model_type="deepseek_v41",
+            num_hidden_layers=2,
+            vision_n_layers=0,
+            compress_ratios=[0, 1],
+            kv_source_layer_ids=[1],
+            index_source_layer_ids=[1],
+            candidate_source_layer_id=-1,
+        )
+        for mode in ("null", "decode", "prefill"):
+            with (
+                self.subTest(mode=mode),
+                get_context().override_server_args(
+                    device="npu",
+                    pp_size=2,
+                    speculative_algorithm="DSPARK",
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend="ascend",
+                    enable_decoder_swa_bounded_replay=False,
+                    cuda_graph_config=CudaGraphConfig(
+                        prefill=PhaseConfig(backend=Backend.DISABLED)
+                    ),
+                ),
+                mock.patch.object(
+                    deepseek_v4_hook,
+                    "model_config_of",
+                    return_value=SimpleNamespace(hf_config=hf, hf_text_config=hf),
+                ),
+            ):
+                if mode == "prefill":
+                    deepseek_v4_hook.validate_deepseek_v41_features(get_server_args())
+                else:
+                    with self.assertRaisesRegex(ValueError, "supports only PD prefill"):
+                        deepseek_v4_hook.validate_deepseek_v41_features(
+                            get_server_args()
+                        )
+
     def test_eager_cp_opt_in_and_graph_rejection(self):
         for backend in (Backend.DISABLED, Backend.BREAKABLE):
             cfg = SimpleNamespace(

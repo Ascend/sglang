@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
@@ -21,6 +21,7 @@ from sglang.srt.arg_groups.overrides import (
     declare_resolution,
     run_post_process_pass,
 )
+from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
@@ -311,6 +312,63 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
         )
 
 
+_COMPRESSED_RATIOS = (1, 2)
+
+
+def validate_dsv41_pp_partition(
+    hf_config: Any, *, pp_size: int, language_model_only: bool
+) -> None:
+    """Keep shared KV, index and candidate producers with their PP consumers."""
+    if pp_size <= 1:
+        return
+    if hf_config.vision_n_layers and not language_model_only:
+        raise ValueError(
+            "DeepSeek-V4.1 pipeline parallelism requires --language-model-only "
+            "for checkpoints with a vision tower."
+        )
+    num_layers = int(hf_config.num_hidden_layers)
+    ratios = (list(hf_config.compress_ratios or ()) + [0] * num_layers)[:num_layers]
+    ranges = [get_pp_indices(num_layers, rank, pp_size) for rank in range(pp_size)]
+    stage_of = [0] * num_layers
+    for rank, (start, end) in enumerate(ranges):
+        if start >= end:
+            raise ValueError(
+                f"PP stage {rank} has an empty layer range [{start},{end})"
+            )
+        stage_of[start:end] = [rank] * (end - start)
+
+    def check_sources(sources: set[int], label: str) -> None:
+        nearest = {ratio: None for ratio in _COMPRESSED_RATIOS}
+        for layer, ratio in enumerate(ratios):
+            if ratio not in nearest:
+                continue
+            if layer in sources:
+                nearest[ratio] = layer
+            source = nearest[ratio]
+            if source is None or stage_of[source] != stage_of[layer]:
+                raise ValueError(
+                    f"Layer {layer} (ratio={ratio}, PP stage={stage_of[layer]}) "
+                    f"requires a local {label} producer; source layer is {source}."
+                )
+
+    kv_sources = {int(layer) for layer in (hf_config.kv_source_layer_ids or ())}
+    index_sources = {int(layer) for layer in (hf_config.index_source_layer_ids or ())}
+    check_sources(kv_sources, "KV")
+    check_sources(index_sources, "index")
+    candidate = int(hf_config.candidate_source_layer_id)
+    if 0 <= candidate < num_layers:
+        for layer in sorted(index_sources):
+            if (
+                candidate < layer < num_layers
+                and ratios[layer] in _COMPRESSED_RATIOS
+                and stage_of[layer] != stage_of[candidate]
+            ):
+                raise ValueError(
+                    f"Index layer {layer} and candidate source layer {candidate} "
+                    "must belong to the same PP stage."
+                )
+
+
 def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
         is_unified_kv_triton,
@@ -323,6 +381,28 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
+    # PP is validated on Ascend NPU only; GPU PP has not been run yet.
+    if cfg.pp_size > 1 and cfg.device != "npu":
+        raise ValueError(
+            "DeepSeek-V4.1 pipeline parallelism is currently enabled for "
+            "Ascend NPU only; GPU PP has not been validated yet."
+        )
+    if cfg.pp_size > 1:
+        if (
+            str(cfg.speculative_algorithm).upper() == "DSPARK"
+            and cfg.disaggregation_mode != "prefill"
+        ):
+            raise ValueError(
+                "DeepSeek-V4.1 DSpark with pipeline parallelism supports only "
+                "PD prefill; use --pp-size 1 for DSpark decode or verify."
+            )
+        # PP1 needs neither the partition nor the text config here.
+        validate_dsv41_pp_partition(
+            model_config_of(server_args).hf_text_config,
+            pp_size=cfg.pp_size,
+            language_model_only=cfg.language_model_only,
+        )
+
     if (
         cfg.dsv4_attn_backend == "trtllm"
         and cfg.cuda_graph_config.prefill.backend
@@ -388,7 +468,6 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             cfg.dsv4_attn_backend == "trtllm" and cfg.enable_encoder_swa_bounded_replay,
         ),
         ("two-batch overlap", cfg.enable_two_batch_overlap),
-        ("pipeline parallelism", cfg.pp_size > 1),
     )
     for feature, enabled in unsupported:
         if enabled:
@@ -458,6 +537,9 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 )
             ),
         ),
+        # The replay tail is stage-local and scattered only on the last rank;
+        # its graph is keyed by the global late-layer start.
+        ("pipeline parallelism", cfg.pp_size > 1),
     )
     if cfg.enable_decoder_swa_bounded_replay:
         for feature, unsupported in incompatible:
