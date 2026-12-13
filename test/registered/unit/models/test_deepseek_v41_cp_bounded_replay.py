@@ -57,6 +57,73 @@ def make_tail(*, cp=True, graph=False):
 
 
 class TestCpBoundedReplayOutput(CustomTestCase):
+    def test_npu_last_token_gathers_one_row_per_rank(self):
+        from sglang.srt.layers.cp import interleave
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+        model = make_model(capture=False, bounded=False)
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.arange(512),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([512]),
+            out_cache_loc=torch.arange(512),
+            seq_lens_sum=512,
+            extend_seq_lens=torch.tensor([512]),
+            extend_seq_lens_cpu=[512],
+            capture_hidden_mode=deepseek_v4.CaptureHiddenMode.NULL,
+            attn_cp_metadata=interleave.InterleaveContextParallelMetadata(
+                total_seq_lens=512, per_rank_actual_token=[64] * 8
+            ),
+        )
+        full = torch.arange(512 * 3).reshape(512, 3)
+        local = full[2::8].contiguous()
+        pre_hc = torch.empty(64, 12)
+        with (
+            mock.patch.object(deepseek_v4, "_is_npu", True),
+            mock.patch.object(
+                deepseek_v4,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_cp_size=8, tp_size=8),
+            ),
+            mock.patch.object(
+                interleave, "attn_cp_interleave_gather", return_value=full[-8:]
+            ) as gather,
+            mock.patch.object(deepseek_v4, "cp_gather_after_forward") as full_gather,
+        ):
+            model.postprocess_cp_output((local, pre_hc), batch)
+            full_gather.assert_not_called()
+            gather.assert_called_once()
+            torch.testing.assert_close(gather.call_args.args[0], local[-1:])
+            ids, hidden, _, metadata = model.logits_processor.call_args.args
+            torch.testing.assert_close(ids, batch.input_ids[-1:])
+            torch.testing.assert_close(hidden, full[-1:])
+            self.assertEqual(metadata.extend_seq_lens.tolist(), [1])
+            self.assertEqual(metadata.extend_seq_lens_cpu, [1])
+            self.assertEqual(batch.extend_seq_lens.tolist(), [512])
+
+            for change in (
+                dict(return_logprob=True),
+                dict(capture_hidden_mode=deepseek_v4.CaptureHiddenMode.FULL),
+                dict(batch_size=2),
+                dict(extend_seq_lens_cpu=[511]),
+                dict(extend_seq_lens_cpu=[256, 256]),
+                dict(
+                    attn_cp_metadata=interleave.InterleaveContextParallelMetadata(
+                        total_seq_lens=512, gather_index=torch.arange(512)
+                    )
+                ),
+                dict(spec_info=object()),
+                dict(spec_algorithm=SimpleNamespace(is_none=lambda: False)),
+                dict(token_indices_to_pool=torch.tensor([1])),
+            ):
+                with self.subTest(change=change), mock.patch.multiple(batch, **change):
+                    self.assertIsNone(
+                        model._try_npu_cp_last_token_logits((local, pre_hc), batch)
+                    )
+            gather.assert_called_once()
+
     def test_real_model_keeps_dspark_cp_tail_compact(self):
         # The actual model producer must satisfy the compact gather contract.
         for num_tokens in (64, 200, 16384):

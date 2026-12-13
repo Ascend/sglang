@@ -5206,8 +5206,73 @@ class DeepseekV4ForCausalLM(
             return tail_metadata.late_layer_tail
         return None
 
+    def _try_npu_cp_last_token_logits(self, hidden_states, batch: ForwardBatch):
+        """Return None when logits or another consumer needs the full CP output."""
+        from sglang.srt.layers.cp.interleave import (
+            attn_cp_interleave_gather,
+            is_interleave_extend,
+        )
+
+        # All ranks must choose the same collective. Use only replicated
+        # batch metadata here, never a rank's local tensor length.
+        if self.capture_aux_hidden_states or not is_interleave_extend(batch):
+            return None
+        lengths = batch.extend_seq_lens_cpu
+        if lengths is None or len(lengths) != 1 or batch.batch_size != 1:
+            return None
+
+        # Keep speculative, hidden-state and scoring requests on the full path.
+        if (
+            (batch.spec_algorithm is not None and not batch.spec_algorithm.is_none())
+            or batch.spec_info is not None
+            or batch.capture_hidden_mode != CaptureHiddenMode.NULL
+            or batch.return_logprob
+            or batch.token_indices_to_pool is not None
+            or batch.multi_item_delimiter_indices is not None
+            or batch.input_candidate_selectors is not None
+        ):
+            return None
+
+        cp = batch.attn_cp_metadata
+        parallel = get_parallel()
+        cp_size = parallel.attn_cp_size
+        num_tokens = int(lengths[0])
+        if (
+            cp_size != parallel.tp_size
+            or cp.gather_index is not None
+            or cp.local_index is not None
+            or num_tokens != cp.total_seq_lens
+            or num_tokens < cp_size
+            or num_tokens % cp_size
+        ):
+            return None
+
+        # For equal interleaved shards, the last rank owns the last token.
+        # Gather one row per rank, skipping the unused pre-HC states.
+        local_hidden, _ = hidden_states
+        end = num_tokens // cp_size
+        candidates = attn_cp_interleave_gather(local_hidden[end - 1 : end])
+
+        # The logits processor indexes the last row by extend length. Describe
+        # the compact input without changing the scheduler's batch.
+        logits_meta = LogitsMetadata.from_forward_batch(batch)
+        logits_meta.extend_seq_lens = torch.ones_like(batch.extend_seq_lens)
+        logits_meta.extend_seq_lens_cpu = [1]
+        logits_meta.extend_logprob_start_lens_cpu = [1]
+        return self.logits_processor(
+            batch.input_ids[num_tokens - 1 : num_tokens],
+            candidates[-1:],
+            self.lm_head,
+            logits_meta,
+        )
+
     def postprocess_cp_output(self, hidden_states, forward_batch):
         """Gather the model's output layout before logits and DSpark KV injection."""
+        if _is_npu:
+            output = self._try_npu_cp_last_token_logits(hidden_states, forward_batch)
+            if output is not None:
+                return output
+
         tail = self._get_dspark_prefill_tail(forward_batch)
         full_cp_metadata = forward_batch.attn_cp_metadata
         if tail is not None:
