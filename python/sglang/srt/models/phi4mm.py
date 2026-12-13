@@ -406,22 +406,26 @@ class Phi4MMForCausalLM(nn.Module):
 
         self.embed_tokens_extend = AudioEmbedding(config, **embedding_config)
 
-    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+    def get_image_feature(self, items: List[MultimodalDataItem]) -> List[torch.Tensor]:
         dtype = next(self.vision_encoder.parameters()).dtype
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(dtype)
-        image_attention_mask = torch.cat(
-            [
-                item.image_attention_mask
-                for item in items
-                if hasattr(item, "image_attention_mask")
-            ],
-            dim=0,
-        )
-        image_sizes = torch.cat([item.image_sizes for item in items], dim=0)
-        image_embeds = self.vision_encoder(
-            pixel_values, image_sizes, image_attention_mask
-        )
-        return torch.cat(image_embeds).type(dtype)
+        # Phi-4's HD transform produces a different number of 448x448 crops
+        # (and therefore a different pixel_values shape and token count) for
+        # each image.  The scheduler may batch items from several requests
+        # into one call here, so concatenating their features along dim 0
+        # fails whenever the crop counts differ.  Encode each item on its own
+        # and return one flattened embedding per item; the scheduler accepts
+        # the per-item form and caches each entry separately.
+        image_embeds = []
+        for item in items:
+            embeds = self.vision_encoder(
+                item.feature.type(dtype),
+                item.image_sizes,
+                item.image_attention_mask,
+            )
+            image_embeds.append(
+                torch.cat([emb.reshape(-1, emb.shape[-1]) for emb in embeds], dim=0)
+            )
+        return image_embeds
 
     def get_audio_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         # (e.g. multiple examples) and the second dim is the multi-audio dim
