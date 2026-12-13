@@ -405,3 +405,74 @@ docker run -itd --shm-size=16g --name "$NAME" \
 `-e ASCEND_USE_FIA=1` in the 950PR/DT Series command above is required (see the examples in the
 [installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation#create-docker-container)).
 </Note>
+
+## 10. HcclReduceScatter times out during graph capture
+
+If you see `Communication_Error_Get_Socket(EI0006)` at `HcclReduceScatter`, check
+the first error on **each rank**. A rank that failed before reaching the
+collective can leave its peers waiting. If all ranks reached the same call,
+try the same tensor shapes outside SGLang before reloading the model.
+For example, the Engram lookup can use ReduceScatter for equally padded
+batches when the attention DP size equals the TP size. During speculative
+verification, count all verification tokens in each rank's rows.
+
+### Reproduce with eight idle NPUs
+
+Save the following as `check_rs.py`. Run it on one node in your serving
+environment with PyTorch, `torch_npu` and CANN loaded. The example
+uses BF16 with 6144 columns. Adjust the row counts and width to match your
+workload.
+
+```python
+import os
+
+import torch
+import torch.distributed as dist
+import torch_npu
+
+rank = int(os.environ["LOCAL_RANK"])
+torch.npu.set_device(rank)
+dist.init_process_group("hccl")
+world = dist.get_world_size()
+expected = world * (world + 1) // 2
+
+for rows in (5, 80, 160, 240, 280, 4096):
+    x = torch.full(
+        (world * rows, 6144), rank + 1, dtype=torch.bfloat16, device=f"npu:{rank}"
+    )
+    if rank == 0:
+        print(f"rows per rank = {rows}, AllReduce", flush=True)
+    reference = x.clone()
+    dist.all_reduce(reference)
+    local = reference[rank * rows : (rank + 1) * rows]
+    assert (local == expected).all().item()
+
+    if rank == 0:
+        print(f"rows per rank = {rows}, ReduceScatter", flush=True)
+    result = torch.empty_like(local)
+    dist.reduce_scatter_tensor(result, x)
+    assert (result == expected).all().item()
+
+dist.destroy_process_group()
+```
+
+Keep the HCCL settings from your server launch for both runs. The example
+below was tested with `HCCL_OP_EXPANSION_MODE=AIV` and `HCCL_BUFFSIZE=400`.
+Run the commands separately. The second requires a CANN version and topology
+that support strict ordering.
+
+```bash
+env -u HCCL_DETERMINISTIC torchrun --standalone --nproc-per-node=8 check_rs.py
+HCCL_DETERMINISTIC=strict torchrun --standalone --nproc-per-node=8 check_rs.py
+```
+
+On one eight-NPU node with CANN 9.2.0, both collectives passed at 160 rows
+per rank. At 240 rows, AllReduce passed but ReduceScatter timed out. With
+`HCCL_DETERMINISTIC=strict`, both passed at every size above. Setting it to
+`true` still timed out at 240 rows. The failing size can vary across systems.
+
+If the default run times out and the strict run passes, prefix your SGLang
+launch command with `HCCL_DETERMINISTIC=strict` for one trial. Check graph
+capture and remeasure latency and throughput. The setting can affect other
+reductions in the process. If both runs fail, collect the first error and
+HCCL logs from each rank for diagnosis.
