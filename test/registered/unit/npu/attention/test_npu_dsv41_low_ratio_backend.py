@@ -639,6 +639,48 @@ class TestCompact1d(unittest.TestCase):
             )
 
 
+class TestLowRatioCPMetadata(unittest.TestCase):
+    def test_local_metadata_preserves_global_batch(self):
+        backend = _low_ratio_backend(ratios=(2,))
+        backend._dsv4_has_c4 = backend._dsv4_has_c128 = False
+        table = torch.tensor([[1]], dtype=torch.int32)
+        backend.forward_metadata = SimpleNamespace(
+            block_tables=table,
+            swa_page_table=table,
+            c2_page_table=table,
+            c2_index_page_table=table,
+        )
+        batch = SimpleNamespace(
+            attn_cp_metadata=SimpleNamespace(
+                total_seq_lens=4, per_rank_logical_token=None
+            ),
+            forward_mode=MagicMock(),
+            positions=torch.arange(8, 12),
+            out_cache_loc=torch.arange(128, 132),
+            extend_seq_lens_cpu=[4],
+            batch_size=1,
+            seq_lens=torch.tensor([12]),
+        )
+        batch.forward_mode.is_target_verify.return_value = False
+        batch.forward_mode.is_context_parallel_extend.return_value = True
+        strategy = MagicMock(cp_size=2)
+        strategy.local_q_indices.return_value = torch.tensor([1, 3])
+        with (
+            patch.object(dsv4_backend, "get_cp_strategy", return_value=strategy),
+            patch.object(backend, "_compute_kernel_metadata", return_value={}) as build,
+        ):
+            backend.prepare_dsv4_cp_metadata(batch)
+
+        local = build.call_args.args[0]
+        self.assertIsNot(local, batch)
+        self.assertEqual(local.batch_size, 2)
+        self.assertEqual(local.positions.tolist(), [9, 11])
+        self.assertEqual(local.seq_lens.tolist(), [10, 12])
+        self.assertEqual(batch.batch_size, 1)
+        self.assertEqual(batch.positions.tolist(), [8, 9, 10, 11])
+        self.assertEqual(batch.seq_lens.tolist(), [12])
+
+
 class TestWindowIndices(unittest.TestCase):
     def test_request_window_prefill_layout_checks_counts_and_floors(self):
         slots = torch.tensor([1, 2, 3])

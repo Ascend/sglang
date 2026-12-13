@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import functools
 import logging
 import math
@@ -3559,7 +3558,7 @@ class DeepseekV4AscendAttnBackend(
             fm.kernel_metadata = {}
             # Builders consume positions and sequence lengths in the same
             # one-query-per-row geometry as the local page tables.
-            local_batch = copy.copy(forward_batch)
+            local_batch = copy(forward_batch)
             local_batch.positions = local_positions
             local_batch.batch_size = local_t
             local_batch.seq_lens = fm.actual_seq_lengths_kv
