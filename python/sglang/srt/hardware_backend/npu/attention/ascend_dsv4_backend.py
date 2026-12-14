@@ -2509,11 +2509,33 @@ class LowRatioCompressAscendBackendMixin:
             ori_lens = ori_lens.to(device=seq_lens.device, dtype=torch.int32)
         else:
             ori_lens = seq_lens
+        # Hoist ratio floor-div / mod once per ForwardBatch instead of repeating
+        # 5 elementwise kernels on all 40 layers with identical seq_lens & ratio.
+        seqused_cmp_kv = None
+        cmp_residual_kv = None
+        if ratio:
+            if metadata is not None:
+                seqused_cmp_kv = seq_lens // ratio
+                cmp_residual_kv = seq_lens % ratio if ratio > 1 else None
+            else:
+                capturing = bool(torch.npu.is_current_stream_capturing())
+                cache = getattr(forward_batch, "_dsv41_a3_ratio_lens_cache", None)
+                cache_key = (id(fm), seq_lens.data_ptr(), int(ratio), capturing)
+                entry = cache.get(cache_key) if cache is not None else None
+                if entry is not None:
+                    seqused_cmp_kv, cmp_residual_kv = entry
+                else:
+                    seqused_cmp_kv = seq_lens // ratio
+                    cmp_residual_kv = seq_lens % ratio if ratio > 1 else None
+                    if cache is None:
+                        cache = {}
+                        setattr(forward_batch, "_dsv41_a3_ratio_lens_cache", cache)
+                    cache[cache_key] = (seqused_cmp_kv, cmp_residual_kv)
         return dict(
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             seqused_ori_kv=ori_lens,
-            seqused_cmp_kv=seq_lens // ratio if ratio else None,
-            cmp_residual_kv=seq_lens % ratio if ratio > 1 else None,
+            seqused_cmp_kv=seqused_cmp_kv,
+            cmp_residual_kv=cmp_residual_kv,
             cmp_ratio=ratio or 1,
             ori_mask_mode=4,
             cmp_mask_mode=3 if ratio else 0,

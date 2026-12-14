@@ -649,6 +649,33 @@ class MergedMoEOutput(MoEOutput):
         return self.routed
 
 
+try:
+    import triton as _triton_v2
+    import triton.language as _tl_v2
+
+    @_triton_v2.jit
+    def _npu_fused_axpy_bf16_kernel(
+        a_ptr, b_ptr, out_ptr, alpha, N, BLOCK: _tl_v2.constexpr
+    ):
+        pid = _tl_v2.program_id(0)
+        grid = _tl_v2.num_programs(0)
+        offs = _tl_v2.arange(0, BLOCK)
+        idx = pid * BLOCK
+        step = grid * BLOCK
+        while idx < N:
+            o = idx + offs
+            m = o < N
+            av = _tl_v2.load(a_ptr + o, mask=m, other=0.0).to(_tl_v2.float32)
+            bv = _tl_v2.load(b_ptr + o, mask=m, other=0.0).to(_tl_v2.float32)
+            sb = (bv * alpha).to(_tl_v2.bfloat16).to(_tl_v2.float32)
+            _tl_v2.store(out_ptr + o, (av + sb).to(_tl_v2.bfloat16), mask=m)
+            idx += step
+
+    _HAS_TRITON_NPU_AXPY = True
+except Exception:
+    _HAS_TRITON_NPU_AXPY = False
+
+
 def _scale_routed_and_add_shared(
     routed: torch.Tensor,
     shared: Optional[torch.Tensor],
@@ -660,6 +687,24 @@ def _scale_routed_and_add_shared(
     if shared is not None:
         if fused_in_topk:
             return shared.add_(routed)
+        if (
+            _HAS_TRITON_NPU_AXPY
+            and shared.is_npu
+            and routed.is_npu
+            and shared.dtype == torch.bfloat16
+            and routed.dtype == torch.bfloat16
+            and shared.is_contiguous()
+            and routed.is_contiguous()
+            and shared.shape == routed.shape
+            and shared.numel() > 0
+        ):
+            n = shared.numel()
+            block = 4096
+            grid = (min((n + block - 1) // block, 40),)
+            _npu_fused_axpy_bf16_kernel[grid](
+                shared, routed, shared, float(routed_scaling_factor), n, BLOCK=block
+            )
+            return shared
         return shared.add_(routed, alpha=routed_scaling_factor)
     if not fused_in_topk:
         routed *= routed_scaling_factor
