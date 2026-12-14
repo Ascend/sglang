@@ -616,6 +616,15 @@ def _apply_wo_a_bf16_matmul(
                 "falling back to einsum for the rest of this process: %s",
                 err,
             )
+    if (
+        fast_path
+        and _is_npu
+        and (is_target_verify or is_decode)
+        and o.shape[0] > 0
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        and wo_a.is_contiguous()
+    ):
+        return torch.bmm(o.transpose(0, 1), wo_a.transpose(1, 2)).transpose(0, 1)
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 
