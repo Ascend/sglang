@@ -733,6 +733,9 @@ class Envs:
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
+    # Opt-in batching for bursts of long prompts with shared prefixes.
+    SGL_IDLE_COALESCE_MS = EnvInt(0)
+    SGL_CHARGE_SHORT_CACHE_HITS = EnvBool(False)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
 
