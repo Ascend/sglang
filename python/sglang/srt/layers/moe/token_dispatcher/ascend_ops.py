@@ -152,6 +152,7 @@ class _MegaMoEState:
     buffer_capacity: int
     valid_topk_ids: bool = False
     ep_size: int = 0
+    chunk_count: int = 1
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -312,12 +313,16 @@ class AscendOpsDispatcher(BaseDispatcher):
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        chunk_count = 1
         if max_rows > capacity:
-            phase = "prefill" if is_prefill else "decode"
-            raise ValueError(
-                f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
-                f"per rank, exceeding the MegaMoE capacity of {capacity}"
-            )
+            if is_prefill and capacity > 0:
+                chunk_count = (max_rows + capacity - 1) // capacity
+            else:
+                phase = "prefill" if is_prefill else "decode"
+                raise ValueError(
+                    f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
+                    f"per rank, exceeding the MegaMoE capacity of {capacity}"
+                )
         forward = get_forward()
         valid_topk_ids = bool(forward.npu_moe_valid_topk_ids)
         if valid_topk_ids:
@@ -337,6 +342,7 @@ class AscendOpsDispatcher(BaseDispatcher):
                 buffer_capacity=self._fused_buffer_capacity,
                 valid_topk_ids=valid_topk_ids,
                 ep_size=self.ep_size,
+                chunk_count=chunk_count,
             ),
         )
 

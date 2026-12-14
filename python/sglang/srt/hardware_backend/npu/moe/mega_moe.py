@@ -496,6 +496,89 @@ def _get_active_mask(rows: int, num_token_non_padded: torch.Tensor) -> torch.Ten
     return mask
 
 
+
+
+try:
+    import triton as _triton
+    import triton.language as _tl
+
+    @_triton.jit
+    def _pad_moe_routing_kernel(
+        in_ids_ptr,
+        in_w_ptr,
+        out_ids_ptr,
+        out_w_ptr,
+        rows,
+        cap,
+        topk: _tl.constexpr,
+        in_ids_stride,
+        in_w_stride,
+        BLOCK_ROWS: _tl.constexpr,
+        BLOCK_K: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0)
+        r = pid * BLOCK_ROWS + _tl.arange(0, BLOCK_ROWS)
+        k = _tl.arange(0, BLOCK_K)
+        rmask = r < cap
+        kmask = k < topk
+        mask2d = rmask[:, None] & kmask[None, :]
+        live = r < rows
+        live2d = live[:, None] & kmask[None, :]
+        in_id = _tl.load(
+            in_ids_ptr + r[:, None] * in_ids_stride + k[None, :],
+            mask=live2d,
+            other=0,
+        )
+        in_w = _tl.load(
+            in_w_ptr + r[:, None] * in_w_stride + k[None, :],
+            mask=live2d,
+            other=0.0,
+        )
+        out_id = _tl.where(live[:, None], in_id.to(_tl.int32), k[None, :].to(_tl.int32))
+        out_w = _tl.where(live[:, None], in_w.to(_tl.float32), 0.0)
+        _tl.store(out_ids_ptr + r[:, None] * topk + k[None, :], out_id, mask=mask2d)
+        _tl.store(out_w_ptr + r[:, None] * topk + k[None, :], out_w, mask=mask2d)
+
+    _HAS_TRITON_PAD_ROUTING = True
+except Exception:
+    _HAS_TRITON_PAD_ROUTING = False
+
+
+def _pad_moe_routing_triton(
+    in_ids: torch.Tensor, in_weights: torch.Tensor, cap: int
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    if (
+        not _HAS_TRITON_PAD_ROUTING
+        or not in_ids.is_npu
+        or not in_weights.is_npu
+        or in_ids.stride(1) != 1
+        or in_weights.stride(1) != 1
+    ):
+        return None
+    rows, topk = in_ids.shape
+    if topk <= 0 or topk > 16 or rows <= 0 or rows >= cap:
+        return None
+    out_ids = torch.empty((cap, topk), dtype=torch.int32, device=in_ids.device)
+    out_w = torch.empty((cap, topk), dtype=torch.float32, device=in_weights.device)
+    block_rows = 32
+    block_k = _triton.next_power_of_2(topk)
+    grid = (_triton.cdiv(cap, block_rows),)
+    _pad_moe_routing_kernel[grid](
+        in_ids,
+        in_weights,
+        out_ids,
+        out_w,
+        rows,
+        cap,
+        topk=topk,
+        in_ids_stride=in_ids.stride(0),
+        in_w_stride=in_weights.stride(0),
+        BLOCK_ROWS=block_rows,
+        BLOCK_K=block_k,
+    )
+    return out_ids, out_w
+
+
 def _prepare_inputs_fast(
     x: torch.Tensor,
     state: _MegaMoEState,
@@ -505,18 +588,26 @@ def _prepare_inputs_fast(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     rows = x.shape[0]
     topk = state.topk_ids.shape[1]
-    ids = state.topk_ids.to(torch.int32).contiguous()
-    weights = state.topk_weights.float().contiguous()
 
     if not _supports_compact_index_rows(state, num_experts, topk, int4) and (
         rows < state.buffer_capacity
     ):
         pad = state.buffer_capacity - rows
         x = F.pad(x, (0, 0, 0, pad))
-        ids = torch.cat((ids, _dummy_ids(topk, ids.device).expand(pad, topk)), dim=0)
-        weights = F.pad(weights, (0, 0, 0, pad))
+        fused = _pad_moe_routing_triton(
+            state.topk_ids, state.topk_weights, state.buffer_capacity
+        )
+        if fused is not None:
+            ids, weights = fused
+        else:
+            ids = state.topk_ids.to(torch.int32).contiguous()
+            weights = state.topk_weights.float().contiguous()
+            ids = torch.cat((ids, _dummy_ids(topk, ids.device).expand(pad, topk)), dim=0)
+            weights = F.pad(weights, (0, 0, 0, pad))
         mask_rows = state.buffer_capacity
     else:
+        ids = state.topk_ids.to(torch.int32).contiguous()
+        weights = state.topk_weights.float().contiguous()
         mask_rows = rows
 
     if num_token_non_padded is not None:
@@ -535,6 +626,31 @@ def _prepare_inputs_fast(
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
+    if state.chunk_count > 1:
+        from dataclasses import replace
+
+        cap = state.buffer_capacity
+        total_rows = x.shape[0]
+        parts = []
+        for c in range(state.chunk_count):
+            start = c * cap
+            if start < total_rows:
+                end = min(total_rows, start + cap)
+                x_c = x[start:end]
+                ids_c = state.topk_ids[start:end]
+                w_c = state.topk_weights[start:end]
+            else:
+                x_c = x.new_empty((0, x.shape[1]))
+                ids_c = state.topk_ids.new_empty((0, state.topk_ids.shape[1]))
+                w_c = state.topk_weights.new_empty((0, state.topk_weights.shape[1]))
+            sub_state = replace(
+                state, topk_ids=ids_c, topk_weights=w_c, chunk_count=1
+            )
+            out_c = run_mega_moe(x_c, config, sub_state)
+            if start < total_rows:
+                parts.append(out_c)
+        return torch.cat(parts, dim=0) if parts else x.new_empty((0, x.shape[1]))
+
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
