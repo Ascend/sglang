@@ -4483,17 +4483,13 @@ class AscendAttnBackend(AttentionBackend):
                         )
                     block_size = self.page_size
 
-                    mask = self.fia_mask
                     pre_tokens = layer.sliding_window_size
-                    if sinks is None:
-                        # A model window getter may already exclude the query token.
-                        normalized = (
-                            pre_tokens == self.sliding_window_size
-                            and self.configured_sliding_window_size is not None
-                            and pre_tokens + 1 == self.configured_sliding_window_size
-                        )
-                        if not normalized:
-                            pre_tokens -= 1
+                    # A model window getter may already exclude the query token.
+                    if sinks is None and (
+                        pre_tokens != self.sliding_window_size
+                        or pre_tokens + 1 != self.configured_sliding_window_size
+                    ):
+                        pre_tokens -= 1
 
                     attn_out, _ = torch_npu.npu_fused_infer_attention_score_v2(
                         q.view(
@@ -4512,7 +4508,9 @@ class AscendAttnBackend(AttentionBackend):
                         num_key_value_heads=layer.tp_k_head_num,
                         input_layout="BSND",
                         block_size=block_size,
-                        atten_mask=(mask if layer.sliding_window_size != -1 else None),
+                        atten_mask=(
+                            self.fia_mask if layer.sliding_window_size != -1 else None
+                        ),
                         sparse_mode=4 if layer.sliding_window_size != -1 else 0,
                         softmax_scale=layer.scaling,
                         block_table=block_tables,
