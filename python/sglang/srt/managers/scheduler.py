@@ -1472,6 +1472,7 @@ class Scheduler(
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
+        self._idle_batch_wait = envs.SGL_IDLE_COALESCE_MS.get() / 1000
         self._prefill_decode_interval_remaining = 0
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
@@ -4751,6 +4752,21 @@ class Scheduler(
         num_allocatable_reqs = self.get_num_allocatable_reqs(
             running_bs, running_batch=running_batch
         )
+        # Collect a burst without sleeping or holding up decode or chunk continuations.
+        if (
+            self._idle_batch_wait > 0
+            and running_bs == 0
+            and self.chunked_req is None
+            and len(self.waiting_queue) < num_allocatable_reqs
+        ):
+            head = self.waiting_queue[0]
+            waited = time.perf_counter() - head.time_stats.wait_queue_entry_time
+            if (
+                len(head.origin_input_ids) >= self.page_size
+                and waited < self._idle_batch_wait
+            ):
+                return None, running_batch
+
         if running_bs == 0 and self.chunked_req is None and num_allocatable_reqs <= 0:
             if self.get_prefill_adder_class().release_request_slot(
                 self.tree_cache, self.waiting_queue
