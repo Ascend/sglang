@@ -24,6 +24,7 @@ _BUFFER_NAME = "ascend_ops_mega_moe"
 _MASK_CACHE_ATTR = "_npu_mega_moe_active_masks"
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
+_STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 
 
 class _BufferRegistration(NamedTuple):
@@ -84,6 +85,8 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
         if not backend.get_hccl_comm_name(rank, init_comm=True):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
         _, create_buffer = _mega_moe_ops()
+        if hasattr(torch, "npu"):
+            torch.npu.empty_cache()
         buffer = create_buffer(
             state.group,
             num_max_tokens_per_rank=capacity,
@@ -233,28 +236,44 @@ def _arch22_expert_args(layer, prefix, int4, quantized, scale_dtype=torch.uint64
     bias = getattr(layer, f"{prefix}_scale_bias", None)
     if bias is None:
         bias = getattr(layer, f"{prefix}_weight_bias", None)
+    cache_attr = f"_mega_moe_{prefix}_prepacked_sb"
+    cache_key = (
+        scale.data_ptr() if scale is not None else 0,
+        bias.data_ptr() if bias is not None else 0,
+        int4,
+        quantized,
+        scale_dtype,
+    )
+    cached = getattr(layer, cache_attr, None)
+    if cached is not None and cached[0] == cache_key:
+        return weights, cached[2], cached[4]
     scales = None
+    scale_buf = None
     if quantized:
         if scale is None:
             raise ValueError(f"Missing {prefix} scales for quantized MegaMoE")
         channels = weights[0].shape[-1] * (8 if int4 else 1)
-        scale = scale.flatten(1).contiguous()
-        if scale.shape[1] != channels:
+        scale_t = scale.flatten(1).contiguous()
+        if scale_t.shape[1] != channels:
             raise ValueError(f"arch22 MegaMoE requires per-channel scales for {prefix}")
-        if scale.dtype not in (torch.int64, torch.uint64):
-            # CANN consumes one UINT64 per scale, with FP32 bits in the low word.
-            scale = scale.float().contiguous().view(torch.int32).to(torch.int64)
-            scale = scale & 0xFFFFFFFF
+        if scale_t.dtype not in (torch.int64, torch.uint64):
+            # CANN consumes one 64-bit word per scale, with FP32 bits in the low word.
+            scale_t = scale_t.float().contiguous().view(torch.int32).to(torch.int64)
+            scale_t = scale_t & 0xFFFFFFFF
         if int4:
-            scale = scale.view(torch.int64) | (1 << 46)
-        scales = list(scale.view(scale_dtype).unbind(0))
+            scale_t = scale_t.view(torch.int64) | (1 << 46)
+        scale_buf = scale_t.view(scale_dtype).contiguous()
+        scales = list(scale_buf.unbind(0))
     if int4 and bias is None:
         raise ValueError(f"arch22 MegaMoE W4A8 requires {prefix} compensation bias")
     if bias is not None and not int4:
         raise ValueError("arch22 MegaMoE supports bias only for W4A8 compensation")
     biases = None
+    bias_buf = None
     if bias is not None:
-        biases = list(bias.float().flatten(1).contiguous().unbind(0))
+        bias_buf = bias.float().flatten(1).contiguous()
+        biases = list(bias_buf.unbind(0))
+    setattr(layer, cache_attr, (cache_key, scale_buf, scales, bias_buf, biases))
     return weights, scales, biases
 
 
@@ -360,7 +379,6 @@ def _can_fast_prepare(
         or not quantized
         or not state.valid_topk_ids
         or state.ep_size < 2
-        or not _is_arch22_ascendc_active(mega_moe_fn)
     ):
         return False
     ids, weights = state.topk_ids, state.topk_weights
@@ -458,11 +476,16 @@ def _prepare_inputs_fast(
     else:
         mask_rows = rows
 
-    mask = (
-        None
-        if num_token_non_padded is None
-        else _get_active_mask(mask_rows, num_token_non_padded)
-    )
+    if num_token_non_padded is not None:
+        mask = _get_active_mask(mask_rows, num_token_non_padded)
+    else:
+        skey = (x.device, rows, mask_rows)
+        mask = _STATIC_ACTIVE_MASKS.get(skey)
+        if mask is None:
+            mask = torch.zeros((mask_rows,), dtype=torch.int8, device=x.device)
+            if rows > 0:
+                mask[:rows] = 1
+            _STATIC_ACTIVE_MASKS[skey] = mask
     return x.contiguous(), ids, weights, mask
 
 
