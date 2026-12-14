@@ -688,9 +688,16 @@ def _prepare_inputs_fast(
     if not _supports_compact_index_rows(state, num_experts, topk, int4) and (
         rows < state.buffer_capacity
     ):
-        fused_all = _pad_moe_inputs_triton(
-            x, state.topk_ids, state.topk_weights, state.buffer_capacity
-        )
+        if rows == 0:
+            cap = state.buffer_capacity
+            x = torch.zeros((cap, x.shape[1]), dtype=x.dtype, device=x.device)
+            ids = _dummy_ids(topk, x.device).expand(cap, topk).contiguous()
+            weights = torch.zeros((cap, topk), dtype=torch.float32, device=x.device)
+            fused_all = (x, ids, weights)
+        else:
+            fused_all = _pad_moe_inputs_triton(
+                x, state.topk_ids, state.topk_weights, state.buffer_capacity
+            )
         if fused_all is not None:
             x, ids, weights = fused_all
         else:
