@@ -1,6 +1,6 @@
 """Paged rescoring of DSV4.1's eight-token candidate blocks on Ascend arch22."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import torch
@@ -11,6 +11,9 @@ _BLOCKS_PER_INDEX_PAGE = A3_INDEX_PAGE_SIZE // A3_CANDIDATE_BLOCK_SIZE
 # LI V2 requires PA pages of at least 16 rows. Duplicate each key within its page.
 _KEY_COPIES = 2
 _PAGED_BLOCK_SIZE = A3_CANDIDATE_BLOCK_SIZE * _KEY_COPIES
+_MIN_PREFIX_TOKENS = 32768
+_MAX_EXTEND_TOKENS = 128
+_MAX_REQUESTS = 3
 
 
 def gather_a3_page_starts(
@@ -36,6 +39,25 @@ class A3CandidatePagePlan(NamedTuple):
     query_offsets: torch.Tensor
     used_key_rows: torch.Tensor
     launch_key_rows: torch.Tensor
+    request_ids: torch.Tensor
+    visible_kv_lengths: torch.Tensor
+
+
+def is_short_a3_extend(
+    prefix_lengths: Sequence[int] | None,
+    extend_lengths: Sequence[int] | None,
+    rows: int,
+) -> bool:
+    """Check host-side geometry for the measured long-prefix, short-tail range."""
+    return bool(
+        prefix_lengths
+        and extend_lengths
+        and 1 <= len(extend_lengths) <= _MAX_REQUESTS
+        and len(prefix_lengths) == len(extend_lengths)
+        and min(prefix_lengths) >= _MIN_PREFIX_TOKENS
+        and all(0 < n <= _MAX_EXTEND_TOKENS for n in extend_lengths)
+        and sum(extend_lengths) == rows
+    )
 
 
 def build_a3_candidate_page_plan(
@@ -109,6 +131,8 @@ def build_a3_candidate_page_plan(
         # Give a fully masked row a legal dummy page to read. It is removed
         # from the result by used_key_rows.
         used_key_rows.clamp_min(1),
+        owner,
+        visible,
     )
 
 
@@ -135,7 +159,8 @@ def score_a3_candidate_pages(
     weights: torch.Tensor,
     plan: A3CandidatePagePlan,
     topk: int,
-) -> torch.Tensor:
+    return_scores: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Score the compacted pages and map Top-K back to logical token IDs."""
     # Expand the singleton KV head so each key is adjacent to its copy.
     # Materialize once in paged layout instead of repeating along the token axis.
@@ -179,4 +204,59 @@ def score_a3_candidate_pages(
     # All rejected slots scatter into the last column, which is discarded.
     result = selected.new_full((rows, topk + 1), -1)
     result.scatter_(1, destinations, logical)
-    return result[:, :topk].contiguous()
+    result = result[:, :topk].contiguous()
+    if return_scores:
+        result_scores = scores.squeeze(1).gather(1, order)
+        result_scores = result_scores.masked_fill(~keep, -torch.inf)
+        return result, result_scores[:, :topk].contiguous()
+    return result
+
+
+def score_a3_hot_extend(
+    paged_indexer: Callable,
+    sparse_indexer: Callable,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    candidate_blocks: torch.Tensor,
+    plan: A3CandidatePagePlan,
+    topk: int,
+    sparse_kwargs: dict,
+) -> torch.Tensor:
+    """Rescore an eager short tail, using sparse rescoring for ambiguous rows."""
+    # The extra distinct key exposes ties across the inclusion boundary.
+    tokens, scores = score_a3_candidate_pages(
+        paged_indexer, q, k, weights, plan, topk + 1, return_scores=True
+    )
+    ambiguous = (
+        (tokens[:, -1] < 0)
+        | (~scores.isfinite().all(dim=1))
+        | (scores[:, :-1] <= scores[:, 1:]).any(dim=1)
+    )
+    rows = ambiguous.nonzero().flatten()
+    count = rows.numel()
+    if count > q.shape[0] // 4:
+        indices, _ = sparse_indexer(
+            q, k, weights, topk, candidate_blocks, **sparse_kwargs
+        )
+        return indices.view(q.shape[0], topk)
+    result = tokens[:, :topk].contiguous()
+    if count:
+        owners = plan.request_ids.index_select(0, rows)
+        indices, _ = sparse_indexer(
+            q.index_select(0, rows),
+            k,
+            weights.index_select(0, rows),
+            topk,
+            candidate_blocks.index_select(0, rows),
+            **{
+                **sparse_kwargs,
+                "cu_seqlens_q": torch.arange(
+                    count + 1, device=q.device, dtype=torch.int32
+                ),
+                "seqused_k": plan.visible_kv_lengths.index_select(0, rows),
+                "block_table": sparse_kwargs["block_table"].index_select(0, owners),
+            },
+        )
+        result.index_copy_(0, rows, indices.view(count, topk))
+    return result

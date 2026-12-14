@@ -35,7 +35,9 @@ from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
     A3_INDEX_PAGE_SIZE,
     build_a3_candidate_page_plan,
     gather_a3_page_starts,
+    is_short_a3_extend,
     score_a3_candidate_pages,
+    score_a3_hot_extend,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
@@ -1864,7 +1866,9 @@ class LowRatioCompressAscendBackendMixin:
 
     def _dsv41_use_candidate_pages(self, forward_batch, rows):
         if not (
-            self._dsv41_a3_paged_indexer or self._dsv41_a3_paged_verify_indexer
+            self._dsv41_a3_paged_indexer
+            or self._dsv41_a3_paged_verify_indexer
+            or self._dsv41_a3_paged_extend_indexer
         ) or not rows:
             return False
         if getattr(self.forward_metadata, "dsv41_cp_kv_lens", None) is not None:
@@ -1959,6 +1963,29 @@ class LowRatioCompressAscendBackendMixin:
                     )
                     fm.dsv41_a3_candidate_page_plan = plan
                 if plan is not None:
+                    if (
+                        self._dsv41_a3_paged_extend_indexer
+                        and is_short_a3_extend(
+                            forward_batch.extend_prefix_lens_cpu,
+                            forward_batch.extend_seq_lens_cpu,
+                            t,
+                        )
+                        and not torch.npu.is_current_stream_capturing()
+                    ):
+                        return score_a3_hot_extend(
+                            ops.indexer,
+                            ops.sparse_indexer,
+                            q_packed,
+                            k,
+                            w,
+                            candidate_indices,
+                            plan,
+                            self._dsv4_index_topk,
+                            {
+                                **kwargs,
+                                "candidate_block_size": indexer.candidate_block_size,
+                            },
+                        )
                     return score_a3_candidate_pages(
                         ops.indexer, q_packed, k, w, plan, self._dsv4_index_topk
                     )
