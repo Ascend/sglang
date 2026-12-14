@@ -4011,11 +4011,18 @@ class DeepseekV4Model(nn.Module):
         )
         # One shared stream for all layers; every sublayer joins it before
         # reusing its residual.
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch22 as _is_a3_mhc
+
         self.hc_stats_stream = (
             device_module.Stream()
-            if _is_cuda
-            and (get_platform().is_blackwell or get_platform().is_sm90)
-            and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+            if (
+                (
+                    _is_cuda
+                    and (get_platform().is_blackwell or get_platform().is_sm90)
+                    and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+                )
+                or (_is_npu and _is_a3_mhc() and envs.SGLANG_NPU_USE_MULTI_STREAM.get())
+            )
             and config.hc_pre_from_prev_sublayer
             else None
         )

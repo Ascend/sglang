@@ -42,7 +42,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
@@ -519,18 +519,107 @@ def run_deferred_attn_stats_fork() -> None:
         _deferred_attn_fork = None
 
 
+
+
+try:
+    import triton as _triton_mhc
+    import triton.language as _tl_mhc
+
+    @_triton_mhc.jit
+    def _npu_mhc_combine_norm_kernel(
+        res_ptr,
+        pre_ptr,
+        norm_w_ptr,
+        out_ynorm_ptr,
+        T,
+        eps: _tl_mhc.constexpr,
+        H: _tl_mhc.constexpr,
+    ):
+        pid = _tl_mhc.program_id(0)
+        grid = _tl_mhc.num_programs(0)
+        t = pid
+        c0 = _tl_mhc.arange(0, 4096)
+        c1 = 4096 + _tl_mhc.arange(0, 1024)
+        w0 = _tl_mhc.load(norm_w_ptr + c0).to(_tl_mhc.float32)
+        w1 = _tl_mhc.load(norm_w_ptr + c1).to(_tl_mhc.float32)
+        while t < T:
+            pr0 = _tl_mhc.load(pre_ptr + t * 4 + 0)
+            pr1 = _tl_mhc.load(pre_ptr + t * 4 + 1)
+            pr2 = _tl_mhc.load(pre_ptr + t * 4 + 2)
+            pr3 = _tl_mhc.load(pre_ptr + t * 4 + 3)
+            rb = res_ptr + t.to(_tl_mhc.int64) * (4 * H)
+            oyb = out_ynorm_ptr + t.to(_tl_mhc.int64) * H
+
+            r0a = _tl_mhc.load(rb + c0).to(_tl_mhc.float32)
+            r1a = _tl_mhc.load(rb + H + c0).to(_tl_mhc.float32)
+            r2a = _tl_mhc.load(rb + 2 * H + c0).to(_tl_mhc.float32)
+            r3a = _tl_mhc.load(rb + 3 * H + c0).to(_tl_mhc.float32)
+            y0 = (pr0 * r0a + pr1 * r1a + pr2 * r2a + pr3 * r3a).to(_tl_mhc.bfloat16).to(_tl_mhc.float32)
+            sq_y = _tl_mhc.sum(y0 * y0, axis=0)
+
+            r0b = _tl_mhc.load(rb + c1).to(_tl_mhc.float32)
+            r1b = _tl_mhc.load(rb + H + c1).to(_tl_mhc.float32)
+            r2b = _tl_mhc.load(rb + 2 * H + c1).to(_tl_mhc.float32)
+            r3b = _tl_mhc.load(rb + 3 * H + c1).to(_tl_mhc.float32)
+            y1 = (pr0 * r0b + pr1 * r1b + pr2 * r2b + pr3 * r3b).to(_tl_mhc.bfloat16).to(_tl_mhc.float32)
+            sq_y += _tl_mhc.sum(y1 * y1, axis=0)
+
+            inv_y = _tl_mhc.rsqrt(sq_y * (1.0 / H) + eps)
+            _tl_mhc.store(oyb + c0, (y0 * inv_y * w0).to(_tl_mhc.bfloat16))
+            _tl_mhc.store(oyb + c1, (y1 * inv_y * w1).to(_tl_mhc.bfloat16))
+            t += grid
+
+    _HAS_NPU_TRITON_MHC_COMBINE_NORM = True
+except Exception:
+    _HAS_NPU_TRITON_MHC_COMBINE_NORM = False
+
+
+def _can_npu_side_stream_mhc(
+    hc: "HcSubLayer",
+    x: torch.Tensor,
+    apply_pre: Optional[torch.Tensor],
+    stats_stream,
+) -> bool:
+    if (
+        not _HAS_NPU_TRITON_MHC_COMBINE_NORM
+        or stats_stream is None
+        or apply_pre is None
+        or not is_npu_arch22()
+    ):
+        return False
+    cfg = hc.cfg
+    norm = hc.norm
+    return (
+        x.is_npu
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and apply_pre.is_npu
+        and apply_pre.dtype == torch.float32
+        and apply_pre.is_contiguous()
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and 0 < x.shape[0] <= 512
+        and norm.weight.dtype == torch.bfloat16
+        and norm.weight.is_contiguous()
+        and not norm.cast_x_before_out_mul
+        and norm.variance_size_override is None
+    )
+
+
 def fork_stats_stream(stats_stream: Optional[torch.cuda.Stream]) -> None:
     """Let the side stream pick up from here; reads call it right before the
     combine, except MegaAttention attention reads, which defer it to the core
     (``defer_attn_stats_fork``)."""
     if stats_stream is not None:
-        stats_stream.wait_stream(torch.cuda.current_stream())
+        cur = torch.npu.current_stream() if _is_npu else torch.cuda.current_stream()
+        stats_stream.wait_stream(cur)
 
 
 def combine(
     hc: HcSubLayer,
     state: HcState,
     quantized: Optional[list] = None,
+    stats_stream: Optional[torch.cuda.Stream] = None,
 ) -> torch.Tensor:
     """The sublayer's input: ``norm(sum_k pre[k] * R[k])``, short-circuited by
     whatever the previous post left in ``state.input``."""
@@ -541,7 +630,7 @@ def combine(
         return shortcut.rows
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
-    return _combine(hc, state, quantized)
+    return _combine(hc, state, quantized, stats_stream=stats_stream)
 
 
 def _npu_combine_premix(
@@ -549,6 +638,7 @@ def _npu_combine_premix(
     state: HcState,
     x: torch.Tensor,
     apply_pre: Optional[torch.Tensor],
+    stats_stream: Optional[torch.cuda.Stream] = None,
 ) -> torch.Tensor:
     """Fold the previous pre-mix and cache the current triplet in one NPU call."""
     cfg = hc.cfg
@@ -561,12 +651,47 @@ def _npu_combine_premix(
             x.new_empty((0, cfg.mult, cfg.mult), dtype=torch.float32),
         )
         return hc.norm(x[:, 0, :])
+    from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
+
+    if _can_npu_side_stream_mhc(hc, x, apply_pre, stats_stream):
+        main_stream = torch.npu.current_stream()
+        x.record_stream(stats_stream)
+        apply_pre.record_stream(stats_stream)
+        with torch.npu.stream(stats_stream):
+            _, post_mix, comb, pre = mhc_pre_dpskv4(
+                x,
+                hc.fn,
+                hc.scale,
+                hc.base,
+                cfg.mult,
+                cfg.sinkhorn_iters,
+                cfg.eps,
+                cfg.rms_eps,
+                pre_mix=apply_pre,
+                return_pre=True,
+            )
+        pre.record_stream(main_stream)
+        post_mix.record_stream(main_stream)
+        comb.record_stream(main_stream)
+        state.stats = (pre, post_mix, comb)
+        t_rows = x.shape[0]
+        y_norm = torch.empty((t_rows, cfg.hidden), dtype=x.dtype, device=x.device)
+        _npu_mhc_combine_norm_kernel[(min(t_rows, 40),)](
+            x,
+            apply_pre,
+            hc.norm.weight,
+            y_norm,
+            t_rows,
+            eps=hc.norm.variance_epsilon,
+            H=5120,
+        )
+        return y_norm
+
     if apply_pre is None:
         # The first sublayer has no previous pre-mix to fold; seed the identity
         # one-hot (stream 0 on its own).
         apply_pre = x.new_zeros((x.shape[0], cfg.mult), dtype=torch.float32)
         apply_pre[:, 0] = 1.0
-    from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 
     y, post_mix, comb, pre = mhc_pre_dpskv4(
         x,
@@ -588,12 +713,13 @@ def _combine(
     hc: HcSubLayer,
     state: HcState,
     quantized: Optional[list],
+    stats_stream: Optional[torch.cuda.Stream] = None,
 ) -> torch.Tensor:
     """The combine computed from the residual's rows."""
     cfg, norm = hc.cfg, hc.norm
     x, apply_pre = state.residual, state.pre
     if _is_npu and cfg.pre_from_prev:
-        return _npu_combine_premix(hc, state, x, apply_pre)
+        return _npu_combine_premix(hc, state, x, apply_pre, stats_stream=stats_stream)
     from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
     quantize = quantized is not None
@@ -772,10 +898,13 @@ def _compute_triplet(
     the post reads it."""
     run_deferred_attn_stats_fork()
     if precomputed is not None:
+        if _is_npu and stats_stream is not None:
+            torch.npu.current_stream().wait_stream(stats_stream)
         return precomputed
     coefficients = mix_stats(hc, residual, stats_stream)
     if stats_stream is not None:
-        torch.cuda.current_stream().wait_stream(stats_stream)
+        cur = torch.npu.current_stream() if _is_npu else torch.cuda.current_stream()
+        cur.wait_stream(stats_stream)
     return coefficients
 
 
