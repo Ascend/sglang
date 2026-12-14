@@ -109,13 +109,82 @@ class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
         )
 
 
+try:
+    import triton as _triton
+    import triton.language as _tl
+
+    @_triton.jit
+    def _scatter_dsv41_bf16_rows_kernel(
+        buf_ptr,
+        loc_ptr,
+        src_ptr,
+        num_rows,
+        src_row_stride,
+        D: _tl.constexpr,
+        BLOCK_D: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0)
+        num_progs = _tl.num_programs(0)
+        offs = _tl.arange(0, BLOCK_D)
+        dmask = offs < D
+        zero_vec = _tl.zeros((BLOCK_D,), dtype=_tl.bfloat16)
+        for row in range(pid, num_rows, num_progs):
+            slot = _tl.load(loc_ptr + row).to(_tl.int64)
+            if slot > 0:
+                vals = _tl.load(
+                    src_ptr + row * src_row_stride + offs,
+                    mask=dmask,
+                    other=0.0,
+                )
+                _tl.store(buf_ptr + slot * D + offs, vals, mask=dmask)
+            else:
+                _tl.store(buf_ptr + offs, zero_vec, mask=dmask)
+
+    _HAS_TRITON_DSV41_SCATTER = True
+except Exception:
+    _HAS_TRITON_DSV41_SCATTER = False
+
+
 def _write_dsv41_bf16_rows(buf, loc, cache):
     """Fixed-shape A3 scatter; page zero is reserved for padding, never live KV."""
-    rows = buf.view(-1, 1, buf.shape[-1])
-    slots = loc.reshape(-1).long()
-    values = cache.reshape(-1, 1, buf.shape[-1]).to(rows.dtype)
-    if values.shape[0] != slots.shape[0]:
+    dim = buf.shape[-1]
+    rows = buf.view(-1, 1, dim)
+    slots_raw = loc.reshape(-1)
+    num_rows = slots_raw.shape[0]
+    if cache.numel() != num_rows * dim:
         raise ValueError("DeepSeek-V4.1 cache write requires one slot per token")
+    if num_rows == 0:
+        return
+    if (
+        _HAS_TRITON_DSV41_SCATTER
+        and rows.is_npu
+        and rows.dtype == torch.bfloat16
+        and rows.is_contiguous()
+        and slots_raw.is_npu
+        and slots_raw.is_contiguous()
+        and slots_raw.dtype in (torch.int32, torch.int64)
+        and cache.is_npu
+        and 0 < dim <= 1024
+    ):
+        values_2d = cache.reshape(num_rows, dim)
+        if values_2d.dtype != torch.bfloat16:
+            values_2d = values_2d.to(torch.bfloat16)
+        if values_2d.stride(1) != 1:
+            values_2d = values_2d.contiguous()
+        block_d = _triton.next_power_of_2(dim)
+        grid = (min(num_rows, 40),)
+        _scatter_dsv41_bf16_rows_kernel[grid](
+            rows,
+            slots_raw,
+            values_2d,
+            num_rows,
+            values_2d.stride(0),
+            D=dim,
+            BLOCK_D=block_d,
+        )
+        return
+    slots = slots_raw.long()
+    values = cache.reshape(-1, 1, dim).to(rows.dtype)
     # Keep replay shapes fixed. Duplicate padding writers all store zero.
     valid = slots > 0
     values = torch.where(valid[:, None, None], values, 0)

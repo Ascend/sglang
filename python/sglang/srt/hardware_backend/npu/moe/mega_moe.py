@@ -539,9 +539,105 @@ try:
         _tl.store(out_ids_ptr + r[:, None] * topk + k[None, :], out_id, mask=mask2d)
         _tl.store(out_w_ptr + r[:, None] * topk + k[None, :], out_w, mask=mask2d)
 
+    @_triton.jit
+    def _pad_moe_inputs_kernel(
+        in_x_ptr,
+        out_x_ptr,
+        in_ids_ptr,
+        in_w_ptr,
+        out_ids_ptr,
+        out_w_ptr,
+        rows,
+        cap,
+        H: _tl.constexpr,
+        topk: _tl.constexpr,
+        in_x_stride,
+        in_ids_stride,
+        in_w_stride,
+        BLOCK_H: _tl.constexpr,
+        BLOCK_K: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0)
+        num_progs = _tl.num_programs(0)
+        k = _tl.arange(0, BLOCK_K)
+        kmask = k < topk
+        h_offs = _tl.arange(0, BLOCK_H)
+        zero_h = _tl.zeros((BLOCK_H,), dtype=_tl.bfloat16)
+        zero_k = _tl.zeros((BLOCK_K,), dtype=_tl.float32)
+        for r in range(pid, cap, num_progs):
+            if r < rows:
+                in_id = _tl.load(in_ids_ptr + r * in_ids_stride + k, mask=kmask, other=0)
+                in_w = _tl.load(in_w_ptr + r * in_w_stride + k, mask=kmask, other=0.0)
+                _tl.store(out_ids_ptr + r * topk + k, in_id.to(_tl.int32), mask=kmask)
+                _tl.store(out_w_ptr + r * topk + k, in_w.to(_tl.float32), mask=kmask)
+                for c in range(0, H, BLOCK_H):
+                    cols = c + h_offs
+                    cmask = cols < H
+                    xv = _tl.load(
+                        in_x_ptr + r * in_x_stride + cols,
+                        mask=cmask,
+                        other=0.0,
+                    )
+                    _tl.store(out_x_ptr + r * H + cols, xv, mask=cmask)
+            else:
+                _tl.store(out_ids_ptr + r * topk + k, k.to(_tl.int32), mask=kmask)
+                _tl.store(out_w_ptr + r * topk + k, zero_k, mask=kmask)
+                for c in range(0, H, BLOCK_H):
+                    cols = c + h_offs
+                    cmask = cols < H
+                    _tl.store(out_x_ptr + r * H + cols, zero_h, mask=cmask)
+
     _HAS_TRITON_PAD_ROUTING = True
 except Exception:
     _HAS_TRITON_PAD_ROUTING = False
+
+
+def _pad_moe_inputs_triton(
+    x: torch.Tensor,
+    in_ids: torch.Tensor,
+    in_weights: torch.Tensor,
+    cap: int,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    if (
+        not _HAS_TRITON_PAD_ROUTING
+        or not x.is_npu
+        or x.dtype != torch.bfloat16
+        or x.ndim != 2
+        or x.stride(1) != 1
+        or not in_ids.is_npu
+        or not in_weights.is_npu
+        or in_ids.stride(1) != 1
+        or in_weights.stride(1) != 1
+    ):
+        return None
+    rows, hidden = x.shape
+    topk = in_ids.shape[1]
+    if topk <= 0 or topk > 16 or rows <= 0 or rows >= cap or hidden <= 0:
+        return None
+    out_x = torch.empty((cap, hidden), dtype=x.dtype, device=x.device)
+    out_ids = torch.empty((cap, topk), dtype=torch.int32, device=in_ids.device)
+    out_w = torch.empty((cap, topk), dtype=torch.float32, device=in_weights.device)
+    block_h = min(2048, _triton.next_power_of_2(hidden))
+    block_k = _triton.next_power_of_2(topk)
+    grid = (min(cap, 40),)
+    _pad_moe_inputs_kernel[grid](
+        x,
+        out_x,
+        in_ids,
+        in_weights,
+        out_ids,
+        out_w,
+        rows,
+        cap,
+        H=hidden,
+        topk=topk,
+        in_x_stride=x.stride(0),
+        in_ids_stride=in_ids.stride(0),
+        in_w_stride=in_weights.stride(0),
+        BLOCK_H=block_h,
+        BLOCK_K=block_k,
+    )
+    return out_x, out_ids, out_w
 
 
 def _pad_moe_routing_triton(
@@ -592,18 +688,26 @@ def _prepare_inputs_fast(
     if not _supports_compact_index_rows(state, num_experts, topk, int4) and (
         rows < state.buffer_capacity
     ):
-        pad = state.buffer_capacity - rows
-        x = F.pad(x, (0, 0, 0, pad))
-        fused = _pad_moe_routing_triton(
-            state.topk_ids, state.topk_weights, state.buffer_capacity
+        fused_all = _pad_moe_inputs_triton(
+            x, state.topk_ids, state.topk_weights, state.buffer_capacity
         )
-        if fused is not None:
-            ids, weights = fused
+        if fused_all is not None:
+            x, ids, weights = fused_all
         else:
-            ids = state.topk_ids.to(torch.int32).contiguous()
-            weights = state.topk_weights.float().contiguous()
-            ids = torch.cat((ids, _dummy_ids(topk, ids.device).expand(pad, topk)), dim=0)
-            weights = F.pad(weights, (0, 0, 0, pad))
+            pad = state.buffer_capacity - rows
+            x = F.pad(x, (0, 0, 0, pad))
+            fused = _pad_moe_routing_triton(
+                state.topk_ids, state.topk_weights, state.buffer_capacity
+            )
+            if fused is not None:
+                ids, weights = fused
+            else:
+                ids = state.topk_ids.to(torch.int32).contiguous()
+                weights = state.topk_weights.float().contiguous()
+                ids = torch.cat(
+                    (ids, _dummy_ids(topk, ids.device).expand(pad, topk)), dim=0
+                )
+                weights = F.pad(weights, (0, 0, 0, pad))
         mask_rows = state.buffer_capacity
     else:
         ids = state.topk_ids.to(torch.int32).contiguous()
