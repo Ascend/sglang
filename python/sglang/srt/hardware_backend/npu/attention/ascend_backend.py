@@ -468,7 +468,6 @@ class AscendAttnBackend(AttentionBackend):
                 self.sparse_kv_manager,
             )
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
-        self.fia_uses_compressed_swa_mask = self.use_fia and is_npu_arch35()
         self.use_fias_v2_bsnd = (
             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
             and model_runner.spec_algorithm.is_dspark()
@@ -523,6 +522,9 @@ class AscendAttnBackend(AttentionBackend):
                 model_runner.token_to_kv_pool.full_to_swa_index_mapping
             )
             self.sliding_window_size = model_runner.sliding_window_size
+            self.configured_sliding_window_size = (
+                model_runner.model_config.sliding_window_size
+            )
         self.use_sliding_window_kv_pool = (
             isinstance(self.token_to_kv_pool, SWAKVPool)
             and self.token_to_kv_pool.swa_layer_nums > 0
@@ -4483,16 +4485,15 @@ class AscendAttnBackend(AttentionBackend):
 
                     mask = self.fia_mask
                     pre_tokens = layer.sliding_window_size
-                    if sinks is None and self.fia_uses_compressed_swa_mask:
-                        # Band-mode pre_tokens counts keys before the query token.
-                        pre_tokens = layer.sliding_window_token_count - 1
-                    elif sinks is None:
-                        max_model_len = block_tables.shape[-1] * block_size
-                        mask = self.ascend_attn_mask_builder.get_swa_mask(
-                            self.forward_metadata.seq_lens,
-                            max_model_len,
-                            layer.sliding_window_size,
+                    if sinks is None:
+                        # A model window getter may already exclude the query token.
+                        normalized = (
+                            pre_tokens == self.sliding_window_size
+                            and self.configured_sliding_window_size is not None
+                            and pre_tokens + 1 == self.configured_sliding_window_size
                         )
+                        if not normalized:
+                            pre_tokens -= 1
 
                     attn_out, _ = torch_npu.npu_fused_infer_attention_score_v2(
                         q.view(
