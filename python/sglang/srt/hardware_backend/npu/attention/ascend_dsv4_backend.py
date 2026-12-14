@@ -44,6 +44,7 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_row_loc,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
+from sglang.srt.utils import cached_const_arange
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     LateLayerTail,
@@ -3468,13 +3469,17 @@ class DeepseekV4AscendAttnBackend(
                 context_lens = (seq_lens.to(torch.int32) - start).clamp(min=0)
 
         positions = torch.full((bs, width), -1, dtype=torch.int32, device=device)
-        window_col = torch.arange(swa_window, dtype=torch.int32, device=device)
+        window_col = cached_const_arange(
+            swa_window, dtype=torch.int32, device=device
+        )
         window_pos = start.unsqueeze(1) + window_col
         window_valid = window_col.unsqueeze(0) < context_lens.unsqueeze(1)
         positions[:, :swa_window] = torch.where(window_valid, window_pos, -1)
 
-        block_off = torch.arange(block_size, dtype=torch.int32, device=device)
-        block_row = torch.arange(bs, device=device).unsqueeze(1)
+        block_off = cached_const_arange(
+            block_size, dtype=torch.int32, device=device
+        )
+        block_row = cached_const_arange(bs, device=device).unsqueeze(1)
         positions[block_row, context_lens.unsqueeze(1) + block_off] = (
             seq_lens.unsqueeze(1) + block_off
         )
