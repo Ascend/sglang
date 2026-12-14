@@ -227,10 +227,53 @@ def prepare_mega_moe_arch22_weights(
     if packed_int4:
         stacked = stacked.view(torch.int32)
     weight.data = stacked if transposed else stacked.transpose(1, 2)
+    if packed_int4:
+        _refresh_arch22_int4_operands(layer, prefix)
     return True
 
 
+def _refresh_arch22_int4_operands(layer, prefix):
+    """Keep W4A8 scale/bias rows address-stable across graph refits."""
+    _, scales, biases = _make_arch22_expert_args(
+        layer, prefix, True, True, torch.uint64
+    )
+    field = f"_prebuilt_mega_moe_{prefix}_operands"
+    previous = getattr(layer, field, None)
+    if previous is None:
+        setattr(
+            layer,
+            field,
+            (
+                list(torch.stack(scales).unbind(0)),
+                list(torch.stack(biases).unbind(0)),
+            ),
+        )
+        return
+    for old_rows, new_rows in zip(previous, (scales, biases), strict=True):
+        for dest, source in zip(old_rows, new_rows, strict=True):
+            if dest.dtype != source.dtype or dest.shape != source.shape:
+                raise ValueError(
+                    f"A3 {prefix} graph refit changed MegaMoE operand shape or dtype"
+                )
+            dest.copy_(source)
+
+
 def _arch22_expert_args(layer, prefix, int4, quantized, scale_dtype=torch.uint64):
+    if int4 and quantized:
+        prepared = getattr(layer, f"_prebuilt_mega_moe_{prefix}_operands", None)
+        if prepared is not None:
+            return (
+                getattr(layer, f"_mega_moe_{prefix}_weights").experts,
+                *prepared,
+            )
+    return _make_arch22_expert_args(
+        layer, prefix, int4, quantized, scale_dtype=scale_dtype
+    )
+
+
+def _make_arch22_expert_args(
+    layer, prefix, int4, quantized, scale_dtype=torch.uint64
+):
     weights = getattr(layer, f"_mega_moe_{prefix}_weights").experts
     scale = getattr(layer, f"{prefix}_weight_scale", None)
     bias = getattr(layer, f"{prefix}_scale_bias", None)
