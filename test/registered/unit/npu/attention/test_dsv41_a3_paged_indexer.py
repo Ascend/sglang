@@ -7,6 +7,7 @@ import torch
 from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
     build_a3_candidate_page_plan,
     gather_a3_page_starts,
+    is_short_a3_extend,
     score_a3_candidate_pages,
 )
 from sglang.test.ci.ci_register import register_npu_ci
@@ -122,6 +123,17 @@ class TestCandidatePages(unittest.TestCase):
         self.assertEqual(set(result[0, :2].tolist()), {16, 18})
         self.assertEqual(result[0, 2].item(), 0)
         self.assertEqual(result[1].tolist(), [-1, -1, -1])
+
+
+class TestShortHotExtend(unittest.TestCase):
+    def test_selector_matches_only_measured_tail_range(self):
+        self.assertTrue(is_short_a3_extend([65536], [1], 1))
+        self.assertTrue(is_short_a3_extend([32768, 65536, 131072], [64, 32, 1], 97))
+        self.assertFalse(is_short_a3_extend([32767], [1], 1))
+        self.assertFalse(is_short_a3_extend([65536], [129], 129))
+        self.assertFalse(is_short_a3_extend([65536], [0], 0))
+        self.assertFalse(is_short_a3_extend([65536, 65536, 65536, 65536], [1, 1, 1, 1], 4))
+        self.assertFalse(is_short_a3_extend([65536], [4], 5))
 
 
 if __name__ == "__main__":

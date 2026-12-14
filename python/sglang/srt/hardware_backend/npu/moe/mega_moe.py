@@ -24,6 +24,7 @@ _BUFFER_NAME = "ascend_ops_mega_moe"
 _MASK_CACHE_ATTR = "_npu_mega_moe_active_masks"
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
+_STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 
 
 class _BufferRegistration(NamedTuple):
@@ -84,6 +85,8 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
         if not backend.get_hccl_comm_name(rank, init_comm=True):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
         _, create_buffer = _mega_moe_ops()
+        if hasattr(torch, "npu"):
+            torch.npu.empty_cache()
         buffer = create_buffer(
             state.group,
             num_max_tokens_per_rank=capacity,
@@ -224,37 +227,96 @@ def prepare_mega_moe_arch22_weights(
     if packed_int4:
         stacked = stacked.view(torch.int32)
     weight.data = stacked if transposed else stacked.transpose(1, 2)
+    if packed_int4:
+        _refresh_arch22_int4_operands(layer, prefix)
     return True
 
 
-def _arch22_expert_args(layer, prefix, int4, quantized):
+def _refresh_arch22_int4_operands(layer, prefix):
+    """Keep W4A8 scale/bias rows address-stable across graph refits."""
+    _, scales, biases = _make_arch22_expert_args(
+        layer, prefix, True, True, torch.uint64
+    )
+    field = f"_prebuilt_mega_moe_{prefix}_operands"
+    previous = getattr(layer, field, None)
+    if previous is None:
+        setattr(
+            layer,
+            field,
+            (
+                list(torch.stack(scales).unbind(0)),
+                list(torch.stack(biases).unbind(0)),
+            ),
+        )
+        return
+    for old_rows, new_rows in zip(previous, (scales, biases), strict=True):
+        for dest, source in zip(old_rows, new_rows, strict=True):
+            if dest.dtype != source.dtype or dest.shape != source.shape:
+                raise ValueError(
+                    f"A3 {prefix} graph refit changed MegaMoE operand shape or dtype"
+                )
+            dest.copy_(source)
+
+
+def _arch22_expert_args(layer, prefix, int4, quantized, scale_dtype=torch.uint64):
+    if int4 and quantized:
+        prepared = getattr(layer, f"_prebuilt_mega_moe_{prefix}_operands", None)
+        if prepared is not None:
+            return (
+                getattr(layer, f"_mega_moe_{prefix}_weights").experts,
+                *prepared,
+            )
+    return _make_arch22_expert_args(
+        layer, prefix, int4, quantized, scale_dtype=scale_dtype
+    )
+
+
+def _make_arch22_expert_args(
+    layer, prefix, int4, quantized, scale_dtype=torch.uint64
+):
     weights = getattr(layer, f"_mega_moe_{prefix}_weights").experts
     scale = getattr(layer, f"{prefix}_weight_scale", None)
     bias = getattr(layer, f"{prefix}_scale_bias", None)
     if bias is None:
         bias = getattr(layer, f"{prefix}_weight_bias", None)
+    cache_attr = f"_mega_moe_{prefix}_prepacked_sb"
+    cache_key = (
+        scale.data_ptr() if scale is not None else 0,
+        bias.data_ptr() if bias is not None else 0,
+        int4,
+        quantized,
+        scale_dtype,
+    )
+    cached = getattr(layer, cache_attr, None)
+    if cached is not None and cached[0] == cache_key:
+        return weights, cached[2], cached[4]
     scales = None
+    scale_buf = None
     if quantized:
         if scale is None:
             raise ValueError(f"Missing {prefix} scales for quantized MegaMoE")
         channels = weights[0].shape[-1] * (8 if int4 else 1)
-        scale = scale.flatten(1).contiguous()
-        if scale.shape[1] != channels:
+        scale_t = scale.flatten(1).contiguous()
+        if scale_t.shape[1] != channels:
             raise ValueError(f"arch22 MegaMoE requires per-channel scales for {prefix}")
-        if scale.dtype not in (torch.int64, torch.uint64):
-            # CANN consumes one UINT64 per scale, with FP32 bits in the low word.
-            scale = scale.float().contiguous().view(torch.int32).to(torch.int64)
-            scale = scale & 0xFFFFFFFF
+        if scale_t.dtype not in (torch.int64, torch.uint64):
+            # CANN consumes one 64-bit word per scale, with FP32 bits in the low word.
+            scale_t = scale_t.float().contiguous().view(torch.int32).to(torch.int64)
+            scale_t = scale_t & 0xFFFFFFFF
         if int4:
-            scale = scale.view(torch.int64) | (1 << 46)
-        scales = list(scale.view(torch.uint64).unbind(0))
+            scale_t = scale_t.view(torch.int64) | (1 << 46)
+        scale_buf = scale_t.view(scale_dtype).contiguous()
+        scales = list(scale_buf.unbind(0))
     if int4 and bias is None:
         raise ValueError(f"arch22 MegaMoE W4A8 requires {prefix} compensation bias")
     if bias is not None and not int4:
         raise ValueError("arch22 MegaMoE supports bias only for W4A8 compensation")
     biases = None
+    bias_buf = None
     if bias is not None:
-        biases = list(bias.float().flatten(1).contiguous().unbind(0))
+        bias_buf = bias.float().flatten(1).contiguous()
+        biases = list(bias_buf.unbind(0))
+    setattr(layer, cache_attr, (cache_key, scale_buf, scales, bias_buf, biases))
     return weights, scales, biases
 
 
@@ -360,7 +422,6 @@ def _can_fast_prepare(
         or not quantized
         or not state.valid_topk_ids
         or state.ep_size < 2
-        or not _is_arch22_ascendc_active(mega_moe_fn)
     ):
         return False
     ids, weights = state.topk_ids, state.topk_weights
@@ -458,11 +519,16 @@ def _prepare_inputs_fast(
     else:
         mask_rows = rows
 
-    mask = (
-        None
-        if num_token_non_padded is None
-        else _get_active_mask(mask_rows, num_token_non_padded)
-    )
+    if num_token_non_padded is not None:
+        mask = _get_active_mask(mask_rows, num_token_non_padded)
+    else:
+        skey = (x.device, rows, mask_rows)
+        mask = _STATIC_ACTIVE_MASKS.get(skey)
+        if mask is None:
+            mask = torch.zeros((mask_rows,), dtype=torch.int8, device=x.device)
+            if rows > 0:
+                mask[:rows] = 1
+            _STATIC_ACTIVE_MASKS[skey] = mask
     return x.contiguous(), ids, weights, mask
 
 
@@ -505,8 +571,15 @@ def run_mega_moe(
         quantized = not isinstance(kernel, NPUUnquantMoEMethod)
         int4 = isinstance(kernel, NPUW4A8Int8MoEMethod)
         quant_mode, quant_dtype = (2, torch.int8) if quantized else (0, None)
-        w13, s13, b13 = _arch22_expert_args(layer, "w13", int4, quantized)
-        w2, s2, b2 = _arch22_expert_args(layer, "w2", int4, quantized)
+        scale_dtype = (
+            torch.int64 if _is_arch22_ascendc_active(mega_moe) else torch.uint64
+        )
+        w13, s13, b13 = _arch22_expert_args(
+            layer, "w13", int4, quantized, scale_dtype=scale_dtype
+        )
+        w2, s2, b2 = _arch22_expert_args(
+            layer, "w2", int4, quantized, scale_dtype=scale_dtype
+        )
     else:
         raise NotImplementedError(
             f"ascend_ops fused_op does not support {type(kernel).__name__} "

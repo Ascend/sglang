@@ -2084,6 +2084,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
         ):
             return
+        # NPU: one _foreach_copy_ launch instead of two aten::copy_ (the Triton
+        # small_copy above is CUDA-only). Both destinations are contiguous
+        # static replay buffers; the sources are the step's tensors.
+        if prefilled is None and torch.device(self.device).type == "npu":
+            torch._foreach_copy_(
+                [
+                    self.buffers.input_ids[: self.raw_num_token],
+                    self.buffers.positions[: self.raw_num_token],
+                ],
+                [forward_batch.input_ids, forward_batch.positions],
+            )
+            return
         if prefilled is None or forward_batch.input_ids is not prefilled[0]:
             self.buffers.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
         if prefilled is None or forward_batch.positions is not prefilled[1]:
@@ -2112,8 +2124,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _glues_target_verify_metadata(self) -> bool:
         """Whether this DSpark target verify runner's metadata prep runs through the
         glue graph: switched on, and its backend declares the prep host-free."""
+        glue_switch = envs.SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE
+        glue_enabled = glue_switch.get()
         if (
-            not envs.SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.get()
+            not glue_enabled
+            and not glue_switch.is_set()
+            and torch.device(self.device).type == "npu"
+        ):
+            # NPU A5 DSV4.1 replay prep is host-free (see
+            # DeepseekV4AscendAttnBackend.glue_target_verify_metadata), so it
+            # can be captured without the NVIDIA-only mega-runtime switch.
+            # An explicit =0 still disables it.
+            glue_enabled = True
+        if (
+            not glue_enabled
             or self.model_runner.is_draft_worker
             or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
             or not self.model_runner.spec_algorithm.is_dspark()

@@ -733,6 +733,9 @@ class Envs:
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
+    # Opt-in batching for bursts of long prompts with shared prefixes.
+    SGL_IDLE_COALESCE_MS = EnvInt(0)
+    SGL_CHARGE_SHORT_CACHE_HITS = EnvBool(False)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
 
@@ -1369,6 +1372,10 @@ class Envs:
     SGLANG_NPU_MEGA_MOE_FAST_PREP = EnvBool(False)
     # Opt in to paged C1 rescoring for arch22 verification and hot extends.
     SGLANG_NPU_DSV41_PAGED_INDEXER = EnvBool(False)
+    # DSV4.1 A3 page8 and paged extend/verify indexer switches.
+    SGLANG_OPT_DSV41_A3_PAGE8_INDEXER = EnvBool(False)
+    SGLANG_OPT_DSV41_A3_PAGED_VERIFY_INDEXER = EnvBool(False)
+    SGLANG_OPT_DSV41_A3_PAGED_EXTEND_INDEXER = EnvBool(False)
 
     # ===================================================================
     # MUSA
@@ -2277,6 +2284,8 @@ class Envs:
     SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Draft-only BF16 transpose BMM on NPU (A3 & A5).
+    SGLANG_NPU_DSPARK_BF16_WO_A = EnvBool(False)
     # DSpark static verify: build the target verify metadata on a side stream beside the
     # draft graph (needs the glue switch above).
     SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(

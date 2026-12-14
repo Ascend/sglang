@@ -616,6 +616,25 @@ def _apply_wo_a_bf16_matmul(
                 "falling back to einsum for the rest of this process: %s",
                 err,
             )
+    if (
+        fast_path
+        and _is_npu
+        and (is_target_verify or is_decode)
+        and o.shape[0] > 0
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        and wo_a.is_contiguous()
+    ):
+        if o.is_contiguous():
+            import torch_npu
+
+            return torch_npu.npu_transpose_batchmatmul(
+                o,
+                wo_a,
+                perm_x1=(1, 0, 2),
+                perm_x2=(0, 2, 1),
+                perm_y=(1, 0, 2),
+            )
+        return torch.bmm(o.transpose(0, 1), wo_a.transpose(1, 2)).transpose(0, 1)
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 
@@ -5544,6 +5563,29 @@ class DeepseekV4ForCausalLM(
                 module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
+
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+            if is_npu_arch22():
+                import torch_npu
+
+                embed = getattr(getattr(self, "model", None), "embed_tokens", None)
+                torch_npu.npu.config.allow_internal_format = True
+                for name, module in self.named_modules():
+                    if not (name.endswith(".wo_b") or name == "lm_head"):
+                        continue
+                    if module is embed:
+                        continue
+                    w = getattr(module, "weight", None)
+                    if (
+                        isinstance(w, torch.Tensor)
+                        and w.is_npu
+                        and w.dtype == torch.bfloat16
+                        and w.ndim == 2
+                    ):
+                        w.data = torch_npu.npu_format_cast(w.data.contiguous(), 29)
+                torch.npu.empty_cache()
 
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(

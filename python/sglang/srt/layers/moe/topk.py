@@ -1911,7 +1911,7 @@ def _zero_topk_weights_padded_region(
 ):
     if num_token_non_padded is None:
         return
-    if not topk_weights.is_cuda:
+    if not topk_weights.is_cuda and not _is_npu:
         topk_weights.masked_fill_(
             _padded_row_mask(topk_weights, num_token_non_padded)[:, None], 0.0
         )

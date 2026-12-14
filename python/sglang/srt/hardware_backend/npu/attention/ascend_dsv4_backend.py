@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import functools
 import logging
 import math
@@ -9,6 +10,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
+import triton.language as tl
 import torch.nn.functional as F
 import torch_npu
 from sgl_kernel_npu.operators import attention as npu_attention_ops
@@ -32,7 +35,9 @@ from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
     A3_INDEX_PAGE_SIZE,
     build_a3_candidate_page_plan,
     gather_a3_page_starts,
+    is_short_a3_extend,
     score_a3_candidate_pages,
+    score_a3_hot_extend,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
@@ -44,6 +49,7 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_row_loc,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
+from sglang.srt.utils import cached_const_arange
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     LateLayerTail,
@@ -68,6 +74,8 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+
+_PAGE8_ENABLED = os.getenv("SGLANG_OPT_DSV41_A3_PAGE8_INDEXER", "0") == "1"
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -330,6 +338,44 @@ def _build_explicit_state_block_table(
     ).contiguous()
 
 
+@triton.jit
+def _zero_invalid_attention_kernel(
+    output,
+    slots,
+    result,
+    HIDDEN: tl.constexpr,
+    PAGE: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    value = tl.load(output + row * HIDDEN + col)
+    slot = tl.load(slots + row)
+    value = tl.where(slot >= PAGE, value, tl.full((TILE,), 0, tl.bfloat16))
+    tl.store(result + row * HIDDEN + col, value)
+
+
+def _zero_invalid_attention(output, slots, page, tile=8192):
+    if (
+        output.ndim != 3
+        or output.shape[1:] != (64, 512)
+        or not output.is_contiguous()
+        or not slots.is_contiguous()
+        or output.dtype != torch.bfloat16
+        or slots.dtype not in (torch.int32, torch.int64)
+        or output.device.type != "npu"
+        or output.device != slots.device
+        or slots.shape != (output.shape[0],)
+    ):
+        return output.masked_fill(~(slots >= page)[:, None, None], 0)
+    rows = output.shape[0]
+    if rows == 0:
+        return output
+    result = torch.empty_like(output)
+    _zero_invalid_attention_kernel[(rows, 32768 // tile)](
+        output, slots, result, 32768, page, tile
+    )
+    return result
 def _build_cycle_state_block_table(req_pool_indices: torch.Tensor) -> torch.Tensor:
     """C2 takes one cycle-bank ID per request, not an explicit per-token table."""
     if req_pool_indices.ndim != 1:
@@ -1573,6 +1619,8 @@ class LowRatioCompressAscendBackendMixin:
             # A publisher may reuse the same storage for different block IDs.
             if self._dsv41_a3_paged_indexer:
                 fm.dsv41_a3_candidate_page_plan = None
+            if self._dsv41_a3_paged_verify_indexer or _PAGE8_ENABLED:
+                fm.dsv41_a3_page8_plan = None
         elif indexer.uses_candidates:
             topk = self._dsv41_index_qsli_topk(layer, x, q_lora, pos, forward_batch)
         else:
@@ -1817,7 +1865,11 @@ class LowRatioCompressAscendBackendMixin:
         )
 
     def _dsv41_use_candidate_pages(self, forward_batch, rows):
-        if not self._dsv41_a3_paged_indexer or not rows:
+        if not (
+            self._dsv41_a3_paged_indexer
+            or self._dsv41_a3_paged_verify_indexer
+            or self._dsv41_a3_paged_extend_indexer
+        ) or not rows:
             return False
         if getattr(self.forward_metadata, "dsv41_cp_kv_lens", None) is not None:
             return False
@@ -1831,7 +1883,7 @@ class LowRatioCompressAscendBackendMixin:
         return (
             prefix is not None
             and len(prefix) > 0
-            and min(prefix) >= 32768
+            and min(prefix) >= 8192
             and self._dsv41_query_row_count(forward_batch) == rows
         )
 
@@ -1879,6 +1931,27 @@ class LowRatioCompressAscendBackendMixin:
                 and k.dtype == torch.bfloat16
                 and k.is_contiguous()
             ):
+                if _PAGE8_ENABLED:
+                    from sglang.srt.hardware_backend.npu.attention.paged_indexer_page8 import (
+                        score_eight,
+                    )
+                    from sglang.srt.hardware_backend.npu.attention.paged_indexer_page8_plan import (
+                        prepare_pages as prepare_page8,
+                    )
+
+                    cached = getattr(fm, "dsv41_a3_page8_plan", None)
+                    if cached is None or cached[0] is not candidate_indices:
+                        cached = (
+                            candidate_indices,
+                            prepare_page8(
+                                candidate_indices,
+                                kwargs["cu_seqlens_q"],
+                                kwargs["seqused_k"],
+                                kwargs["block_table"],
+                            ),
+                        )
+                        fm.dsv41_a3_page8_plan = cached
+                    return score_eight(q_packed, k, w, cached[1], self._dsv4_index_topk).view(t, -1)
                 plan = fm.dsv41_a3_candidate_page_plan
                 if plan is None or plan.num_key_pages != k.shape[0]:
                     plan = build_a3_candidate_page_plan(
@@ -1890,6 +1963,29 @@ class LowRatioCompressAscendBackendMixin:
                     )
                     fm.dsv41_a3_candidate_page_plan = plan
                 if plan is not None:
+                    if (
+                        self._dsv41_a3_paged_extend_indexer
+                        and is_short_a3_extend(
+                            forward_batch.extend_prefix_lens_cpu,
+                            forward_batch.extend_seq_lens_cpu,
+                            t,
+                        )
+                        and not torch.npu.is_current_stream_capturing()
+                    ):
+                        return score_a3_hot_extend(
+                            ops.indexer,
+                            ops.sparse_indexer,
+                            q_packed,
+                            k,
+                            w,
+                            candidate_indices,
+                            plan,
+                            self._dsv4_index_topk,
+                            {
+                                **kwargs,
+                                "candidate_block_size": indexer.candidate_block_size,
+                            },
+                        )
                     return score_a3_candidate_pages(
                         ops.indexer, q_packed, k, w, plan, self._dsv4_index_topk
                     )
@@ -2420,11 +2516,15 @@ class LowRatioCompressAscendBackendMixin:
             # leaves the result of a zero-length request unspecified.
             live = getattr(fm, "dsv41_cp_live_mask", None)
             if live is None:
-                live = (
-                    forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
-                    >= self.page_size
-                )
-            attn_out = attn_out.masked_fill(~live[:, None, None], 0)
+                slots = forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
+                if forward_batch.forward_mode.is_target_verify():
+                    attn_out = _zero_invalid_attention(attn_out, slots, self.page_size)
+                else:
+                    attn_out = attn_out.masked_fill(
+                        ~(slots >= self.page_size)[:, None, None], 0
+                    )
+            else:
+                attn_out.masked_fill_(~live[:, None, None], 0)
             if attn_out.shape[0] < q.shape[0]:
                 attn_out = F.pad(
                     attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0])
@@ -3111,6 +3211,12 @@ class DeepseekV4AscendAttnBackend(
         self._dsv41_a3_paged_indexer = (
             envs.SGLANG_NPU_DSV41_PAGED_INDEXER.get() and is_npu_arch22()
         )
+        self._dsv41_a3_paged_verify_indexer = (
+            envs.SGLANG_OPT_DSV41_A3_PAGED_VERIFY_INDEXER.get() or _PAGE8_ENABLED
+        )
+        self._dsv41_a3_paged_extend_indexer = (
+            envs.SGLANG_OPT_DSV41_A3_PAGED_EXTEND_INDEXER.get()
+        )
         # A candidate publisher is only useful with a later consumer layer;
         # resolved lazily because a draft worker empties the ratio list below.
         self._dsv41_index_source_layers = tuple(
@@ -3468,13 +3574,17 @@ class DeepseekV4AscendAttnBackend(
                 context_lens = (seq_lens.to(torch.int32) - start).clamp(min=0)
 
         positions = torch.full((bs, width), -1, dtype=torch.int32, device=device)
-        window_col = torch.arange(swa_window, dtype=torch.int32, device=device)
+        window_col = cached_const_arange(
+            swa_window, dtype=torch.int32, device=device
+        )
         window_pos = start.unsqueeze(1) + window_col
         window_valid = window_col.unsqueeze(0) < context_lens.unsqueeze(1)
         positions[:, :swa_window] = torch.where(window_valid, window_pos, -1)
 
-        block_off = torch.arange(block_size, dtype=torch.int32, device=device)
-        block_row = torch.arange(bs, device=device).unsqueeze(1)
+        block_off = cached_const_arange(
+            block_size, dtype=torch.int32, device=device
+        )
+        block_row = cached_const_arange(bs, device=device).unsqueeze(1)
         positions[block_row, context_lens.unsqueeze(1) + block_off] = (
             seq_lens.unsqueeze(1) + block_off
         )
@@ -3778,6 +3888,38 @@ class DeepseekV4AscendAttnBackend(
                 dtype=torch.int32,
                 device=device,
             )
+
+    def glue_target_verify_metadata(self) -> str:
+        # NPU A5 DSV4.1 static verify: host-free replay prep allows
+        # MetadataGlueGraph capture instead of eager per-replay launch.
+        # Arch22 keeps AICPU kernel metadata eager so tiling tracks seq_lens.
+        for bad, why in (
+            (not is_npu_arch35(), "not arch35 (A3 AICPU metadata)"),
+            (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
+            (not self._is_dspark_algorithm, "not DSpark"),
+            (self.needs_cpu_seq_lens, "host sequence lengths"),
+            (get_parallel().attn_cp_size != 1, "context parallelism"),
+            (
+                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC,
+                "ragged verify",
+            ),
+        ):
+            if bad:
+                return why
+        return ""
+
+    def glue_draft_metadata(self) -> str:
+        for bad, why in (
+            (not is_npu_arch35(), "not arch35 (A3 AICPU metadata)"),
+            (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
+            (not self._is_dspark_draft_worker, "not the DSpark draft runner"),
+            (self.needs_cpu_seq_lens, "host sequence lengths"),
+            (self.request_window is not None, "a request window"),
+            (get_parallel().attn_cp_size != 1, "context parallelism"),
+        ):
+            if bad:
+                return why
+        return ""
 
     def init_forward_metadata_out_graph(
         self,
@@ -4288,7 +4430,7 @@ class DeepseekV4AscendAttnBackend(
                 and self._dsv4_is_v41_model
                 and self._is_dspark_algorithm
                 and not self.needs_cpu_seq_lens
-                and is_npu_arch35()
+                and (is_npu_arch22() or is_npu_arch35())
                 and ctx.ragged_layout is None
             ):
                 # Mirrorless replay already has the final int32 lengths on device.
@@ -4625,8 +4767,12 @@ class DeepseekV4AscendAttnBackend(
         if self._draft_swa_ring_size is not None:
             table = self._draft_ring_page_table(
                 req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
-                logical_pages=self._draft_logical_pages(
-                    ctx.live_seq_lens_cpu[: ctx.raw_bs], ctx.tokens_per_bs
+                logical_pages=(
+                    self._draft_logical_pages(
+                        ctx.live_seq_lens_cpu[: ctx.raw_bs], ctx.tokens_per_bs
+                    )
+                    if ctx.live_seq_lens_cpu is not None
+                    else self.graph_metadata["swa_page_table"].shape[1]
                 ),
             )
             self._copy_page_table_into_graph("swa_page_table", table)
@@ -4670,58 +4816,119 @@ class DeepseekV4AscendAttnBackend(
         metadata = self.graph_metadata[metadata_key]
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
-        seq_lens_cpu = (
-            forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
-        )
         forward_mode = forward_batch.forward_mode
         spec_info = forward_batch.spec_info
 
-        if seq_lens_cpu is not None:
-            max_len = seq_lens_cpu[:bs].max().item()
+        # Host-free replay path (NPU DSV4.1): avoids per-replay host max_len
+        # reads and supports MetadataGlueGraph capture on arch35. Copy the full
+        # captured width and zero the tail with a device mask; operators bound
+        # their reads by seq_lens, so extra copied columns are inert once masked.
+        if (
+            not in_capture
+            and (is_npu_arch22() or is_npu_arch35())
+            and getattr(self, "_dsv4_is_v41_model", False)
+            and self._is_dspark_algorithm
+            and not self.needs_cpu_seq_lens
+            and get_parallel().attn_cp_size == 1
+            and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+            and forward_batch.seq_lens is not None
+            and bs > 0
+        ):
+            max_len = forward_batch.seq_lens[:bs].to(torch.int64).max()
             is_dflash_verify = (
                 spec_info is not None
                 and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
             )
             if forward_mode.is_target_verify() and not is_dflash_verify:
-                max_len += self.speculative_num_draft_tokens
+                max_len = max_len + self.speculative_num_draft_tokens
             elif forward_mode.is_decode_or_idle() and spec_info is not None:
-                max_len += self.speculative_step_id + 1
+                max_len = max_len + self.speculative_step_id + 1
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
+            src_cols = min(
+                metadata.block_tables.shape[1] * self.page_size,
+                self.req_to_token.shape[1],
+            )
+            if self._dsv41_a3_paged_indexer:
+                full_page_locs = gather_a3_page_starts(
+                    self.req_to_token, req_pool_indices[:bs], src_cols, self.page_size
+                )
+            else:
+                full_page_locs = self.req_to_token[
+                    req_pool_indices[:bs], 0 : src_cols : self.page_size
+                ]
+            src = full_page_locs // self.page_size
+            width = metadata.block_tables.shape[1]
+            pages = torch.arange(width, device=metadata.block_tables.device)
+            keep = (pages < max_seq_pages).to(metadata.block_tables.dtype)
+            metadata.block_tables[:bs].zero_()
+            metadata.block_tables[:bs, : src.shape[1]].copy_(src)
+            metadata.block_tables[:bs].mul_(keep)
+            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                swa = (
+                    self.full_to_swa_index_mapping[full_page_locs] // self.page_size
+                )
+                swa_width = metadata.block_tables_swa.shape[1]
+                swa_pages = torch.arange(
+                    swa_width, device=metadata.block_tables_swa.device
+                )
+                swa_keep = (swa_pages < max_seq_pages).to(
+                    metadata.block_tables_swa.dtype
+                )
+                metadata.block_tables_swa[:bs].zero_()
+                metadata.block_tables_swa[:bs, : swa.shape[1]].copy_(swa)
+                metadata.block_tables_swa[:bs].mul_(swa_keep)
         else:
-            # Mirrorless: bound by the scheduler's max_seq_len_host hint
-            # (+1 page overlap-lag slack) when available, else the full
-            # captured width.
-            hint = getattr(forward_batch, "max_seq_len_host", None)
-            max_len = (
-                hint + self.page_size
-                if hint
-                else metadata.block_tables.shape[1] * self.page_size
+            seq_lens_cpu = (
+                forward_batch.seq_lens.cpu()
+                if in_capture
+                else forward_batch.seq_lens_cpu
             )
-            max_seq_pages = min(
-                (max_len + self.page_size - 1) // self.page_size,
-                metadata.block_tables.shape[1],
-            )
+            if seq_lens_cpu is not None:
+                max_len = seq_lens_cpu[:bs].max().item()
+                is_dflash_verify = (
+                    spec_info is not None
+                    and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+                )
+                if forward_mode.is_target_verify() and not is_dflash_verify:
+                    max_len += self.speculative_num_draft_tokens
+                elif forward_mode.is_decode_or_idle() and spec_info is not None:
+                    max_len += self.speculative_step_id + 1
+                max_seq_pages = (max_len + self.page_size - 1) // self.page_size
+            else:
+                # Mirrorless: bound by the scheduler's max_seq_len_host hint
+                # (+1 page overlap-lag slack) when available, else the full
+                # captured width.
+                hint = getattr(forward_batch, "max_seq_len_host", None)
+                max_len = (
+                    hint + self.page_size
+                    if hint
+                    else metadata.block_tables.shape[1] * self.page_size
+                )
+                max_seq_pages = min(
+                    (max_len + self.page_size - 1) // self.page_size,
+                    metadata.block_tables.shape[1],
+                )
 
-        if self._dsv41_a3_paged_indexer:
-            full_page_locs = gather_a3_page_starts(
-                self.req_to_token, req_pool_indices[:bs], max_len, self.page_size
-            )
-        else:
-            full_page_locs = self.req_to_token[
-                req_pool_indices[:bs], : max_len : self.page_size
-            ]
+            if self._dsv41_a3_paged_indexer:
+                full_page_locs = gather_a3_page_starts(
+                    self.req_to_token, req_pool_indices[:bs], max_len, self.page_size
+                )
+            else:
+                full_page_locs = self.req_to_token[
+                    req_pool_indices[:bs], : max_len : self.page_size
+                ]
 
-        if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
-            swa_page_table = (
-                self.full_to_swa_index_mapping[full_page_locs] // self.page_size
-            )
-            metadata.block_tables_swa[:bs, :max_seq_pages].copy_(swa_page_table)
-            metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
+            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                swa_page_table = (
+                    self.full_to_swa_index_mapping[full_page_locs] // self.page_size
+                )
+                metadata.block_tables_swa[:bs, :max_seq_pages].copy_(swa_page_table)
+                metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
 
-        metadata.block_tables[:bs, :max_seq_pages].copy_(
-            full_page_locs // self.page_size
-        )
-        metadata.block_tables[:bs, max_seq_pages:].fill_(0)
+            metadata.block_tables[:bs, :max_seq_pages].copy_(
+                full_page_locs // self.page_size
+            )
+            metadata.block_tables[:bs, max_seq_pages:].fill_(0)
 
         self.forward_metadata = metadata
         self.graph_mode = True

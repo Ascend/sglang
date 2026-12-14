@@ -131,6 +131,7 @@ IGNORE_EOS_RESERVE_TOKENS = 1
 # so non-AMD vendors keep the exact legacy scheduler behavior.
 _IS_HIP = is_hip()
 PREFILL_TILE_BUDGET = envs.SGLANG_PREFILL_TILE_BUDGET.get()
+CHARGE_SHORT_CACHE_HITS = envs.SGL_CHARGE_SHORT_CACHE_HITS.get()
 PREFILL_TILE_BUDGET_MODE = envs.SGLANG_PREFILL_TILE_BUDGET_MODE.get().strip().lower()
 if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
     logger.warning(
@@ -1418,8 +1419,17 @@ class PrefillAdder:
         # TODO(lsyin): check this workaround logic, which only ensures the prefill will not out of memory, and may be too conservative
         raw_extend_input_len = extend_input_len
         rounded_extend_input_len = self.ceil_paged_tokens(extend_input_len)
+        # A sub-page cache-hit tail runs only its uncached rows. Keep the
+        # page-rounded KV reservation and the existing chunk boundaries.
+        short_hit = (
+            CHARGE_SHORT_CACHE_HITS
+            and prefix_len > 0
+            and raw_extend_input_len < self.page_size
+        )
         compute_charge = (
-            raw_extend_input_len if self.exact_chunk_fill else rounded_extend_input_len
+            raw_extend_input_len
+            if self.exact_chunk_fill or short_hit
+            else rounded_extend_input_len
         ) + replay_len
         if is_cp_sharded_padded():
             extend_input_len = get_cp_sharded_padded_allocation_tokens(
