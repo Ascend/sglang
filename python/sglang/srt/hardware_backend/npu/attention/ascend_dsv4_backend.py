@@ -1831,7 +1831,7 @@ class LowRatioCompressAscendBackendMixin:
         return (
             prefix is not None
             and len(prefix) > 0
-            and min(prefix) >= 32768
+            and min(prefix) >= 8192
             and self._dsv41_query_row_count(forward_batch) == rows
         )
 
