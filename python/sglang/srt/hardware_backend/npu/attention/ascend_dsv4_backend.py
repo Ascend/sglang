@@ -4283,16 +4283,29 @@ class DeepseekV4AscendAttnBackend(
             attn_seq_lens = torch.where(
                 valid_verify_rows, final_seq_lens, ctx.live_seq_lens
             )
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
-                int(ctx.final_seq_lens_cpu.numel())
-            )
-            fm.seq_lens_cpu_int.copy_(
-                torch.where(
-                    ctx.live_seq_lens_cpu > 0,
-                    ctx.final_seq_lens_cpu,
-                    ctx.live_seq_lens_cpu,
+            if (
+                ctx.mirrorless
+                and self._dsv4_is_v41_model
+                and self._is_dspark_algorithm
+                and not self.needs_cpu_seq_lens
+                and is_npu_arch35()
+                and ctx.ragged_layout is None
+            ):
+                # Mirrorless replay already has the final int32 lengths on device.
+                # Keep zero-length padding for QLI. The attention buffer below
+                # clamps those rows to one and cannot supply the same bounds.
+                fm.seq_lens_cpu_int = attn_seq_lens
+            else:
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
+                    int(ctx.final_seq_lens_cpu.numel())
                 )
-            )
+                fm.seq_lens_cpu_int.copy_(
+                    torch.where(
+                        ctx.live_seq_lens_cpu > 0,
+                        ctx.final_seq_lens_cpu,
+                        ctx.live_seq_lens_cpu,
+                    )
+                )
         else:
             # CPU mirror of the kv buffer written below, so the host metadata op
             # reads it instead of syncing D2H.
