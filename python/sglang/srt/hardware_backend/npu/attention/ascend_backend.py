@@ -468,6 +468,7 @@ class AscendAttnBackend(AttentionBackend):
                 self.sparse_kv_manager,
             )
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
+        self.fia_uses_compressed_swa_mask = self.use_fia and is_npu_arch35()
         self.use_fias_v2_bsnd = (
             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
             and model_runner.spec_algorithm.is_dspark()
@@ -4480,8 +4481,18 @@ class AscendAttnBackend(AttentionBackend):
                         )
                     block_size = self.page_size
 
-                    # FIA sparse mode 4 requires the fixed 2048 x 2048 mask.
-                    is_swa = layer.sliding_window_size != -1
+                    mask = self.fia_mask
+                    pre_tokens = layer.sliding_window_size
+                    if sinks is None and self.fia_uses_compressed_swa_mask:
+                        # Band-mode pre_tokens counts keys before the query token.
+                        pre_tokens = layer.sliding_window_token_count - 1
+                    elif sinks is None:
+                        max_model_len = block_tables.shape[-1] * block_size
+                        mask = self.ascend_attn_mask_builder.get_swa_mask(
+                            self.forward_metadata.seq_lens,
+                            max_model_len,
+                            layer.sliding_window_size,
+                        )
 
                     attn_out, _ = torch_npu.npu_fused_infer_attention_score_v2(
                         q.view(
@@ -4500,13 +4511,13 @@ class AscendAttnBackend(AttentionBackend):
                         num_key_value_heads=layer.tp_k_head_num,
                         input_layout="BSND",
                         block_size=block_size,
-                        atten_mask=self.fia_mask if is_swa else None,
-                        sparse_mode=4 if is_swa else 0,
+                        atten_mask=(mask if layer.sliding_window_size != -1 else None),
+                        sparse_mode=4 if layer.sliding_window_size != -1 else 0,
                         softmax_scale=layer.scaling,
                         block_table=block_tables,
                         actual_seq_qlen=[1] * len(self.forward_metadata.seq_lens),
                         actual_seq_kvlen=actual_seq_len_kv,
-                        pre_tokens=layer.sliding_window_size,
+                        pre_tokens=pre_tokens,
                         next_tokens=0,
                         learnable_sink=sinks,
                     )

@@ -82,6 +82,7 @@ class RadixAttention(nn.Module):
         pack_gqa: Optional[bool] = None,
         window_anchor_at_start: bool = False,
         strided_lse: bool = False,
+        sliding_window_token_count: Optional[int] = None,
     ):
         super().__init__()
         self.tp_q_head_num = num_heads
@@ -100,6 +101,12 @@ class RadixAttention(nn.Module):
         self._graph_layer_id = graph_layer_id
         self.logit_cap = logit_cap
         self.sliding_window_size = sliding_window_size or -1
+        # Total visible KV tokens, including the current token.
+        self.sliding_window_token_count = (
+            self.sliding_window_size
+            if sliding_window_token_count is None
+            else sliding_window_token_count
+        )
         self.is_cross_attention = is_cross_attention
         self.use_irope = use_irope
         self.use_prefill_attention_wrapper = use_prefill_attention_wrapper

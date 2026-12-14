@@ -215,6 +215,9 @@ class Gemma3Attention(nn.Module):
             # Module must also define `get_attention_sliding_window_size` to correctly initialize
             # attention backend in `ForwardBatch`.
             sliding_window_size=self.sliding_window,
+            sliding_window_token_count=(
+                config.sliding_window if self.is_sliding else None
+            ),
             quant_config=quant_config,
             prefix=add_prefix("attn", prefix),
             # Gemma3 uses this attention implementation for both its causal
