@@ -234,7 +234,7 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # The tree reads req.finished() to tell a checkpoint from the final
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
-    if not req.skip_radix_cache_insert:
+    if not req.skip_radix_cache_insert and req.selective_kv_restore is None:
         tree_cache.checkpoint(req, up_to=req.extend_end)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
@@ -310,6 +310,9 @@ def backup_kv_cache(
         device = token_to_kv_pool_allocator.get_kvcache().device
         torch.get_device_module(device).synchronize(device)
         return True
+    if req.selective_kv_restore is not None:
+        req.selective_kv_restore.materialize()
+        req.selective_kv_restore = None
     if backend == "cpu_tensor":
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
         return True
@@ -378,6 +381,18 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
     req.kv.retraction_backup = None
 
 
+def discard_unadmitted_restore(req: Req, tree_cache: BasePrefixCache) -> None:
+    """Release private load-back slots before a request row takes ownership."""
+    state = getattr(req, "selective_kv_restore", None)
+    if state is None or req.kv.holds_kv:
+        return
+    state.release()
+    tree_cache.token_to_kv_pool_allocator.free(state.device_slots)
+    req.selective_kv_restore = None
+    req.prefix_len = state.prefix_start
+    req.host_loaded_length = 0
+
+
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
@@ -403,6 +418,10 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
+    if req.selective_kv_restore is not None:
+        req.selective_kv_restore.release()
+        req.selective_kv_restore = None
+        checkpoint = False
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request

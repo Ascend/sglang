@@ -762,7 +762,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
 
             dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
-            if dtype != torch.float8_e4m3fn:
+            capability = resolve_npu_kv_capability(dtype)
+            if not capability.indexer_quant:
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype, dtype
                 )
@@ -782,7 +783,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # The unquantized indexer keeps its own dtype, which stays
                     # BF16 under an INT8 main KV.
                     element_size = torch._utils._element_size(
-                        resolve_npu_kv_capability(dtype).indexer_kv_dtype
+                        capability.indexer_kv_dtype
                     )
         memory_config = get_memory()
         indexer_ratio = 1
