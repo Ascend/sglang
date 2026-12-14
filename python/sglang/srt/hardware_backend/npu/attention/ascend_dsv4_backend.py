@@ -85,6 +85,71 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _zero_dead_attn_rows_by_loc_kernel(
+        attn_out_ptr,
+        out_cache_loc_ptr,
+        rows,
+        page_size: tl.constexpr,
+        row_stride,
+        row_elems: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        grid = tl.num_programs(0)
+        row = pid
+        while row < rows:
+            loc = tl.load(out_cache_loc_ptr + row)
+            if loc < page_size:
+                base = attn_out_ptr + row.to(tl.int64) * row_stride
+                zero = tl.zeros((BLOCK,), dtype=attn_out_ptr.dtype.element_ty)
+                for off in tl.range(0, row_elems, BLOCK):
+                    cols = off + tl.arange(0, BLOCK)
+                    tl.store(base + cols, zero, mask=cols < row_elems)
+            row += grid
+
+    _HAS_TRITON_ZERO_DEAD_ATTN = True
+except Exception:
+    _HAS_TRITON_ZERO_DEAD_ATTN = False
+
+
+def _zero_dead_attn_rows_by_loc(
+    attn_out: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    page_size: int,
+) -> bool:
+    if (
+        not _HAS_TRITON_ZERO_DEAD_ATTN
+        or not attn_out.is_npu
+        or not out_cache_loc.is_npu
+        or not attn_out.is_contiguous()
+        or attn_out.shape[0] == 0
+    ):
+        return False
+    rows = attn_out.shape[0]
+    row_elems = attn_out.numel() // rows
+    loc_flat = out_cache_loc.reshape(-1)
+    if not loc_flat.is_contiguous() or loc_flat.numel() < rows:
+        return False
+    block = 4096 if row_elems >= 4096 else triton.next_power_of_2(row_elems)
+    n_progs = min(rows, 40)
+    _zero_dead_attn_rows_by_loc_kernel[(n_progs,)](
+        attn_out,
+        loc_flat,
+        rows,
+        page_size=page_size,
+        row_stride=row_elems,
+        row_elems=row_elems,
+        BLOCK=block,
+    )
+    return True
+
+
+
 # Ascend 950 kv-quant KV layout: nope is quantized in groups of 64 and the RoPE half is
 # stored unquantized, so the kernels need both dimensions spelled out.
 _NPU_ARCH35_KV_ROPE_HEAD_DIM = 64
@@ -2444,11 +2509,33 @@ class LowRatioCompressAscendBackendMixin:
             ori_lens = ori_lens.to(device=seq_lens.device, dtype=torch.int32)
         else:
             ori_lens = seq_lens
+        # Hoist ratio floor-div / mod once per ForwardBatch instead of repeating
+        # 5 elementwise kernels on all 40 layers with identical seq_lens & ratio.
+        seqused_cmp_kv = None
+        cmp_residual_kv = None
+        if ratio:
+            if metadata is not None:
+                seqused_cmp_kv = seq_lens // ratio
+                cmp_residual_kv = seq_lens % ratio if ratio > 1 else None
+            else:
+                capturing = bool(torch.npu.is_current_stream_capturing())
+                cache = getattr(forward_batch, "_dsv41_a3_ratio_lens_cache", None)
+                cache_key = (id(fm), seq_lens.data_ptr(), int(ratio), capturing)
+                entry = cache.get(cache_key) if cache is not None else None
+                if entry is not None:
+                    seqused_cmp_kv, cmp_residual_kv = entry
+                else:
+                    seqused_cmp_kv = seq_lens // ratio
+                    cmp_residual_kv = seq_lens % ratio if ratio > 1 else None
+                    if cache is None:
+                        cache = {}
+                        setattr(forward_batch, "_dsv41_a3_ratio_lens_cache", cache)
+                    cache[cache_key] = (seqused_cmp_kv, cmp_residual_kv)
         return dict(
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             seqused_ori_kv=ori_lens,
-            seqused_cmp_kv=seq_lens // ratio if ratio else None,
-            cmp_residual_kv=seq_lens % ratio if ratio > 1 else None,
+            seqused_cmp_kv=seqused_cmp_kv,
+            cmp_residual_kv=cmp_residual_kv,
             cmp_ratio=ratio or 1,
             ori_mask_mode=4,
             cmp_mask_mode=3 if ratio else 0,
@@ -2515,15 +2602,16 @@ class LowRatioCompressAscendBackendMixin:
             # Padded graph rows have no real cache slot, even if an operator
             # leaves the result of a zero-length request unspecified.
             live = getattr(fm, "dsv41_cp_live_mask", None)
-            if live is None:
-                slots = forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
-                if forward_batch.forward_mode.is_target_verify():
-                    attn_out = _zero_invalid_attention(attn_out, slots, self.page_size)
-                else:
-                    attn_out = attn_out.masked_fill(
-                        ~(slots >= self.page_size)[:, None, None], 0
-                    )
+            if live is None and _zero_dead_attn_rows_by_loc(
+                attn_out, forward_batch.out_cache_loc, self.page_size
+            ):
+                pass
             else:
+                if live is None:
+                    live = (
+                        forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
+                        >= self.page_size
+                    )
                 attn_out.masked_fill_(~live[:, None, None], 0)
             if attn_out.shape[0] < q.shape[0]:
                 attn_out = F.pad(

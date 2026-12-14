@@ -2790,7 +2790,11 @@ def _post_process_topk_ids(
 
     if _is_npu:
         _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
-        if recorder_topk_ids is not None and num_token_non_padded is not None:
+        if (
+            recorder_topk_ids is not None
+            and num_token_non_padded is not None
+            and get_exec().moe.expert_distribution_recorder_mode is not None
+        ):
             recorder_topk_ids = recorder_topk_ids.masked_fill(
                 _padded_row_mask(topk_ids, num_token_non_padded)[:, None], -1
             )
