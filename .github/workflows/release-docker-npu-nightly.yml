@@ -7,7 +7,10 @@ on:
         description: 'tag后缀，如 B021, release20260810'
         required: false
         type: string
-        default: 'mooncake'
+        default: 'nightly'
+
+env:
+  IMAGE: quay.io/ascend/sglang
 
 jobs:
   build:
@@ -44,29 +47,28 @@ jobs:
 
       - name: Generate full image tag
         run: |
-          echo "FULL_TAG=cann9.1.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'mooncake' }}-${{ matrix.platform }}" >> $GITHUB_ENV
+          echo "FULL_TAG=cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}-${{ matrix.platform }}" >> $GITHUB_ENV
 
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang
+          images: ${{ env.IMAGE }}
           tags: type=raw,value=${{ env.FULL_TAG }}
 
-      - name: Log into SWR
+      - name: Log into Quay.io
         uses: docker/login-action@v3
         if: ${{ github.repository == 'Ascend/sglang' }}
         with:
-          registry: swr.cn-southwest-2.myhuaweicloud.com
-          username: ${{ secrets.SWR_SOUTH_2_USERNAME }}
-          password: ${{ secrets.SWR_SOUTH_2_PASSWORD }}
+          registry: quay.io
+          username: ${{ secrets.QUAY_NAME }}
+          password: ${{ secrets.QUAY_PWD }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
           context: docker
-          # 合并后的单份 Dockerfile，a3 / 950 由 DEVICE_TYPE 分支决定
-          file: docker/npu_mooncake.Dockerfile
+          file: docker/npu_cann9.2.0.Dockerfile
           platforms: linux/${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           tags: ${{ steps.meta.outputs.tags }}
@@ -74,8 +76,8 @@ jobs:
           provenance: false
           sbom: false
           build-args: |
-            SGLANG_KERNEL_NPU_TAG=2026.11.0.post1
-            CANN_VERSION=9.1.0
+            SGLANG_KERNEL_NPU_TAG=2026.12.0.post5
+            CANN_VERSION=9.2.0
             DEVICE_TYPE=${{ matrix.device_type }}
 
   merge:
@@ -90,24 +92,21 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log into SWR
+      - name: Log into Quay.io
         uses: docker/login-action@v3
         with:
-          registry: swr.cn-southwest-2.myhuaweicloud.com
-          username: ${{ secrets.SWR_SOUTH_2_USERNAME }}
-          password: ${{ secrets.SWR_SOUTH_2_PASSWORD }}
+          registry: quay.io
+          username: ${{ secrets.QUAY_NAME }}
+          password: ${{ secrets.QUAY_PWD }}
 
       - name: Create multi-arch manifest
         env:
-          IMAGE: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.1.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'mooncake' }}
+          IMAGE: quay.io/ascend/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
         run: |
           docker buildx imagetools create \
             -t "${IMAGE}" \
             "${IMAGE}-amd64" \
             "${IMAGE}-arm64"
-          # 如果 SWR 或下游拉取端不兼容 OCI index，改用 Docker schema2 manifest list：
-          #   docker manifest create "${IMAGE}" "${IMAGE}-amd64" "${IMAGE}-arm64"
-          #   docker manifest push "${IMAGE}"
 
   manifest:
     needs: merge
@@ -115,9 +114,7 @@ jobs:
     uses: ./.github/workflows/generate-image-manifest.yml
     secrets: inherit
     concurrency:
-      # Unique per workflow + matrix leg + tag (shared reusable manifest
-      # workflow; see release-docker-dev.yml).
-      group: manifest-deploy-${{ github.workflow }}-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'mooncake' }}
+      group: manifest-deploy-${{ github.workflow }}-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       cancel-in-progress: false
     strategy:
       matrix:
@@ -125,13 +122,11 @@ jobs:
           - device_type: a3
           - device_type: 950
     with:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.1.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'mooncake' }}
-      # 与 build job 用同一份合并后的 Dockerfile
-      dockerfile: docker/npu_mooncake.Dockerfile
+      image: quay.io/ascend/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
+      dockerfile: docker/npu_cann9.2.0.Dockerfile
       build_args: |
-        SGLANG_KERNEL_NPU_TAG=2026.11.0.post1
-        CANN_VERSION=9.1.0
+        SGLANG_KERNEL_NPU_TAG=2026.12.0.post5
+        CANN_VERSION=9.2.0
         DEVICE_TYPE=${{ matrix.device_type }}
-      artifact_name: image-manifest-cann9.1.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'mooncake' }}
+      artifact_name: image-manifest-cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       deploy_pages: 'true'
-
