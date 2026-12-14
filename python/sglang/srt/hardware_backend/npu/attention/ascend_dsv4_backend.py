@@ -31,6 +31,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
     A3_CANDIDATE_BLOCK_SIZE,
     A3_INDEX_PAGE_SIZE,
     build_a3_candidate_page_plan,
+    extend_uses_candidate_pages,
     gather_a3_page_starts,
     score_a3_candidate_pages,
 )
@@ -1825,13 +1826,10 @@ class LowRatioCompressAscendBackendMixin:
         if mode.is_target_verify():
             return True
         # Keep full prefills and padded queries on the native sparse indexer.
-        if mode != ForwardMode.EXTEND or rows > 512:
+        if mode != ForwardMode.EXTEND:
             return False
-        prefix = forward_batch.extend_prefix_lens_cpu
         return (
-            prefix is not None
-            and len(prefix) > 0
-            and min(prefix) >= 32768
+            extend_uses_candidate_pages(forward_batch.extend_prefix_lens_cpu, rows)
             and self._dsv41_query_row_count(forward_batch) == rows
         )
 

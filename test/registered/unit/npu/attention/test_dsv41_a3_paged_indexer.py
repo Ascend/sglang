@@ -5,7 +5,9 @@ import unittest
 import torch
 
 from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
+    A3_EXTEND_CANDIDATE_PAGE_MAX_ROWS,
     build_a3_candidate_page_plan,
+    extend_uses_candidate_pages,
     gather_a3_page_starts,
     score_a3_candidate_pages,
 )
@@ -23,6 +25,24 @@ class TestCandidatePages(unittest.TestCase):
             with self.subTest(length=length):
                 starts = gather_a3_page_starts(table, requests, length, 16)
                 self.assertTrue(torch.equal(starts, table[requests, :length:16]))
+
+    def test_extend_row_limit(self):
+        # A 2,560-token per-rank chunk is --chunked-prefill-size 40960 over 16
+        # attention-DP ranks: the suffix prefill after an L3 hit. Larger
+        # batches keep the native sparse indexer.
+        self.assertEqual(A3_EXTEND_CANDIDATE_PAGE_MAX_ROWS, 2560)
+        prefix = [131072 - 2560]
+        cases = ((1, True), (512, True), (2560, True), (2561, False), (0, False))
+        for rows, expected in cases:
+            with self.subTest(rows=rows):
+                self.assertEqual(extend_uses_candidate_pages(prefix, rows), expected)
+        # Every request needs a long cached prefix. One short prefix makes the
+        # batch a prefill.
+        self.assertFalse(extend_uses_candidate_pages([32767], 128))
+        self.assertTrue(extend_uses_candidate_pages([32768], 128))
+        self.assertFalse(extend_uses_candidate_pages([131072, 1024], 128))
+        self.assertFalse(extend_uses_candidate_pages(None, 128))
+        self.assertFalse(extend_uses_candidate_pages([], 128))
 
     def test_ragged_causal_tail(self):
         # Two queries see 73 and 74 tokens. Block 9 straddles both boundaries.

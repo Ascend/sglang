@@ -11,6 +11,28 @@ _BLOCKS_PER_INDEX_PAGE = A3_INDEX_PAGE_SIZE // A3_CANDIDATE_BLOCK_SIZE
 # LI V2 requires PA pages of at least 16 rows. Duplicate each key within its page.
 _KEY_COPIES = 2
 _PAGED_BLOCK_SIZE = A3_CANDIDATE_BLOCK_SIZE * _KEY_COPIES
+# Cached-extend rescoring covers one chunk of at most this many query rows.
+# Target Verify has no row limit; the cap only separates hot extends from full
+# prefills. 2,560 rows is --chunked-prefill-size 40960 over 16 attention-DP
+# ranks: a suffix that is prefilled after an L3 (host cache) hit.
+A3_EXTEND_CANDIDATE_PAGE_MAX_ROWS = 2560
+# Every request of a hot extend brings at least this many cached tokens.
+A3_EXTEND_MIN_CACHED_TOKENS = 32768
+
+
+def extend_uses_candidate_pages(prefix_lens, rows: int) -> bool:
+    """Whether a cached-extend batch may rescore inside the candidate pages.
+
+    Every request must bring a long cached prefix, and the batch must fit in
+    one chunk. The caller still checks that the batch is unpadded.
+    """
+    if rows <= 0 or rows > A3_EXTEND_CANDIDATE_PAGE_MAX_ROWS:
+        return False
+    return bool(
+        prefix_lens is not None
+        and len(prefix_lens) > 0
+        and min(prefix_lens) >= A3_EXTEND_MIN_CACHED_TOKENS
+    )
 
 
 def gather_a3_page_starts(
