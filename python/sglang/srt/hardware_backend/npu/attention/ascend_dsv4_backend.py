@@ -27,6 +27,13 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     MAX_PREFILL_GRAPH_REQS,
     Dsv4PrefillGraphMetadata,
 )
+from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
+    A3_CANDIDATE_BLOCK_SIZE,
+    A3_INDEX_PAGE_SIZE,
+    build_a3_candidate_page_plan,
+    gather_a3_page_starts,
+    score_a3_candidate_pages,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
@@ -36,7 +43,7 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_req_positions,
     ring_row_loc,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     LateLayerTail,
@@ -1563,6 +1570,9 @@ class LowRatioCompressAscendBackendMixin:
                 layer, x, q_lora, pos, forward_batch, candidate=True
             )
             fm.dsv41_candidate_blocks = blocks
+            # A publisher may reuse the same storage for different block IDs.
+            if self._dsv41_a3_paged_indexer:
+                fm.dsv41_a3_candidate_page_plan = None
         elif indexer.uses_candidates:
             topk = self._dsv41_index_qsli_topk(layer, x, q_lora, pos, forward_batch)
         else:
@@ -1806,6 +1816,25 @@ class LowRatioCompressAscendBackendMixin:
             cmp_ratio=ratio,
         )
 
+    def _dsv41_use_candidate_pages(self, forward_batch, rows):
+        if not self._dsv41_a3_paged_indexer or not rows:
+            return False
+        if getattr(self.forward_metadata, "dsv41_cp_kv_lens", None) is not None:
+            return False
+        mode = forward_batch.forward_mode
+        if mode.is_target_verify():
+            return True
+        # Keep full prefills and padded queries on the native sparse indexer.
+        if mode != ForwardMode.EXTEND or rows > 512:
+            return False
+        prefix = forward_batch.extend_prefix_lens_cpu
+        return (
+            prefix is not None
+            and len(prefix) > 0
+            and min(prefix) >= 32768
+            and self._dsv41_query_row_count(forward_batch) == rows
+        )
+
     def _dsv41_index_qsli_topk(self, layer, x, q_lora, pos, forward_batch):
         """Level two: rescore the published candidate blocks with this layer's Q.
 
@@ -1832,14 +1861,46 @@ class LowRatioCompressAscendBackendMixin:
             )
         q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
         if not is_npu_arch35():
-            indices, _ = _dsv41_a3_ops().sparse_indexer(
+            ops = _dsv41_a3_ops()
+            k = self.token_to_kv_pool.get_index_k(layer.layer_id)
+            kwargs = self._dsv41_a3_index_kwargs(forward_batch, ratio)
+            if (
+                ratio == 1
+                and self._dsv41_use_candidate_pages(forward_batch, t)
+                and indexer.candidate_block_size == A3_CANDIDATE_BLOCK_SIZE
+                and self._dsv4_index_topk == 512
+                and candidate_indices.shape == (t, 1, 2048)
+                and candidate_indices.dtype == torch.int32
+                and candidate_indices.is_contiguous()
+                and candidate_lengths is not None
+                and candidate_lengths.numel() == 0
+                and k.shape[1:] == (A3_INDEX_PAGE_SIZE, 1, 128)
+                and k.shape[0] > 0
+                and k.dtype == torch.bfloat16
+                and k.is_contiguous()
+            ):
+                plan = fm.dsv41_a3_candidate_page_plan
+                if plan is None or plan.num_key_pages != k.shape[0]:
+                    plan = build_a3_candidate_page_plan(
+                        candidate_indices,
+                        kwargs["cu_seqlens_q"],
+                        kwargs["seqused_k"],
+                        kwargs["block_table"],
+                        k.shape[0],
+                    )
+                    fm.dsv41_a3_candidate_page_plan = plan
+                if plan is not None:
+                    return score_a3_candidate_pages(
+                        ops.indexer, q_packed, k, w, plan, self._dsv4_index_topk
+                    )
+            indices, _ = ops.sparse_indexer(
                 q_packed,
-                self.token_to_kv_pool.get_index_k(layer.layer_id),
+                k,
                 w,
                 self._dsv4_index_topk,
                 candidate_indices,
                 candidate_block_size=indexer.candidate_block_size,
-                **self._dsv41_a3_index_kwargs(forward_batch, ratio),
+                **kwargs,
             )
             return indices.view(t, -1)
         page_table = getattr(fm, f"c{ratio}_index_page_table", None)
@@ -3047,6 +3108,9 @@ class DeepseekV4AscendAttnBackend(
         )
         self._dsv41_candidate_topk_blocks = int(getattr(hf, "candidate_topk_blocks", 0))
         self._dsv41_candidate_block_size = int(getattr(hf, "candidate_block_size", 0))
+        self._dsv41_a3_paged_indexer = (
+            envs.SGLANG_NPU_DSV41_PAGED_INDEXER.get() and is_npu_arch22()
+        )
         # A candidate publisher is only useful with a later consumer layer;
         # resolved lazily because a draft worker empties the ratio list below.
         self._dsv41_index_source_layers = tuple(
@@ -4625,11 +4689,16 @@ class DeepseekV4AscendAttnBackend(
                 metadata.block_tables.shape[1],
             )
 
-        if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+        if self._dsv41_a3_paged_indexer:
+            full_page_locs = gather_a3_page_starts(
+                self.req_to_token, req_pool_indices[:bs], max_len, self.page_size
+            )
+        else:
             full_page_locs = self.req_to_token[
-                req_pool_indices[:bs],
-                0 : max_len : self.page_size,
+                req_pool_indices[:bs], : max_len : self.page_size
             ]
+
+        if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
             swa_page_table = (
                 self.full_to_swa_index_mapping[full_page_locs] // self.page_size
             )
@@ -4637,8 +4706,7 @@ class DeepseekV4AscendAttnBackend(
             metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
 
         metadata.block_tables[:bs, :max_seq_pages].copy_(
-            self.req_to_token[req_pool_indices[:bs], 0 : max_len : self.page_size]
-            // self.page_size
+            full_page_locs // self.page_size
         )
         metadata.block_tables[:bs, max_seq_pages:].fill_(0)
 
