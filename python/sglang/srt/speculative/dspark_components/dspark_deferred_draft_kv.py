@@ -57,6 +57,10 @@ class DeferredDraftKVStore:
             envs.SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE.get()
             and torch.device(device).type == "cuda"
         )
+        # On NPU a side-stream fork/join is a graph-external event wait (the
+        # Target -> Draft bubble). Run the projection/store on the current
+        # stream so both are captured in the graph and no event is needed.
+        self._is_npu = torch.device(device).type == "npu"
         # Side streams and events, made at the first use.
         self._proj_stream: Optional[torch.cuda.Stream] = None
         self._proj_done: Optional[torch.cuda.Event] = None
@@ -97,6 +101,21 @@ class DeferredDraftKVStore:
             or not get_is_capture_mode()
         ):
             return
+        if self._is_npu:
+            with torch.inference_mode():
+                kvs = self._kv_injector.draft_model.project_commit_kv(
+                    main_hidden=pack_aux_hidden_states(aux), pool=self._pool()
+                )
+                if self.kvs is None:
+                    assert not _capturing(), "the commit KV buffers are made at a warmup"
+                    self.kvs = [
+                        kv.new_zeros((self._max_rows, kv.shape[1])) for kv in kvs
+                    ]
+                n = kvs[0].shape[0]
+                for buf, kv in zip(self.kvs, kvs):
+                    buf[:n].copy_(kv)
+            self._proj_unjoined = True
+            return
         if self._proj_stream is None:
             self._proj_stream = torch.cuda.Stream(device=self._device)
             self._proj_done = torch.cuda.Event()
@@ -118,6 +137,9 @@ class DeferredDraftKVStore:
         """In the static epilogue: wait for this graph's projection; False if none ran."""
         if not self._proj_unjoined:
             return False
+        if self._is_npu:
+            self._proj_unjoined = False
+            return True
         torch.cuda.current_stream().wait_event(self._proj_done)
         self._proj_unjoined = False
         return True
@@ -262,6 +284,10 @@ class DeferredDraftKVStore:
             if not self.pending:
                 self.write(bs)
             return
+        if self._is_npu:
+            self.write(bs)
+            self._forked_bs.add(bs)
+            return
         if self._store_stream is None:
             self._store_stream = torch.cuda.Stream(device=self._device)
             self._store_done = torch.cuda.Event()
@@ -294,6 +320,8 @@ class DeferredDraftKVStore:
 
 
 def _capturing() -> bool:
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        return torch.npu.is_current_stream_capturing()
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
