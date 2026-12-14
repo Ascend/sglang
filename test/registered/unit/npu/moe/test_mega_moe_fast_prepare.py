@@ -270,5 +270,22 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             )
 
 
+    def test_arch22_scale_dtype_matches_backend(self):
+        fake_ascendc, _, _ = self._run_layers(
+            env={"SGLANG_NPU_MEGA_MOE_FAST_PREP": "1"},
+            impl_env="ascendc",
+        )
+        kw_ascendc = fake_ascendc.call_args.kwargs
+        self.assertEqual(kw_ascendc["l1_weights_sf"][0].dtype, torch.int64)
+        self.assertEqual(kw_ascendc["l2_weights_sf"][0].dtype, torch.int64)
+
+        fake_provider, _, _ = self._run_layers(
+            env={"SGLANG_NPU_MEGA_MOE_FAST_PREP": "1"},
+            impl_env="cann_ops_transformer",
+        )
+        kw_provider = fake_provider.call_args.kwargs
+        self.assertEqual(kw_provider["l1_weights_sf"][0].dtype, torch.uint64)
+        self.assertEqual(kw_provider["l2_weights_sf"][0].dtype, torch.uint64)
+
 if __name__ == "__main__":
     unittest.main()
