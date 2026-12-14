@@ -3,11 +3,12 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from sgl_kernel_npu.operators.moe import moe_gating_top_k
 
+from sglang.kernels.ops.moe.eplb_map_record import eplb_map_and_record
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location_dispatch import topk_ids_logical_to_physical
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
-    _zero_topk_weights_padded_region,
+    _padded_row_mask,
     apply_routing_simulation,
     capture_routed_experts_if_allowed,
     routing_simulation_enabled,
@@ -15,6 +16,7 @@ from sglang.srt.layers.moe.topk import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.eplb.expert_distribution import ExpertDistributionRecorder
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
@@ -124,6 +126,35 @@ def fused_topk_npu(
     )
 
 
+def _try_map_and_record_routes(
+    routed_ids: torch.Tensor,
+    info: Optional["ExpertLocationDispatchInfo"],
+    recorder: "ExpertDistributionRecorder",
+    num_token_non_padded: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """Fuse dynamic routing and counting when every expert has one copy."""
+    if (
+        info is None
+        or info.ep_dispatch_algorithm != "dynamic"
+        or not routed_ids.numel()
+    ):
+        return None
+
+    placement = info.partial_logical_to_all_physical_map
+    if placement.shape[0] != info.num_physical_experts:
+        return None  # Replicated experts still need replica selection.
+
+    counts = recorder.get_current_pass_count_buffer()
+    if counts is None or counts.numel() != info.num_physical_experts:
+        return None
+
+    # The only replica is in column zero. Read it on every replay because
+    # online balancing can move the expert between ranks.
+    return eplb_map_and_record(
+        routed_ids, placement[:, 0].contiguous(), counts, num_token_non_padded
+    )
+
+
 def _finalize_topk_npu(
     *,
     topk_ids,
@@ -150,20 +181,29 @@ def _finalize_topk_npu(
         )
     routed_ids = topk_ids[:, :-num_shared] if num_shared else topk_ids
     capture_routed_experts_if_allowed(topk_config, layer_id, routed_ids)
-    routed_ids = topk_ids_logical_to_physical(routed_ids, expert_location_dispatch_info)
-    topk_ids = (
-        torch.cat([routed_ids, topk_ids[:, -num_shared:]], dim=-1)
-        if num_shared
-        else routed_ids
+    recorder = get_global_expert_distribution_recorder()
+    physical_ids = _try_map_and_record_routes(
+        routed_ids, expert_location_dispatch_info, recorder, num_token_non_padded
     )
-    # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
-    # expert zero can exceed per-expert capacity in fused dispatch backends.
-    _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
-    recorder_ids = routed_ids
+
+    # Padded rows need valid dispatch IDs and zero weights. Only the
+    # recorder sees -1, and only when the kernel didn't count the routes.
+    padded = None
     if num_token_non_padded is not None:
-        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-        recorder_ids = routed_ids.masked_fill(
-            (rows >= num_token_non_padded)[:, None], -1
+        padded = _padded_row_mask(topk_weights, num_token_non_padded)[:, None]
+        topk_weights.masked_fill_(padded, 0.0)
+    if physical_ids is None:
+        physical_ids = topk_ids_logical_to_physical(
+            routed_ids, expert_location_dispatch_info
         )
-    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
+        recorder_ids = (
+            physical_ids if padded is None else physical_ids.masked_fill(padded, -1)
+        )
+        recorder.on_select_experts(topk_ids=recorder_ids)
+
+    topk_ids = (
+        torch.cat([physical_ids, topk_ids[:, -num_shared:]], dim=-1)
+        if num_shared
+        else physical_ids
+    )
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
