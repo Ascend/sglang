@@ -5564,6 +5564,29 @@ class DeepseekV4ForCausalLM(
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
 
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+            if is_npu_arch22():
+                import torch_npu
+
+                embed = getattr(getattr(self, "model", None), "embed_tokens", None)
+                torch_npu.npu.config.allow_internal_format = True
+                for name, module in self.named_modules():
+                    if not (name.endswith(".wo_b") or name == "lm_head"):
+                        continue
+                    if module is embed:
+                        continue
+                    w = getattr(module, "weight", None)
+                    if (
+                        isinstance(w, torch.Tensor)
+                        and w.is_npu
+                        and w.dtype == torch.bfloat16
+                        and w.ndim == 2
+                    ):
+                        w.data = torch_npu.npu_format_cast(w.data.contiguous(), 29)
+                torch.npu.empty_cache()
+
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(
         name: str,

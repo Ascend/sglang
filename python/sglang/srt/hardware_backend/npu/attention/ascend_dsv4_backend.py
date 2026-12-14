@@ -2424,7 +2424,7 @@ class LowRatioCompressAscendBackendMixin:
                     forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
                     >= self.page_size
                 )
-            attn_out = attn_out.masked_fill(~live[:, None, None], 0)
+            attn_out.masked_fill_(~live[:, None, None], 0)
             if attn_out.shape[0] < q.shape[0]:
                 attn_out = F.pad(
                     attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0])
