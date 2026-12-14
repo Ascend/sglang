@@ -1372,6 +1372,10 @@ class Envs:
     SGLANG_NPU_MEGA_MOE_FAST_PREP = EnvBool(False)
     # Opt in to paged C1 rescoring for arch22 verification and hot extends.
     SGLANG_NPU_DSV41_PAGED_INDEXER = EnvBool(False)
+    # DSV4.1 A3 page8 and paged extend/verify indexer switches.
+    SGLANG_OPT_DSV41_A3_PAGE8_INDEXER = EnvBool(False)
+    SGLANG_OPT_DSV41_A3_PAGED_VERIFY_INDEXER = EnvBool(False)
+    SGLANG_OPT_DSV41_A3_PAGED_EXTEND_INDEXER = EnvBool(False)
 
     # ===================================================================
     # MUSA

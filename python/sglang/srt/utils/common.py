@@ -107,6 +107,25 @@ def flatten_arrays_to_int64_tensor(
 BAR_FORMAT = "{desc}: {percentage:3.0f}% Completed | {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
 
 
+_CONST_ARANGE_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def cached_const_arange(
+    length: int,
+    *,
+    start: int = 0,
+    dtype: torch.dtype = torch.int64,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Reuse read-only aranges so graph paths do not recreate them every step."""
+    key = (length, start, dtype, str(device))
+    tensor = _CONST_ARANGE_CACHE.get(key)
+    if tensor is None:
+        tensor = torch.arange(start, start + length, dtype=dtype, device=device)
+        _CONST_ARANGE_CACHE[key] = tensor
+    return tensor
+
+
 def random_uuid() -> str:
     return str(uuid.uuid4().hex)
 
