@@ -53,7 +53,7 @@ class TestSelectiveKVRestore(CustomTestCase):
                 transfer.device_indices.tolist(),
             )
         )
-        return SimpleNamespace(finish_event=self.event(component))
+        return SimpleNamespace(finish_event=self.event(component), timing_enabled=False)
 
     def copy_group(self, host, device, layers):
         self.events.append(("copy", host.tolist(), device.tolist(), list(layers)))
@@ -83,6 +83,7 @@ class TestSelectiveKVRestore(CustomTestCase):
 
     def test_load_back_transfers_hands_the_host_lock_to_the_request(self):
         from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
+        from sglang.srt.mem_cache.common import discard_unadmitted_restore
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         # Exercise native admission and capacity checking with a four-row FULL hit.
@@ -92,6 +93,9 @@ class TestSelectiveKVRestore(CustomTestCase):
         cache.load_back_threshold = 2
         cache._components_tuple = ()
         cache.selective_restore_groups = {0: range(3)}
+        cache.ongoing_selective_restores = set()
+        cache.ongoing_write_through = cache.ongoing_load_back = {}
+        cache.ongoing_backup = cache.ongoing_prefetch = {}
         cache.slot_id = lambda _: "full"
         cache._build_sidecar_transfers = lambda *args: []
         cache._mamba_host_only_checkpoint = lambda: False
@@ -130,10 +134,18 @@ class TestSelectiveKVRestore(CustomTestCase):
         cache.dec_lock_ref.assert_called_once_with(2, "pin")
         cache.dec_host_lock_ref.assert_not_called()
         self.assertFalse(cache.load_back_is_cache_owned(req))
-        req.selective_kv_restore.release()
+        self.assertTrue(cache.transfers_in_flight())
+        req.host_loaded_length = 4
+        req.prefix_len += req.host_loaded_length
+        discard_unadmitted_restore(req, cache)
+        discard_unadmitted_restore(req, cache)
+        self.assertIsNone(req.selective_kv_restore)
+        self.assertEqual((req.prefix_len, req.host_loaded_length), (2, 0))
+        cache.token_to_kv_pool_allocator.free.assert_called_once_with(slots)
+        self.assertFalse(cache.transfers_in_flight())
         cache.dec_host_lock_ref.assert_called_once_with(2, "pin")
 
-        req.selective_kv_restore = None
+        cache.token_to_kv_pool_allocator.free.reset_mock()
         with patch.object(
             self.controller.l2_transfer_engine,
             "submit_host_to_device",
@@ -162,7 +174,7 @@ class TestSelectiveKVRestore(CustomTestCase):
         host = torch.randint(
             256, (2, 3, 2, 1, 656), dtype=torch.uint8, generator=generator
         )
-        for dtype in (torch.int8, torch.float8_e4m3fn):
+        for dtype in (torch.int8, torch.float8_e4m3fn, torch.bfloat16):
             with self.subTest(dtype=dtype):
                 device = torch.zeros((3, 2, 2, 1, 656), dtype=torch.uint8)
                 expected = device.clone()
@@ -232,6 +244,112 @@ class TestSelectiveKVRestore(CustomTestCase):
         first.release()
         self.assertEqual(self.events.count(("release", "first")), 1)
         self.assertEqual(self.events.count(("release", "second")), 1)
+
+    def test_tp_local_topk_crosses_requests_and_ignores_padding(self):
+        from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
+            plan_dsa_token_shard,
+        )
+
+        # TP4 splits seven queries into pairs. Rank 1 straddles two requests,
+        # rank 3 has only one query, and its padding names a valid host row.
+        lengths = [3, 2, 2]
+        for rank, topk, expected in (
+            (1, [[4], [5]], [(11, 100), (12, 201)]),
+            (3, [[6], [7]], [(13, 302)]),
+            (
+                None,
+                [[4], [4], [4], [5], [5], [6], [6], [7]],
+                [(11, 100), (12, 201), (13, 302)],
+            ),
+        ):
+            with self.subTest(rank=rank):
+                self.events.clear()
+                states = [self.state(range(i, i + 4), i) for i in (100, 200, 300)]
+                batch = SimpleNamespace(
+                    selective_kv_restores=states,
+                    extend_seq_lens_cpu=lengths,
+                    npu_indexer_topk_is_local=rank is not None,
+                )
+                if rank is not None:
+                    batch.npu_dsa_token_shard_plan = plan_dsa_token_shard(
+                        lengths, [11, 10, 10], 4, rank
+                    )
+                restore_module.restore_selected_main_kv(0, torch.tensor(topk), batch)
+                self.assertEqual(
+                    [e for e in self.events if e[0] == "copy"],
+                    [("copy", [row], [slot], [0, 1]) for row, slot in expected],
+                )
+                for state in states:
+                    self.assertFalse(state.materialized)
+                    state.release()
+
+    def test_batch_queues_before_sync_and_releases_all_on_failure(self):
+        for failure in (None, "enqueue_materialize", "finish_materialize"):
+            with self.subTest(failure=failure):
+                self.events.clear()
+                reqs = [
+                    SimpleNamespace(
+                        selective_kv_restore=self.state(range(i, i + 4), i),
+                        skip_radix_cache_insert=False,
+                    )
+                    for i in (100, 200, 300)
+                ]
+                if failure:
+                    with (
+                        patch.object(
+                            reqs[1].selective_kv_restore,
+                            failure,
+                            side_effect=RuntimeError("copy failed"),
+                        ),
+                        self.assertRaisesRegex(RuntimeError, "copy failed"),
+                    ):
+                        restore_module.materialize_selective_kv_restores(reqs)
+                else:
+                    restore_module.materialize_selective_kv_restores(reqs)
+                    first_sync = self.events.index(("index", "sync"))
+                    self.assertIn(
+                        ("copy", [11, 12, 13, 14], [300, 301, 302, 303], [2]),
+                        self.events[:first_sync],
+                    )
+                for req, tag in zip(reqs, (100, 200, 300)):
+                    self.assertEqual(self.events.count(("release", tag)), 1)
+                    self.assertIsNone(req.selective_kv_restore)
+                    completed = failure is None or (
+                        failure == "finish_materialize" and tag == 100
+                    )
+                    self.assertEqual(req.skip_radix_cache_insert, not completed)
+
+    def test_metrics_count_only_transferred_payload_once(self):
+        self.host_pool.page_size = 2
+        self.host_pool.index_k_buffer = torch.empty((2, 1, 2, 1, 8), dtype=torch.int8)
+        self.host_pool.index_k_scale_buffer = torch.empty((2, 1, 2, 1, 1))
+        metrics = Mock()
+        state = restore_module.SelectiveKVRestore(
+            self.controller,
+            {0: range(2)},
+            4,
+            torch.arange(4),
+            torch.arange(4),
+            lambda: None,
+            metrics=metrics,
+        )
+        start = Mock()
+        start.elapsed_time.return_value = 2.0
+        with patch(
+            "sglang.srt.mem_cache.l2_transfer.make_timing_event_pair",
+            return_value=(start, self.event("row"), True),
+        ):
+            self.restore_group(state, 0, torch.tensor([[4, 4]]))
+            state.release()
+            state.release()
+        metrics.increment_load_back_num_tokens.assert_called_once_with(
+            num_tokens=4, pool="kv"
+        )
+        # Index plus scales for all four tokens, one main row on two layers.
+        metrics.increment_load_back_num_bytes.assert_called_once_with(
+            4 * (8 + 4) + 2 * 8
+        )
+        metrics.observe_load_back_duration.assert_called_once_with(0.002)
 
     def test_partial_pages_skip_checkpoint_and_are_freed_after_host_release(self):
         from sglang.srt.mem_cache import common

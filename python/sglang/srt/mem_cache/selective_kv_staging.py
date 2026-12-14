@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from sglang.srt.utils.device import is_pin_memory_available
+
 
 class SelectiveKVStaging:
     def __init__(self, host, device, page_size, layer_count, chunk_size=4096):
@@ -13,7 +15,7 @@ class SelectiveKVStaging:
         self.layer_count = layer_count
         self.chunk_size = chunk_size
         self.device_module = torch.get_device_module(device.device)
-        pin = device.device.type != "cpu"
+        pin = is_pin_memory_available(device.device)
         width = self.host.shape[-1]
         self.rows = torch.empty(
             (2, chunk_size, width), dtype=torch.uint8, pin_memory=pin
@@ -66,7 +68,7 @@ class SelectiveKVStaging:
                     values = self.rows[row_slot, :n].to(
                         self.device.device, non_blocking=True
                     )
-                    self.device[layer].view(-1, width).view(torch.uint8).index_copy_(
+                    self.device[layer].view(torch.uint8).view(-1, width).index_copy_(
                         0, indices, values
                     )
                     copied += n * width

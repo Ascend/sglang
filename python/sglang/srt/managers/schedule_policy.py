@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 import os
 import random
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
@@ -79,7 +79,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
-from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.common import (
+    discard_unadmitted_restore,
+    match_kv_cache,
+    touch_waiting_prefix,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -2123,7 +2127,14 @@ class PrefillAdder:
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
+        with (
+            self._lock_node(req.last_node),
+            (
+                ExitStack()
+                if getattr(self.tree_cache, "selective_restore_groups", None)
+                else nullcontext()
+            ) as rollback,
+        ):
             admission = self._select_prefill_admission(
                 req,
                 total_tokens=total_tokens,
@@ -2205,6 +2216,10 @@ class PrefillAdder:
                         )
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
+                    if rollback is not None:
+                        rollback.callback(
+                            discard_unadmitted_restore, req, self.tree_cache
+                        )
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
                             InitLoadBackParams(
@@ -2287,6 +2302,8 @@ class PrefillAdder:
                     return AddReqResult.OTHER
 
             self._commit_prefill_admission(req, admission, state_slots)
+            if rollback is not None:
+                rollback.pop_all()
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()

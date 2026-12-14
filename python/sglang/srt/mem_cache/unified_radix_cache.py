@@ -380,6 +380,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
         self.selective_restore_groups = None
+        self.ongoing_selective_restores = set()
         self.host_pool_group = None  # set by attach_hybrid_pool_to_unified_cache
         # Host backups of restores whose host-to-device copies may still be in
         # flight, each with its copy's finish event; their host slots are
@@ -507,6 +508,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
         # In-flight restores still read their host slots; finish them first.
+        self._drain_selective_restores()
         self._discard_restore_backups()
         self.tree_core.reset()
         self.session_refs.reset()
@@ -703,7 +705,13 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.register_host_pool_entry(entry)
         self.sidecar_pool_specs.append(spec)
 
+    def _drain_selective_restores(self) -> None:
+        # release() removes its own entry after the last host read completes.
+        for restore in tuple(self.ongoing_selective_restores):
+            restore.release()
+
     def release_host_resources(self) -> None:
+        self._drain_selective_restores()
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
@@ -2550,17 +2558,19 @@ class UnifiedRadixCache(BasePrefixCache):
 
             def release_host():
                 self.dec_host_lock_ref(node_id, host_anchor_params)
+                self.ongoing_selective_restores.remove(restore)
 
             try:
                 restore = SelectiveKVRestore.try_start(
                     self, req, kv_xfer.host_indices, selective_hit_length, release_host
                 )
             except Exception:
-                release_host()
+                self.dec_host_lock_ref(node_id, host_anchor_params)
                 self.dec_lock_ref(node_id, ancestor_lock_params)
                 raise
             if restore is not None:
                 # The request retains the existing host pin until its last copy.
+                self.ongoing_selective_restores.add(restore)
                 req.selective_kv_restore = restore
                 self.dec_lock_ref(node_id, ancestor_lock_params)
                 return True
@@ -4836,6 +4846,7 @@ class UnifiedRadixCache(BasePrefixCache):
         return bool(
             self.ongoing_write_through
             or self.ongoing_load_back
+            or self.ongoing_selective_restores
             or self.ongoing_backup
             or self.ongoing_prefetch
             or (self.buffer_pipeline is not None and not self.buffer_pipeline.is_idle())

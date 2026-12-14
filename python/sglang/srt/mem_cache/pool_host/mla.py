@@ -801,6 +801,15 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
 
         staging = getattr(self, "_selective_staging", None)
         if staging is None:
+            if (
+                self.layout != "page_first_kv_split"
+                or self._native_buffers is None
+                or not self.k_buffer.is_contiguous()
+                or not self._native_buffers.k.is_contiguous()
+            ):
+                raise ValueError(
+                    "Selective KV staging requires contiguous page_first_kv_split buffers"
+                )
             staging = self._selective_staging = SelectiveKVStaging(
                 self.k_buffer, self._native_buffers.k, self.page_size, self.layer_num
             )

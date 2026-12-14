@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import ExitStack
 from typing import Callable
 
 import torch
@@ -86,8 +87,8 @@ class _MLAComponentSource:
             host_indices=host_indices,
             device_k=native.index_k if index else native.k,
             host_k=pool.index_k_buffer if index else pool.k_buffer,
-            device_v=native.v,
-            host_v=pool.v_buffer,
+            device_v=native.index_k.new_empty(0) if index else native.v,
+            host_v=pool.index_k_buffer.new_empty(0) if index else pool.v_buffer,
             device_index_k_scale=native.index_scales if index else None,
             host_index_k_scale=pool.index_k_scale_buffer if index else None,
             page_size=pool.page_size,
@@ -96,7 +97,15 @@ class _MLAComponentSource:
 
 class SelectiveKVRestore:
     def __init__(
-        self, controller, groups, prefix_start, host_rows, device_slots, release_host
+        self,
+        controller,
+        groups,
+        prefix_start,
+        host_rows,
+        device_slots,
+        release_host,
+        *,
+        metrics=None,
     ):
         self.controller = controller
         self.groups = groups
@@ -105,6 +114,9 @@ class SelectiveKVRestore:
         self.device_slots = device_slots
         self.device_slots_cpu = device_slots.cpu()
         self._release_host = release_host
+        self._metrics = metrics
+        self._bytes_copied = 0
+        self._timings = []
         self._index_ready = self._submit_component("index")
         self._last_row_copy = None
         self._main_ready = None
@@ -135,6 +147,7 @@ class SelectiveKVRestore:
                 host_rows,
                 slots,
                 release_host,
+                metrics=cache.metrics_collector,
             )
         except Exception:
             allocator.free(slots)
@@ -144,9 +157,17 @@ class SelectiveKVRestore:
         from sglang.srt.mem_cache.l2_transfer import L2Transfer
 
         entry = self.controller.mem_pool_host.anchor_entry
+        pool = entry.host_pool
+        if self._metrics is not None:
+            buffers = (
+                (pool.index_k_buffer, pool.index_k_scale_buffer)
+                if component == "index"
+                else (pool.k_buffer,)
+            )
+            page_bytes = sum(buf[0].nbytes for buf in buffers if buf is not None)
         # The supported SDMA layout uses physical CPU indices for both ends.
         transfer = L2Transfer(
-            _MLAComponentSource(entry.host_pool, component),
+            _MLAComponentSource(pool, component),
             entry.device_pool,
             self.host_rows,
             self.device_slots_cpu,
@@ -154,6 +175,10 @@ class SelectiveKVRestore:
         completion = self.controller.l2_transfer_engine.submit_host_to_device(
             [transfer], transfer_layer_id_max=1
         )
+        if self._metrics is not None:
+            self._bytes_copied += len(self.host_rows) // pool.page_size * page_bytes
+            if completion.timing_enabled:
+                self._timings.append((completion.start_event, completion.finish_event))
         return completion.finish_event
 
     def wait_for_index(self):
@@ -177,10 +202,17 @@ class SelectiveKVRestore:
 
     def _copy_main_rows(self, layers: range, offsets: torch.Tensor):
         host_pool = self.controller.mem_pool_host.anchor_entry.host_pool
-        if self._last_row_copy is None:
+        if self._metrics is not None:
+            from sglang.srt.mem_cache.l2_transfer import make_timing_event_pair
+
+            start, self._last_row_copy, timed = make_timing_event_pair()
+            if timed:
+                start.record()
+                self._timings.append((start, self._last_row_copy))
+        elif self._last_row_copy is None:
             self._last_row_copy = _make_device_event(self.device_slots.device)
         try:
-            host_pool.load_main_rows_for_layers(
+            self._bytes_copied += host_pool.load_main_rows_for_layers(
                 self.host_rows.index_select(0, offsets),
                 self.device_slots_cpu.index_select(0, offsets),
                 layers,
@@ -197,12 +229,14 @@ class SelectiveKVRestore:
             self._last_row_copy.synchronize()
 
     def enqueue_materialize(self):
-        """Enqueue missing main-KV row copies asynchronously before decode."""
+        """Order missing rows on the current stream. Reusing staging slots can block."""
         if self.materialized:
             return
         if self._main_ready is not None:
             return
-        self._wait_for_copies()
+        self._index_ready.wait()
+        if self._last_row_copy is not None:
+            self._last_row_copy.wait()
         try:
             for layer_id, layers in self.groups.items():
                 loaded = self._loaded_offsets.get(layer_id)
@@ -257,40 +291,71 @@ class SelectiveKVRestore:
             self._main_ready.synchronize()
         self._release_host()
         self._release_host = None
+        if self._metrics is not None:
+            from sglang.srt.mem_cache.hicache_storage import PoolName
+
+            self._metrics.increment_load_back_num_tokens(
+                num_tokens=len(self.host_rows), pool=PoolName.KV.value
+            )
+            self._metrics.increment_load_back_num_bytes(self._bytes_copied)
+            # Exclude model execution between separate groups of copies.
+            if self._timings:
+                duration_ms = sum(
+                    start.elapsed_time(end) for start, end in self._timings
+                )
+                self._metrics.observe_load_back_duration(duration_ms / 1000)
+
+
+def _discard_partial_restore(req):
+    # The request row owns the slots, but partial KV must never be published.
+    req.skip_radix_cache_insert = True
+    req.selective_kv_restore.release()
+    req.selective_kv_restore = None
 
 
 def materialize_selective_kv_restores(reqs) -> None:
-    """Pipeline missing main-KV transfers across all requests before synchronizing."""
-    active = [
-        req.selective_kv_restore for req in reqs if req.selective_kv_restore is not None
-    ]
-    if not active:
-        return
-    for state in active:
-        state.enqueue_materialize()
-    for req in reqs:
-        if req.selective_kv_restore is not None:
+    """Queue each request's missing rows before draining the batch."""
+    active = [req for req in reqs if req.selective_kv_restore is not None]
+    try:
+        for req in active:
+            req.selective_kv_restore.enqueue_materialize()
+        for req in active:
             req.selective_kv_restore.finish_materialize()
             req.selective_kv_restore = None
+    except BaseException:
+        # Drain the rest of the batch even if one of the releases fails.
+        with ExitStack() as cleanup:
+            for req in active:
+                if req.selective_kv_restore is not None:
+                    cleanup.callback(_discard_partial_restore, req)
+        raise
 
 
 def restore_selected_main_kv(layer_id, topk, forward_batch):
     states = forward_batch.selective_kv_restores
     if states is None:
         return
-    lengths = forward_batch.extend_seq_lens_cpu
+    if getattr(forward_batch, "npu_indexer_topk_is_local", False):
+        # The indexer and attention use the same cached TP plan. query_lens
+        # includes zeros for requests outside this rank and excludes padding.
+        plan = getattr(forward_batch, "npu_dsa_token_shard_plan", None)
+        lengths = plan.query_lens if plan is not None else None
+    else:
+        lengths = forward_batch.extend_seq_lens_cpu
+    query_count = sum(lengths) if lengths is not None else 0
     if (
         lengths is None
         or len(states) != len(lengths)
         or topk is None
         or topk.ndim < 2
-        or topk.shape[0] != sum(lengths)
+        or topk.shape[0] < query_count
     ):
         for state in states:
             if state is not None:
                 state.restore_full_main()
         return
 
+    topk = topk[:query_count]
     # Build per-request selection masks on device first and coalesce into a
     # single D2H transfer so later requests do not stall behind earlier H2D DMAs.
     pending = []
@@ -298,7 +363,7 @@ def restore_selected_main_kv(layer_id, topk, forward_batch):
     start = 0
     for state, length in zip(states, lengths):
         end = start + length
-        if state is not None and not state.materialized and len(state.host_rows) > 0:
+        if length and state is not None and not state.materialized:
             masks.append(
                 _build_host_selection_mask(
                     topk[start:end], state.prefix_start, len(state.host_rows)
@@ -380,13 +445,17 @@ def configure_selective_restore(cache):
     ):
         raise ValueError(
             "Selective HiCache restore requires Ascend arch22 or arch35 DSA "
-            "with resident FULL-only L2, kernel_ascend IO, overlap disabled, and no "
+            "with SGLANG_HICACHE_HOST_MEM_BACKEND=none, resident FULL-only L2, "
+            "kernel_ascend IO, overlap disabled, and no "
             "speculative decoding, PP/CP/DP attention, sessions, sparse offload or external storage"
         )
     anchor = controller.mem_pool_host.anchor_entry
     pool = anchor.host_pool
     if (
         not isinstance(pool, MLATokenToKVPoolHost)
+        or not pool.pin_memory
+        or cache.token_to_kv_pool_allocator.page_size != pool.page_size
+        or cache.token_to_kv_pool_allocator.hands_out_virtual_ids
         or pool.layout != "page_first_kv_split"
         or pool._is_dummy
         # The host pool exports this packed-record flag for both INT8 and FP8.
@@ -402,13 +471,16 @@ def configure_selective_restore(cache):
         or pool._target_layer_indices != tuple(range(pool.layer_num))
     ):
         raise ValueError(
-            "Selective HiCache restore requires an unsharded packed INT8 or FP8 "
-            "MLA pool with physical slots"
+            "Selective HiCache restore requires a pinned, unsharded packed INT8 or FP8 "
+            "MLA pool with physical slots and matching host and device page sizes"
         )
     native = pool._native_buffers
     if (
         native is None
         or native.index_k is None
+        or pool.index_k_buffer is None
+        or not pool.index_k_buffer.is_contiguous()
+        or not native.index_k.is_contiguous()
         or native.index_k.shape[2] != pool.page_size
         or native.v is None
         or native.v.numel() != 0
@@ -416,7 +488,8 @@ def configure_selective_restore(cache):
         or not pool.k_buffer.is_contiguous()
     ):
         raise ValueError(
-            "Selective HiCache restore requires packed main KV and uncompressed index-K"
+            "Selective HiCache restore requires contiguous packed main KV and "
+            "contiguous uncompressed index-K"
         )
     groups = anchor_groups(
         pool.layer_num, lambda layer: dsa_layer_skips_topk(config, layer)

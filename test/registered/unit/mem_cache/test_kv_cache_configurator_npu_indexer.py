@@ -129,6 +129,10 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
                 )
                 with (
                     patch.object(pc, "_is_npu", True),
+                    patch(
+                        "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                        return_value=kv_dtype == torch.float8_e4m3fn,
+                    ),
                     patch.object(
                         pc,
                         "get_exec",
@@ -177,6 +181,24 @@ class TestNPUIndexerInt8Cache(CustomTestCase):
                 kv_cache_dim=kv_cache_dim,
                 indexer_quant_mode=indexer_quant_mode,
             )
+
+    def test_bf16_override_rejects_int8_indexer_and_layer_split(self):
+        from sglang.srt.arg_groups import kv_cache_hook
+
+        with kv_cache_hook.envs.SGLANG_NPU_DSA_INDEXER_KV_BF16.override(True):
+            for dtype, split, flag in (
+                ("int8", False, "--indexer-kv-cache-dtype"),
+                (None, True, "--enable-dsa-cache-layer-split"),
+            ):
+                cfg = SimpleNamespace(
+                    indexer_kv_cache_dtype=dtype, enable_dsa_cache_layer_split=split
+                )
+                with (
+                    self.subTest(flag=flag),
+                    patch.object(kv_cache_hook, "resolving_view", return_value=cfg),
+                    self.assertRaisesRegex(ValueError, flag),
+                ):
+                    kv_cache_hook.handle_indexer_kv_cache_compatibility(object())
 
     def test_int8_mode_rejects_hierarchical_cache_in_server_args(self):
         from sglang.srt.arg_groups import kv_cache_hook

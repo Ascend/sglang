@@ -381,6 +381,18 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
     req.kv.retraction_backup = None
 
 
+def discard_unadmitted_restore(req: Req, tree_cache: BasePrefixCache) -> None:
+    """Release private load-back slots before a request row takes ownership."""
+    state = getattr(req, "selective_kv_restore", None)
+    if state is None or req.kv.holds_kv:
+        return
+    state.release()
+    tree_cache.token_to_kv_pool_allocator.free(state.device_slots)
+    req.selective_kv_restore = None
+    req.prefix_len = state.prefix_start
+    req.host_loaded_length = 0
+
+
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
