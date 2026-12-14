@@ -2281,6 +2281,8 @@ class Envs:
     SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Draft-only BF16 transpose BMM on NPU (A3 & A5).
+    SGLANG_NPU_DSPARK_BF16_WO_A = EnvBool(False)
     # DSpark static verify: build the target verify metadata on a side stream beside the
     # draft graph (needs the glue switch above).
     SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(
