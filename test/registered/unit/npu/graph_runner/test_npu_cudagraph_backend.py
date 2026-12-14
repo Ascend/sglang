@@ -1,6 +1,8 @@
 """CPU unit tests for the NPU CUDA-graph backend's Python orchestration."""
 
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
@@ -91,6 +93,79 @@ def _make_decode_runner(raw_bs=2, bs=2):
 
 
 class TestNPUCudaGraphBackend(unittest.TestCase):
+    def test_first_replay_of_each_shape_waits_for_pending_input_update(self):
+        backend, _ = _make_backend()
+        self.addCleanup(backend.cleanup)
+        graph = mock.Mock()
+        shape_key = ShapeKey(size=2)
+        backend._replayed_graph_keys.add(ShapeKey(size=1))
+        backend._graphs[shape_key] = graph
+        backend._outputs[shape_key] = "output"
+        waiting_for_update = Event()
+
+        class PendingUpdate(Future):
+            def result(self, timeout=None):
+                waiting_for_update.set()
+                return super().result(timeout=timeout)
+
+        update = PendingUpdate()
+        with (
+            mock.patch.object(backend._update_executor, "submit", return_value=update),
+            ThreadPoolExecutor(max_workers=1) as caller,
+        ):
+            replay = caller.submit(
+                backend.replay_with_input_update,
+                shape_key,
+                seq_lens=[7, 9],
+                attr_name="seq_lens",
+            )
+            try:
+                self.assertTrue(waiting_for_update.wait(timeout=5))
+                graph.replay.assert_not_called()
+            finally:
+                update.set_result(None)
+            self.assertEqual(replay.result(timeout=5), "output")
+        graph.replay.assert_called_once_with()
+
+    def test_later_replay_keeps_input_update_overlapped(self):
+        backend, _ = _make_backend()
+        self.addCleanup(backend.cleanup)
+        graph = mock.Mock()
+        shape_key = ShapeKey(size=2)
+        backend._graphs[shape_key] = graph
+        backend._outputs[shape_key] = "output"
+        backend.replay_with_input_update(
+            shape_key, seq_lens=[7, 9], attr_name="seq_lens"
+        )
+        graph.reset_mock()
+        update = mock.Mock()
+        update.result.side_effect = lambda: graph.replay.assert_called_once_with()
+        with mock.patch.object(backend._update_executor, "submit", return_value=update):
+            self.assertEqual(
+                backend.replay_with_input_update(
+                    shape_key, seq_lens=[8, 10], attr_name="seq_lens"
+                ),
+                "output",
+            )
+        update.result.assert_called_once_with()
+
+    def test_first_replay_does_not_launch_graph_when_input_update_fails(self):
+        backend, runner = _make_backend()
+        self.addCleanup(backend.cleanup)
+        graph = mock.Mock()
+        graph.update.side_effect = RuntimeError("input update failed")
+        shape_key = ShapeKey(size=2)
+        backend._graphs[shape_key] = graph
+        backend._outputs[shape_key] = "output"
+
+        with self.assertRaisesRegex(RuntimeError, "input update failed"):
+            backend.replay_with_input_update(
+                shape_key, seq_lens=[7, 9], attr_name="seq_lens"
+            )
+
+        graph.replay.assert_not_called()
+        runner.device_module.Event.assert_not_called()
+
     def test_replay_update_converts_legacy_sequence_lengths_to_int32_tensor(self):
         backend, runner = _make_backend()
         graph = mock.Mock()
