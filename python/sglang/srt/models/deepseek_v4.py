@@ -1469,14 +1469,13 @@ class MQALayer(MqaAttentionBase):
             # rounding the table once equals rounding each gathered element.
             rope.ensure_tables(torch.float32)
             rope.ensure_tables(torch.bfloat16)
-            # npu_rms_norm has no weight-free overload; the per-head q norm
-            # reads this cached ones vector instead of paying a per-call
-            # alloc + fill.
-            self.register_buffer(
-                "q_rms_norm_ones",
-                torch.ones(self.head_dim, dtype=torch.bfloat16),
-                persistent=False,
-            )
+            if self.q_head_norm:
+                # npu_rms_norm requires a weight even for unweighted RMSNorm.
+                self.register_buffer(
+                    "q_rms_norm_ones",
+                    torch.ones(self.head_dim, dtype=torch.bfloat16),
+                    persistent=False,
+                )
 
         if _is_hip:
             cos_cache = (
@@ -2161,7 +2160,9 @@ class MQALayer(MqaAttentionBase):
             stream_q.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            # V4.1 keeps the low-rank norm before wq_b and skips this one.
+            if self.q_head_norm:
+                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
