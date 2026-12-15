@@ -451,6 +451,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     tokens_per_request=self.captured_req_width,
                 )
             )
+        if (
+            self.attention_graph_variants is None
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not model_runner.is_draft_worker
+            and self.device == "npu"
+            and envs.SGLANG_NPU_DSV41_PAGED_INDEXER.get()
+        ):
+            import os as _os
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+            from sglang.srt.layers.attention.graph_variants import (
+                A3PagedIndexerGraphVariants,
+            )
+
+            min_seq = int(_os.getenv("SGLANG_NPU_DSV41_PAGED_INDEXER_MIN_SEQ", "24576"))
+            if is_npu_arch22() and min_seq > 0:
+                self.attention_graph_variants = A3PagedIndexerGraphVariants(min_seq=min_seq)
+                self.attention_variant_sizes = None
         # A sharded-verify target captures both logits formats; each batch picks one.
         self._verify_logits_processor = (
             _sharded_verify_logits_processor(model_runner.model)

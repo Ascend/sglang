@@ -191,3 +191,46 @@ def create_dsv41_candidate_graph_variants(
         # The verify backend adds this width to committed CPU lengths.
         verify_extra_tokens=captured_req_width if dspark_target_verify else 0,
     )
+
+
+A3_SPARSE_INDEXER_VARIANT = "a3_sparse_idx"
+A3_PAGED_INDEXER_VARIANT = "a3_paged_idx"
+
+
+@dataclass(frozen=True)
+class A3PagedIndexerGraphVariants:
+    """Ascend A3 DSV4.1 dual-regime target-verify graphs keyed by max seq_len.
+
+    Short prefixes (<= min_seq, e.g. 16K) run native SparseLightningIndexer
+    (~2.53 ms/step); long prefixes (> min_seq, e.g. 64K) run paged
+    LightningIndexerV2 (~11 ms/step vs 82.9+ ms/step for SparseLightningIndexer).
+    Zero D2H sync on replay: reads host seq_lens_cpu / upper bound / seq_lens_sum.
+    """
+
+    min_seq: int = 24576
+    capture_labels: ClassVar[tuple[str, ...]] = (
+        A3_SPARSE_INDEXER_VARIANT,
+        A3_PAGED_INDEXER_VARIANT,
+    )
+
+    def select(self, forward_batch: ForwardBatch) -> str:
+        max_seq = None
+        lengths = getattr(forward_batch, "seq_lens_cpu", None)
+        if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
+            max_seq = int(lengths.max())
+        if max_seq is None:
+            max_seq = getattr(forward_batch, "max_seq_len_host", None)
+        if max_seq is None:
+            max_seq = getattr(
+                getattr(forward_batch, "spec_info", None),
+                "candidate_max_seq_len_upper_bound",
+                None,
+            )
+        if max_seq is None:
+            seq_sum = getattr(forward_batch, "seq_lens_sum", None)
+            bs = getattr(forward_batch, "batch_size", 0)
+            if seq_sum is not None and bs > 0:
+                max_seq = int(seq_sum) // int(bs)
+        if max_seq is None:
+            return A3_PAGED_INDEXER_VARIANT
+        return A3_PAGED_INDEXER_VARIANT if max_seq > self.min_seq else A3_SPARSE_INDEXER_VARIANT

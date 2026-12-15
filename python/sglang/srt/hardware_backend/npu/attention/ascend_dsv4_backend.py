@@ -1940,17 +1940,34 @@ class LowRatioCompressAscendBackendMixin:
             return False
         mode = forward_batch.forward_mode
         if mode.is_target_verify():
+            from sglang.srt.layers.attention.graph_variants import (
+                A3_PAGED_INDEXER_VARIANT,
+                A3_SPARSE_INDEXER_VARIANT,
+            )
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_capture_attention_variant,
+            )
+
+            variant = get_capture_attention_variant()
+            if variant == A3_SPARSE_INDEXER_VARIANT:
+                return False
+            if variant == A3_PAGED_INDEXER_VARIANT:
+                return True
             return True
         # Keep full prefills and padded queries on the native sparse indexer.
-        if mode != ForwardMode.EXTEND or rows > 512:
+        if mode != ForwardMode.EXTEND:
             return False
         prefix = forward_batch.extend_prefix_lens_cpu
-        return (
-            prefix is not None
-            and len(prefix) > 0
-            and min(prefix) >= 8192
-            and self._dsv41_query_row_count(forward_batch) == rows
-        )
+        if (
+            prefix is None
+            or len(prefix) == 0
+            or self._dsv41_query_row_count(forward_batch) != rows
+        ):
+            return False
+        min_prefix = min(prefix)
+        if rows <= 512:
+            return min_prefix >= 8192
+        return rows <= 4096 and min_prefix >= 24576
 
     def _dsv41_index_qsli_topk(self, layer, x, q_lora, pos, forward_batch):
         """Level two: rescore the published candidate blocks with this layer's Q.
@@ -2051,8 +2068,16 @@ class LowRatioCompressAscendBackendMixin:
                                 "candidate_block_size": indexer.candidate_block_size,
                             },
                         )
+                    k_dup_fn = getattr(self.token_to_kv_pool, "get_index_k_dup", None)
+                    k_dup = k_dup_fn(layer.layer_id) if k_dup_fn is not None else None
                     return score_a3_candidate_pages(
-                        ops.indexer, q_packed, k, w, plan, self._dsv4_index_topk
+                        ops.indexer,
+                        q_packed,
+                        k,
+                        w,
+                        plan,
+                        self._dsv4_index_topk,
+                        virtual_keys=k_dup,
                     )
             indices, _ = ops.sparse_indexer(
                 q_packed,
@@ -4023,7 +4048,7 @@ class DeepseekV4AscendAttnBackend(
             if ragged_layout is not None
             else bs
         )
-        if in_capture:
+        if in_capture and metadata_key not in self.graph_metadata:
             self._init_dsv4_graph_metadata(
                 metadata_key=metadata_key,
                 forward_batch=forward_batch,
