@@ -21,6 +21,7 @@ from typing import List, Optional, Tuple
 
 import torch
 import torch_npu
+from sglang.srt.environ import envs
 from sgl_kernel_npu.operators.mem_cache import (
     kv_compress_epilog,
     kv_compress_epilog_v2,
@@ -145,7 +146,7 @@ except Exception:
     _HAS_TRITON_DSV41_SCATTER = False
 
 
-def _write_dsv41_bf16_rows(buf, loc, cache):
+def _write_dsv41_bf16_rows(buf, loc, cache, dup_buf=None):
     """Fixed-shape A3 scatter; page zero is reserved for padding, never live KV."""
     dim = buf.shape[-1]
     rows = buf.view(-1, 1, dim)
@@ -172,6 +173,15 @@ def _write_dsv41_bf16_rows(buf, loc, cache):
         if values_2d.stride(1) != 1:
             values_2d = values_2d.contiguous()
         block_d = _triton.next_power_of_2(dim)
+        if dup_buf is not None and dup_buf.is_npu and dup_buf.is_contiguous():
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_a3_fused_ops import (
+                HAS_TRITON_A3_FUSED_OPS,
+                scatter_dsv41_bf16_rows_dup,
+            )
+
+            if HAS_TRITON_A3_FUSED_OPS:
+                scatter_dsv41_bf16_rows_dup(rows, dup_buf, slots_raw, values_2d, dim)
+                return
         grid = (min(num_rows, 40),)
         _scatter_dsv41_bf16_rows_kernel[grid](
             rows,
@@ -409,6 +419,12 @@ class NPUDeepSeekV4IndexerPool(DeepSeekV4IndexerPool):
     def get_index_k(self, layer_id: int) -> torch.Tensor:
         return self.index_k_buffer[layer_id]
 
+    def get_index_k_dup(self, layer_id: int) -> Optional[torch.Tensor]:
+        item = self.layer_mapping[layer_id]
+        pool = self._indexer_pool(item.compress_ratio)
+        fn = getattr(pool, "get_index_k_dup", None)
+        return fn(item.compress_layer_id) if fn is not None else None
+
     def get_index_scale(self, layer_id: int) -> torch.Tensor:
         return self.index_scale_buffer[layer_id]
 
@@ -469,6 +485,23 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
 
     def __init__(self, *args, kernel_page_size: int, **kwargs):
         super().__init__(*args, kernel_page_size=kernel_page_size, **kwargs)
+        self.index_k_dup_buffer = None
+        if (
+            not is_npu_arch35()
+            and envs.SGLANG_NPU_DSV41_PAGED_INDEXER.get()
+            and kernel_page_size == 64
+            and getattr(self, "index_k_buffer", None) is not None
+            and len(self.index_k_buffer) > 1
+        ):
+            self.index_k_dup_buffer = [None]
+            for buf in self.index_k_buffer[1:]:
+                self.index_k_dup_buffer.append(
+                    torch.zeros(
+                        (buf.shape[0] * 4, 16, 1, buf.shape[-1]),
+                        dtype=buf.dtype,
+                        device=buf.device,
+                    )
+                )
 
     def _npu_index_row_dims(self) -> Tuple[int, int, torch.dtype, torch.dtype]:
         assert self.index_head_dim > 0, self.index_head_dim
@@ -486,7 +519,17 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         if is_npu_arch35():
             return super().set_index_k_scale(layer_id, loc, index_k, index_k_scale)
         assert index_k_scale is None, "A3 V4.1 index K is unquantized BF16"
-        _write_dsv41_bf16_rows(self.index_k_buffer[layer_id], loc, index_k)
+        dup = (
+            self.index_k_dup_buffer[layer_id]
+            if self.index_k_dup_buffer is not None and layer_id < len(self.index_k_dup_buffer)
+            else None
+        )
+        _write_dsv41_bf16_rows(self.index_k_buffer[layer_id], loc, index_k, dup_buf=dup)
+
+    def get_index_k_dup(self, layer_id):
+        if self.index_k_dup_buffer is not None and layer_id < len(self.index_k_dup_buffer):
+            return self.index_k_dup_buffer[layer_id]
+        return None
 
 
 class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):

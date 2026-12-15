@@ -979,6 +979,7 @@ def _post_fusion(
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
+    stats_stream: Optional[torch.cuda.Stream] = None,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
@@ -1081,6 +1082,71 @@ def _post_fusion(
             next.norm.variance_epsilon,
         )
         return HcState(updated, pre, HcNormed(normalized))
+    if (
+        _is_npu
+        and next is not None
+        and next.norm_fusable
+        and next.hc is not None
+        and stats_stream is not None
+        and not is_npu_arch35()
+        and cfg.pre_from_prev
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and 0 < y.shape[0] <= 512
+        and y.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and y.is_contiguous()
+        and residual.is_contiguous()
+        and post_mix.is_contiguous()
+        and comb.is_contiguous()
+        and pre.is_contiguous()
+        and next.norm.weight.dtype == torch.bfloat16
+        and next.norm.weight.is_contiguous()
+        and not next.norm.cast_x_before_out_mul
+        and next.norm.variance_size_override is None
+    ):
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_a3_fused_ops import (
+            HAS_TRITON_A3_FUSED_OPS,
+            npu_mhc_post_combine_norm,
+        )
+
+        if HAS_TRITON_A3_FUSED_OPS:
+            updated, normalized = npu_mhc_post_combine_norm(
+                y,
+                residual,
+                post_mix,
+                comb,
+                pre,
+                next.norm.weight,
+                next.norm.variance_epsilon,
+            )
+            from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
+
+            next_hc = next.hc
+            next_cfg = next_hc.cfg
+            main_stream = torch.npu.current_stream()
+            stats_stream.wait_stream(main_stream)
+            updated.record_stream(stats_stream)
+            pre.record_stream(stats_stream)
+            with torch.npu.stream(stats_stream):
+                _, next_post, next_comb, next_pre = mhc_pre_dpskv4(
+                    updated,
+                    next_hc.fn,
+                    next_hc.scale,
+                    next_hc.base,
+                    next_cfg.mult,
+                    next_cfg.sinkhorn_iters,
+                    next_cfg.eps,
+                    next_cfg.rms_eps,
+                    pre_mix=pre,
+                    return_pre=True,
+                )
+            next_pre.record_stream(main_stream)
+            next_post.record_stream(main_stream)
+            next_comb.record_stream(main_stream)
+            return HcState(
+                updated, pre, HcNormed(normalized), (next_pre, next_post, next_comb)
+            )
     return HcState(post(cfg, y, residual, post_mix, comb), pre)
 
 
@@ -1116,7 +1182,7 @@ def run_attn_post(
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    return _post_fusion(hc, out, residual, coefficients, next, stats_stream=stats_stream)
 
 
 def run_moe_post(
@@ -1199,4 +1265,4 @@ def run_moe_post(
         ):
             out += pieces.shared
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    return _post_fusion(hc, out, residual, coefficients, next, stats_stream=stats_stream)
