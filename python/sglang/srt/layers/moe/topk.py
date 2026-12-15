@@ -1905,13 +1905,21 @@ def _mask_topk_ids_padded_region(
         topk_ids[_padded_row_mask(topk_ids, num_token_non_padded), :] = fill_value
 
 
+def _is_npu_arch22() -> bool:
+    if not _is_npu:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+    return is_npu_arch22()
+
+
 def _zero_topk_weights_padded_region(
     topk_weights: torch.Tensor,
     num_token_non_padded: Optional[torch.Tensor] = None,
 ):
     if num_token_non_padded is None:
         return
-    if not topk_weights.is_cuda and not _is_npu:
+    if not topk_weights.is_cuda and not _is_npu_arch22():
         topk_weights.masked_fill_(
             _padded_row_mask(topk_weights, num_token_non_padded)[:, None], 0.0
         )

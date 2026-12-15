@@ -2102,17 +2102,24 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return
         # NPU: one _foreach_copy_ launch instead of two aten::copy_ (the Triton
-        # small_copy above is CUDA-only). Both destinations are contiguous
-        # static replay buffers; the sources are the step's tensors.
+        # small_copy above is CUDA-only). Restrict to matching-dtype contiguous
+        # tensors so models with non-contiguous or mixed-dtype positions fall
+        # back safely to elementwise copy_.
         if prefilled is None and torch.device(self.device).type == "npu":
-            torch._foreach_copy_(
-                [
-                    self.buffers.input_ids[: self.raw_num_token],
-                    self.buffers.positions[: self.raw_num_token],
-                ],
-                [forward_batch.input_ids, forward_batch.positions],
-            )
-            return
+            dst_ids = self.buffers.input_ids[: self.raw_num_token]
+            dst_pos = self.buffers.positions[: self.raw_num_token]
+            src_ids = forward_batch.input_ids
+            src_pos = forward_batch.positions
+            if (
+                src_ids.dtype == dst_ids.dtype
+                and src_pos.dtype == dst_pos.dtype
+                and src_ids.shape == dst_ids.shape
+                and src_pos.shape == dst_pos.shape
+                and src_ids.is_contiguous()
+                and src_pos.is_contiguous()
+            ):
+                torch._foreach_copy_([dst_ids, dst_pos], [src_ids, src_pos])
+                return
         if prefilled is None or forward_batch.input_ids is not prefilled[0]:
             self.buffers.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
         if prefilled is None or forward_batch.positions is not prefilled[1]:

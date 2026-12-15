@@ -624,17 +624,20 @@ def _apply_wo_a_bf16_matmul(
         and o.dtype == wo_a.dtype == torch.bfloat16
         and wo_a.is_contiguous()
     ):
-        if o.is_contiguous():
-            import torch_npu
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 
-            return torch_npu.npu_transpose_batchmatmul(
-                o,
-                wo_a,
-                perm_x1=(1, 0, 2),
-                perm_x2=(0, 2, 1),
-                perm_y=(1, 0, 2),
-            )
-        return torch.bmm(o.transpose(0, 1), wo_a.transpose(1, 2)).transpose(0, 1)
+        if is_npu_arch22():
+            if o.is_contiguous():
+                import torch_npu
+
+                return torch_npu.npu_transpose_batchmatmul(
+                    o,
+                    wo_a,
+                    perm_x1=(1, 0, 2),
+                    perm_x2=(0, 2, 1),
+                    perm_y=(1, 0, 2),
+                )
+            return torch.bmm(o.transpose(0, 1), wo_a.transpose(1, 2)).transpose(0, 1)
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 

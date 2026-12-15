@@ -2939,6 +2939,11 @@ class LowRatioCompressAscendBackendMixin:
             "dsv41_win_topk_length",
             torch.zeros((t, 1), dtype=torch.int32, device=device),
         )
+        setattr(
+            metadata,
+            "dsv41_seq_lens_dev_buf",
+            torch.zeros(bs, dtype=torch.int32, device=device),
+        )
         if not hasattr(metadata, "kernel_metadata") or metadata.kernel_metadata is None:
             metadata.kernel_metadata = {}
         if not is_npu_arch35():
@@ -4010,9 +4015,11 @@ class DeepseekV4AscendAttnBackend(
         # Arch22 keeps AICPU kernel metadata eager so tiling tracks seq_lens.
         for bad, why in (
             (not is_npu_arch35(), "not arch35 (A3 AICPU metadata)"),
+            (self._is_dspark_draft_worker, "a draft runner"),
             (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
             (not self._is_dspark_algorithm, "not DSpark"),
             (self.needs_cpu_seq_lens, "host sequence lengths"),
+            (self.request_window is not None, "a request window"),
             (get_parallel().attn_cp_size != 1, "context parallelism"),
             (
                 read_ragged_verify_mode() is not RaggedVerifyMode.STATIC,
@@ -4048,7 +4055,22 @@ class DeepseekV4AscendAttnBackend(
             if ragged_layout is not None
             else bs
         )
-        if in_capture and metadata_key not in self.graph_metadata:
+        tokens_per_req = (
+            self._dsv4_graph_tokens_per_req
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            else 1
+        )
+        capture_sig = (forward_batch.forward_mode, tokens_per_req)
+        existing = self.graph_metadata.get(metadata_key)
+        reuse_existing = (
+            existing is not None
+            and ragged_layout is None
+            and getattr(existing, "_dsv4_capture_sig", None) == capture_sig
+        )
+        if in_capture and not reuse_existing:
             self._init_dsv4_graph_metadata(
                 metadata_key=metadata_key,
                 forward_batch=forward_batch,
@@ -4248,6 +4270,7 @@ class DeepseekV4AscendAttnBackend(
                 self._dsv41_a3_draft_kernel_metadata(bs, metadata=metadata)
             )
 
+        metadata._dsv4_capture_sig = (forward_mode, tokens_per_req)
         self.graph_metadata[metadata_key] = metadata
 
     def _copy_page_table_into_graph(self, key: str, src: torch.Tensor) -> None:
@@ -4329,6 +4352,14 @@ class DeepseekV4AscendAttnBackend(
             tail = torch.arange(dst.numel(), device=dst.device) >= kept
             dst.masked_fill_(tail, fill)
 
+    @staticmethod
+    def _is_npu_stream_capturing(device: torch.device) -> bool:
+        return (
+            torch.device(device).type == "npu"
+            and hasattr(torch, "npu")
+            and torch.npu.is_current_stream_capturing()
+        )
+
     def _build_dsv4_graph_replay_ctx(self, forward_batch: ForwardBatch):
         graph_mode = forward_batch.forward_mode
         runtime_mode = getattr(forward_batch, "actual_forward_mode", None) or graph_mode
@@ -4337,11 +4368,12 @@ class DeepseekV4AscendAttnBackend(
 
         raw_bs = bs - num_padding
         seq_lens_cpu = forward_batch.seq_lens_cpu
-        # Mirrorless replay: no host mirror; live/final derivations stay on
-        # device and the ctx *_cpu fields may hold device tensors.
-        mirrorless = seq_lens_cpu is None
-
         device = forward_batch.seq_lens.device
+        is_capturing_glue = self._is_npu_stream_capturing(device)
+        # Mirrorless replay (or MetadataGlueGraph capture): no host mirror;
+        # live/final derivations stay strictly on device so graph capture never
+        # records H2D copies from ephemeral host tensors.
+        mirrorless = seq_lens_cpu is None or is_capturing_glue
         tokens_per_bs = (
             self._dsv4_graph_tokens_per_req
             if graph_mode.is_target_verify() or graph_mode.is_draft_extend_v2()
@@ -4369,8 +4401,14 @@ class DeepseekV4AscendAttnBackend(
                 live_seq_lens_cpu = torch.zeros_like(raw_seq_lens)
                 final_seq_lens_cpu = live_seq_lens_cpu
             elif graph_mode.is_target_verify():
-                live_seq_lens_cpu = torch.zeros_like(raw_seq_lens)
-                live_seq_lens_cpu[:raw_bs] = raw_seq_lens[:raw_bs]
+                if is_capturing_glue or raw_bs == bs:
+                    # Padded replay slots already carry seq_lens == 0 from
+                    # buffer_registry.fill_from; avoid baking Python raw_bs
+                    # into a padded MetadataGlueGraph keyed only by padded bs.
+                    live_seq_lens_cpu = raw_seq_lens
+                else:
+                    live_seq_lens_cpu = torch.zeros_like(raw_seq_lens)
+                    live_seq_lens_cpu[:raw_bs] = raw_seq_lens[:raw_bs]
                 if ragged_layout is not None:
                     effective_verify_lens_cpu = verify_lens_cpu.clone()
                     effective_verify_lens_cpu[raw_bs:].zero_()
@@ -4481,6 +4519,7 @@ class DeepseekV4AscendAttnBackend(
             runtime_mode=runtime_mode,
             is_idle_replay=is_idle_replay,
             mirrorless=mirrorless,
+            is_capturing_glue=is_capturing_glue,
             has_compress=has_compress,
             bs=bs,
             raw_bs=raw_bs,
@@ -4551,7 +4590,14 @@ class DeepseekV4AscendAttnBackend(
                 # Mirrorless replay already has the final int32 lengths on device.
                 # Keep zero-length padding for QLI. The attention buffer below
                 # clamps those rows to one and cannot supply the same bounds.
-                fm.seq_lens_cpu_int = attn_seq_lens
+                # Refresh the persistent buffer in place when available so the
+                # address stays stable across MetadataGlueGraph warmup/capture.
+                dev_buf = getattr(fm, "dsv41_seq_lens_dev_buf", None)
+                if dev_buf is not None and dev_buf.shape == attn_seq_lens.shape:
+                    dev_buf.copy_(attn_seq_lens)
+                    fm.seq_lens_cpu_int = dev_buf
+                else:
+                    fm.seq_lens_cpu_int = attn_seq_lens
             else:
                 fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
                     int(ctx.final_seq_lens_cpu.numel())
@@ -4818,21 +4864,26 @@ class DeepseekV4AscendAttnBackend(
             fm.block_tables_swa if fm.block_tables_swa is not None else fm.block_tables
         )
         max_seq_len_host = getattr(ctx.forward_batch, "max_seq_len_host", None)
-        if ctx.bs > 0 and not ctx.mirrorless:
-            max_len = int(ctx.final_seq_lens_cpu.max())
-            max_seq_pages = (max_len + self.page_size - 1) // self.page_size
-            if 0 < max_seq_pages < swa_src.shape[1]:
-                swa_src = swa_src[:, :max_seq_pages]
-        elif ctx.bs > 0 and max_seq_len_host:
-            # Mirrorless: same width _apply_dsv4_graph_metadata wrote (hint + 1 page slack).
-            max_seq_pages = min(
-                (max_seq_len_host + 2 * self.page_size - 1) // self.page_size,
-                swa_src.shape[1],
-            )
-            if 0 < max_seq_pages < swa_src.shape[1]:
-                swa_src = swa_src[:, :max_seq_pages]
-        # Mirrorless without a hint: copy the full captured width (stale
-        # columns are never read beyond each request's seq lens).
+        if not getattr(ctx, "is_capturing_glue", False):
+            # Inside a MetadataGlueGraph, narrowing swa_src by capture-time
+            # host lengths freezes the copy width: once any request grows past
+            # that page, swa_page_table retains -1 in the new columns and
+            # MQSMLA traps on A5. Copy the full device-masked width instead.
+            if ctx.bs > 0 and not ctx.mirrorless:
+                max_len = int(ctx.final_seq_lens_cpu.max())
+                max_seq_pages = (max_len + self.page_size - 1) // self.page_size
+                if 0 < max_seq_pages < swa_src.shape[1]:
+                    swa_src = swa_src[:, :max_seq_pages]
+            elif ctx.bs > 0 and max_seq_len_host:
+                # Mirrorless: same width _apply_dsv4_graph_metadata wrote (hint + 1 page slack).
+                max_seq_pages = min(
+                    (max_seq_len_host + 2 * self.page_size - 1) // self.page_size,
+                    swa_src.shape[1],
+                )
+                if 0 < max_seq_pages < swa_src.shape[1]:
+                    swa_src = swa_src[:, :max_seq_pages]
+        # Mirrorless without a hint (or MetadataGlueGraph capture): copy the
+        # full captured width (invalid tail columns are zero-masked on device).
         self._copy_page_table_into_graph("swa_page_table", swa_src)
 
     def _refresh_graph_dspark_sparse_metadata(self, ctx) -> None:
@@ -4853,12 +4904,16 @@ class DeepseekV4AscendAttnBackend(
             topk_dst.zero_()
             return
 
-        # The graph replay view leaves ``out_cache_loc`` unpadded, so metadata is
-        # built for real requests only.
+        # Inside a MetadataGlueGraph (keyed by padded bs, not raw_bs), cover
+        # the full padded bucket: padded rows already carry seq_lens == 0 so
+        # _build_dspark_sparse_metadata emits zero lengths for them without
+        # baking capture-time raw_bs.
+        is_capturing_glue = getattr(ctx, "is_capturing_glue", False)
+        active_rows = ctx.bs if is_capturing_glue else ctx.raw_bs
         src, src_len = self._build_dspark_sparse_metadata(
-            seq_lens=ctx.live_seq_lens[: ctx.raw_bs],
+            seq_lens=ctx.live_seq_lens[:active_rows],
             block_size=ctx.tokens_per_bs,
-            req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
+            req_pool_indices=ctx.forward_batch.req_pool_indices[:active_rows],
         )
         src = src.unsqueeze(1)
         if (
@@ -4880,13 +4935,18 @@ class DeepseekV4AscendAttnBackend(
         topk_dst[: src_len.shape[0], 0].copy_(src_len)
 
         if self._draft_swa_ring_size is not None:
+            use_host_pages = (
+                not ctx.mirrorless
+                and not is_capturing_glue
+                and ctx.live_seq_lens_cpu is not None
+            )
             table = self._draft_ring_page_table(
-                req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
+                req_pool_indices=ctx.forward_batch.req_pool_indices[:active_rows],
                 logical_pages=(
                     self._draft_logical_pages(
-                        ctx.live_seq_lens_cpu[: ctx.raw_bs], ctx.tokens_per_bs
+                        ctx.live_seq_lens_cpu[:active_rows], ctx.tokens_per_bs
                     )
-                    if ctx.live_seq_lens_cpu is not None
+                    if use_host_pages
                     else self.graph_metadata["swa_page_table"].shape[1]
                 ),
             )
@@ -4950,11 +5010,11 @@ class DeepseekV4AscendAttnBackend(
             and bs > 0
         ):
             max_len = forward_batch.seq_lens[:bs].to(torch.int64).max()
-            is_dflash_verify = (
-                spec_info is not None
-                and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
-            )
-            if forward_mode.is_target_verify() and not is_dflash_verify:
+            # Unlike seq_lens_cpu (which DSpark expands to prefix + draft),
+            # device forward_batch.seq_lens always holds the committed prefix
+            # length. Add the verify block width so crossing a page boundary
+            # during target verify never masks out the newly allocated page.
+            if forward_mode.is_target_verify():
                 max_len = max_len + self.speculative_num_draft_tokens
             elif forward_mode.is_decode_or_idle() and spec_info is not None:
                 max_len = max_len + self.speculative_step_id + 1

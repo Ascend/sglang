@@ -26,12 +26,12 @@ _is_musa = is_musa()
 _is_xpu = is_xpu()
 
 if _is_npu:
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 
 
 @functools.lru_cache(maxsize=1)
 def _is_npu_dspark_fused_inputs_supported() -> bool:
-    return _is_npu and (is_npu_arch22() or is_npu_arch35())
+    return _is_npu and is_npu_arch22()
 
 if _is_cpu:
     from sgl_kernel import (
@@ -557,7 +557,7 @@ def assign_extend_cache_locs_uniform(
     req_to_token,
     start_offset,
     out_cache_loc,
-    token_table_strides: tl.constexpr,
+    pool_len: tl.constexpr,
     draft_token_num: tl.constexpr,
     full_v2p=None,
     swa_v2p=None,
@@ -569,9 +569,13 @@ def assign_extend_cache_locs_uniform(
     positions_out=None,
     anchor_src=None,
     anchor_out=None,
-    request_strides: tl.constexpr = (1, 1),
-    position_strides: tl.constexpr = (0, 1),
-    anchor_strides: tl.constexpr = (1, 0),
+    anchor_stride=0,
+    table_col_stride: tl.constexpr = 1,
+    index_stride: tl.constexpr = 1,
+    offset_stride: tl.constexpr = 1,
+    pos_row_stride: tl.constexpr = 0,
+    pos_col_stride: tl.constexpr = 1,
+    anchor_src_stride: tl.constexpr = 1,
 ):
     """Uniform-length variant of assign_extend_cache_locs: every row extends
     exactly draft_token_num tokens, so the end offset is start +
@@ -579,22 +583,19 @@ def assign_extend_cache_locs_uniform(
     offset is pid * draft_token_num (no cross-row prefix-sum loads)."""
     BLOCK_SIZE: tl.constexpr = 64
     pid = tl.program_id(axis=0)
-    index_stride: tl.constexpr = request_strides[0]
-    offset_stride: tl.constexpr = request_strides[1]
-    table_row_stride: tl.constexpr = token_table_strides[0]
-    table_col_stride: tl.constexpr = token_table_strides[1]
     kv_start = tl.load(start_offset + pid * offset_stride)
     request_row = tl.load(req_pool_indices + pid * index_stride).to(tl.int64)
-    token_pool = req_to_token + request_row * table_row_stride
+    token_pool = req_to_token + request_row * pool_len
     out_cache_ptr = out_cache_loc + pid * draft_token_num
     if anchor_out is not None:
         tl.store(
-            anchor_out + pid * anchor_strides[1],
-            tl.load(anchor_src + pid * anchor_strides[0]),
+            anchor_out + pid * anchor_stride,
+            tl.load(anchor_src + pid * anchor_src_stride),
         )
 
     offs = tl.arange(0, BLOCK_SIZE)
     num_loop = tl.cdiv(draft_token_num, BLOCK_SIZE)
+    pos_row = draft_token_num if pos_row_stride == 0 else pos_row_stride
     for i in range(num_loop):
         o = offs + i * BLOCK_SIZE
         mask = o < draft_token_num
@@ -602,7 +603,7 @@ def assign_extend_cache_locs_uniform(
         tl.store(out_cache_ptr + o, data, mask=mask)
         if positions_out is not None:
             tl.store(
-                positions_out + pid * position_strides[0] + o * position_strides[1],
+                positions_out + pid * pos_row + o * pos_col_stride,
                 kv_start.to(tl.int64) + o,
                 mask=mask,
             )
@@ -671,17 +672,12 @@ def assign_extend_cache_locs_uniform_func(
             dtype=torch.int32 if fuse_npu_inputs else torch.int64,
             device=device,
         )
-        anchor_strides = (
-            (1, 0)
-            if anchor_out is None
-            else (anchor_src.stride(0), anchor_out.stride(0))
-        )
         assign_extend_cache_locs_uniform[(batch_size,)](
             req_pool_indices,
             req_to_token,
             start_offset,
             out_cache_loc,
-            req_to_token.stride(),
+            req_to_token.stride(0),
             draft_token_num,
             full_v2p=full_v2p,
             swa_v2p=swa_v2p,
@@ -693,9 +689,13 @@ def assign_extend_cache_locs_uniform_func(
             positions_out=positions_out,
             anchor_src=anchor_src,
             anchor_out=anchor_out,
-            request_strides=(req_pool_indices.stride(0), start_offset.stride(0)),
-            position_strides=(0, 1) if positions_out is None else positions_out.stride(),
-            anchor_strides=anchor_strides,
+            anchor_stride=0 if anchor_out is None else anchor_out.stride(0),
+            table_col_stride=req_to_token.stride(1),
+            index_stride=req_pool_indices.stride(0),
+            offset_stride=start_offset.stride(0),
+            pos_row_stride=0 if positions_out is None else positions_out.stride(0),
+            pos_col_stride=1 if positions_out is None else positions_out.stride(1),
+            anchor_src_stride=1 if anchor_out is None else anchor_src.stride(0),
         )
         return out_cache_loc
 

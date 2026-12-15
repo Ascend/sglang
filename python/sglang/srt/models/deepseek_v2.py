@@ -275,6 +275,12 @@ elif _is_npu:
 else:
     pass
 
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22 as _is_npu_arch22
+else:
+    def _is_npu_arch22() -> bool:
+        return False
+
 from sglang.kernels.ops.gemm.fused_a_gemm import (
     fused_a_gemm_weight_eligible,
     linear_with_fused_a_gemm,
@@ -688,7 +694,9 @@ def _scale_routed_and_add_shared(
         if fused_in_topk:
             return shared.add_(routed)
         if (
-            _HAS_TRITON_NPU_AXPY
+            _is_npu
+            and _HAS_TRITON_NPU_AXPY
+            and _is_npu_arch22()
             and shared.is_npu
             and routed.is_npu
             and shared.dtype == torch.bfloat16
@@ -1253,9 +1261,11 @@ class DeepseekV2MoE(nn.Module):
         )
         self.alt_stream.wait_stream(current_stream)
         shared_output = None
-        if _is_npu:
-            # On NPU, issue shared experts BEFORE gate+topk+MegaMoe so Stream 91
-            # finishes ahead of MegaMoe and eliminates MegaMoe->EVENT WAIT bubbles.
+        _early_shared_npu_a3 = _is_npu and _is_npu_arch22()
+        if _early_shared_npu_a3:
+            # On NPU A3 (arch22), issue shared experts BEFORE gate+topk+MegaMoe
+            # so the alt stream finishes ahead of MegaMoe and avoids wait bubbles.
+            # Keep A5 (arch35) on the default routed-first issue order.
             with torch.cuda.stream(self.alt_stream):
                 shared_output = self._forward_shared_experts(
                     hidden_states,
@@ -1353,9 +1363,9 @@ class DeepseekV2MoE(nn.Module):
         ):
             final_hidden_states *= self.routed_scaling_factor
 
-        # Shared expert on alt stream, issued AFTER the main (routed) branch on CUDA/HIP.
-        # On NPU it was already launched ahead of gate+topk+MegaMoe above.
-        if not _is_npu:
+        # Shared expert on alt stream, issued AFTER the main (routed) branch.
+        # On NPU A3 it was already launched ahead of gate+topk+MegaMoe above.
+        if not _early_shared_npu_a3:
             with torch.cuda.stream(self.alt_stream):
                 shared_output = self._forward_shared_experts(
                     hidden_states,
