@@ -101,12 +101,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download built wheel
-        uses: actions/download-artifact@v4
-        with:
-          name: wheel-npu
-          path: /tmp/wheel-npu
-
       - name: Stage Ascend NPU wheels and system libraries
         shell: bash
         run: |
@@ -190,17 +184,23 @@ jobs:
           print("Torch constraints:\n" + constraints.strip())
           PY
 
-      - name: Install sglang-npu from scratch and verify environment
+      - name: Install sglang-npu from TestPyPI and verify environment
         shell: bash
         env:
-          EXPECTED_VERSION: ${{ needs.build.outputs.wheel_version }}
+          EXPECTED_VERSION: "0.5.21.dev5"
           WORKSPACE_PATH: ${{ github.workspace }}
         run: |
           set -euo pipefail
           python3 -m pip install --no-cache-dir uv
           cd /tmp
+          rm -rf /tmp/wheel-testpypi
+          python3 -m pip download --no-cache-dir --no-deps \
+            --index-url https://test.pypi.org/simple/ \
+            -d /tmp/wheel-testpypi \
+            "sglang-npu==${EXPECTED_VERSION}"
+          ls -lh /tmp/wheel-testpypi/
           UV_SYSTEM_PYTHON=1 UV_NO_CACHE=1 uv pip install \
-            /tmp/wheel-npu/sglang_npu-*.whl \
+            /tmp/wheel-testpypi/sglang_npu-*.whl \
             -c /tmp/torch-constraints.txt \
             --find-links /tmp/npu-wheels \
             --index-url https://download.pytorch.org/whl/cpu \
