@@ -4,6 +4,8 @@ from itertools import accumulate
 from typing import Optional
 
 import torch
+import triton
+import triton.language as tl
 from sgl_kernel_npu.operators.attention.kda import (
     chunk_kda_fwd,
     fused_kda_gate,
@@ -23,16 +25,115 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
 
+_SCATTER_FINAL_BLOCK_V = 32
 
-def scatter_final_ssm_state(ssm_states, final_state, source_indices):
+
+@triton.jit
+def _scatter_final_ssm_state_kernel(
+    dst_ptr,
+    src_ptr,
+    source_indices_ptr,
+    dst_slot_stride,
+    dst_h_stride,
+    dst_v_stride,
+    dst_k_stride,
+    src_seq_stride,
+    src_h_stride,
+    src_v_stride,
+    src_k_stride,
+    dim_v,
+    dim_k,
+    BLOCK_V: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    seq_id = tl.program_id(0)
+    head_id = tl.program_id(1)
+
+    slot_idx = tl.cast(tl.load(source_indices_ptr + seq_id), tl.int64)
+    if slot_idx < 0:
+        return
+
+    src_base = (
+        src_ptr
+        + tl.cast(seq_id, tl.int64) * tl.cast(src_seq_stride, tl.int64)
+        + tl.cast(head_id, tl.int64) * tl.cast(src_h_stride, tl.int64)
+    )
+    dst_base = (
+        dst_ptr
+        + slot_idx * tl.cast(dst_slot_stride, tl.int64)
+        + tl.cast(head_id, tl.int64) * tl.cast(dst_h_stride, tl.int64)
+    )
+
+    k_offsets = tl.arange(0, BLOCK_K)
+    k_mask = k_offsets < dim_k
+    s_v = tl.cast(src_v_stride, tl.int64)
+    s_k = tl.cast(src_k_stride, tl.int64)
+    d_v = tl.cast(dst_v_stride, tl.int64)
+    d_k = tl.cast(dst_k_stride, tl.int64)
+    dst_dtype = dst_ptr.dtype.element_ty
+
+    for v_start in range(0, dim_v, BLOCK_V):
+        v_offsets = v_start + tl.arange(0, BLOCK_V)
+        v_mask = v_offsets < dim_v
+        mask = v_mask[:, None] & k_mask[None, :]
+        src_tile = tl.load(
+            src_base + v_offsets[:, None] * s_v + k_offsets[None, :] * s_k,
+            mask=mask,
+            other=0,
+        )
+        tl.store(
+            dst_base + v_offsets[:, None] * d_v + k_offsets[None, :] * d_k,
+            src_tile.to(dst_dtype),
+            mask=mask,
+        )
+
+
+def scatter_final_ssm_state(
+    ssm_states: torch.Tensor,
+    final_state: torch.Tensor,
+    source_indices: torch.Tensor,
+) -> None:
+    """Scatter [N, H, V, K] final recurrent states into ssm_states[source_indices].
+
+    Skips padded (-1) slots on device via Triton on NPU/CUDA so prefill does not
+    emit ``valid_state_mask.nonzero()`` D2H stream synchronizations per layer.
+    """
+    num_sequences = source_indices.shape[0]
+    if num_sequences == 0 or final_state.numel() == 0:
+        return
+
+    if ssm_states.device.type in ("npu", "cuda"):
+        _, num_heads, dim_v, dim_k = final_state.shape
+        dst_strides = ssm_states.stride()
+        src_strides = final_state.stride()
+        _scatter_final_ssm_state_kernel[(num_sequences, num_heads)](
+            ssm_states,
+            final_state,
+            source_indices.contiguous(),
+            int(dst_strides[0]),
+            int(dst_strides[1]),
+            int(dst_strides[2]),
+            int(dst_strides[3]),
+            int(src_strides[0]),
+            int(src_strides[1]),
+            int(src_strides[2]),
+            int(src_strides[3]),
+            dim_v,
+            dim_k,
+            BLOCK_V=_SCATTER_FINAL_BLOCK_V,
+            BLOCK_K=triton.next_power_of_2(dim_k),
+        )
+        return
+
     # A -1 padded row can read slot 0 but must never write back.
     valid_positions = (source_indices >= 0).nonzero(as_tuple=False).flatten()
+    if valid_positions.numel() == 0:
+        return
     ssm_states.index_copy_(
         0,
         source_indices.index_select(0, valid_positions),
         final_state.index_select(0, valid_positions).to(dtype=ssm_states.dtype),
     )
-
 
 @dataclass
 class _FlashKDAPrefillPlan:
@@ -54,7 +155,6 @@ def _zs_target_prefill() -> bool:
     return getattr(backend, "is_draft_worker", True) is False and getattr(
         metadata, "zs_cp64", False
     )
-
 
 class _AscendKDAExtendKernel:
     """Ascend-only KDA prefill decomposition backed by sgl-kernel-npu."""
@@ -251,7 +351,10 @@ class _AscendKDAExtendKernel:
             )
         else:
             source_indices = cache_indices[:num_sequences].to(torch.long)
-            # A -1 padded row can read slot 0 but must never write back.
+            # Forward metadata may use -1 for a padded request.  index_select would
+            # otherwise read the last cache slot and scatter would overwrite it.
+            # Slot 0 is a gather placeholder for that padded row; its computed result
+            # is irrelevant because padded rows are skipped during state writeback.
             gather_indices = source_indices.clamp_min(0)
         initial_state = (
             ssm_states.index_select(0, gather_indices)
@@ -281,7 +384,12 @@ class _AscendKDAExtendKernel:
                 )
                 self._logged_flash = True
         else:
-            query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
+            # Single-sequence extend avoids cu_seqlens->cpu() D2H syncs inside chunk_kda_fwd.
+            cu_seqlens = (
+                None
+                if num_sequences == 1 and q.ndim == 4 and q.shape[0] == 1
+                else query_start_loc.to(dtype=torch.int64).contiguous()
+            )
 
             outputs = chunk_kda_fwd(
                 q,
@@ -292,7 +400,7 @@ class _AscendKDAExtendKernel:
                 scale=scale,
                 initial_state=initial_state,
                 output_final_state=True,
-                cu_seqlens=query_start_loc,
+                cu_seqlens=cu_seqlens,
                 chunk_size=chunk_size,
                 layout="BSND",
                 safe_gate=False,
