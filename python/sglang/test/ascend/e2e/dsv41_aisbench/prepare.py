@@ -1,11 +1,12 @@
 """Generate the exact input IDs and AISBench sample index for the hot-prefix test."""
+
 import hashlib
 import json
 import os
 import random
 from pathlib import Path
 
-model = Path(os.environ.get("MODEL_PATH","/weights")).resolve(strict=True)
+model = Path(os.environ.get("MODEL_PATH", "/weights")).resolve(strict=True)
 if not (model / "tokenizer.json").is_file():
     raise SystemExit("MODEL_PATH must contain tokenizer.json")
 link = Path("tokenizer")
@@ -16,7 +17,10 @@ if link.resolve() != model:
 
 ids = random.Random(42).choices(range(129280), k=131072)
 data = json.dumps(ids, separators=(",", ":")).encode()
-if hashlib.sha256(data).hexdigest() != "0454166df8863602805c79be4bdbc4e9d571ea93d55510ea224cfa5531bb5767":
+if (
+    hashlib.sha256(data).hexdigest()
+    != "0454166df8863602805c79be4bdbc4e9d571ea93d55510ea224cfa5531bb5767"
+):
     raise SystemExit("Prompt checksum mismatch")
 Path("prompt.ids.json").write_bytes(data)
 with Path("ais_samples.jsonl").open("w", encoding="utf-8", newline="\n") as f:

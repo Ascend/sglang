@@ -1,4 +1,5 @@
 """Check one independent greedy generation before starting the timed run."""
+
 import hashlib
 import json
 import os
@@ -16,7 +17,11 @@ response = requests.post(
     json={
         "input_ids": json.loads(Path("prompt.ids.json").read_text()),
         "routed_dp_rank": 0,
-        "sampling_params": {"max_new_tokens": 1024, "temperature": 0, "ignore_eos": True},
+        "sampling_params": {
+            "max_new_tokens": 1024,
+            "temperature": 0,
+            "ignore_eos": True,
+        },
     },
     timeout=200,
 )
@@ -24,7 +29,11 @@ response.raise_for_status()
 data = response.json()
 info = data["meta_info"]
 ids = data["output_ids"]
-if info["cached_tokens"] != 130944 or info["completion_tokens"] != 1024 or len(ids) != 1024:
+if (
+    info["cached_tokens"] != 130944
+    or info["completion_tokens"] != 1024
+    or len(ids) != 1024
+):
     raise SystemExit("Unexpected cache or output length")
 digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
 print("Independent greedy check", len(ids), digest)
