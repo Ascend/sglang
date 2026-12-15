@@ -351,6 +351,34 @@ def _allocate_pool(entity, config, entry_bytes: int, rows_per_slot: int):
     return slot_base
 
 
+def _prewarm_hccl_before_memfabric(device_id: int) -> None:
+    """Force lazy HCCL initialization before MemFabric maps shared host VMM.
+
+    On Ascend A3, if HCCL executes its first collective after MemFabric maps the
+    shared host VMM pool, subsequent custom AiCPU kernels (e.g.
+    SparseFlashMlaMetadata during NPUGraph capture) fail with errcode=1
+    (execute kernel param invalid).
+    """
+    try:
+        parallel = get_parallel()
+        tp_group = getattr(parallel, "tp_group", None)
+        if tp_group is None or getattr(tp_group, "world_size", 1) <= 1:
+            return
+        device_group = getattr(tp_group, "device_group", None)
+        if device_group is None:
+            return
+        warmup = torch.zeros(1, dtype=torch.int32, device=f"npu:{device_id}")
+        torch.distributed.all_reduce(warmup, group=device_group)
+        torch.npu.synchronize(device_id)
+        logger.info(
+            "[engram_offload] prewarmed HCCL tp_group (world=%d) on npu:%d before MemFabric init",
+            tp_group.world_size,
+            device_id,
+        )
+    except Exception as e:
+        logger.warning("[engram_offload] HCCL prewarm before MemFabric skipped: %s", e)
+
+
 def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
     pool = get_exec().offload.engram_config.pool
     local_world, world, rank, owner_ranks, load_address = _resolve_pool_topology(pool)
@@ -373,6 +401,7 @@ def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
     )
 
     device_id = _current_device_id()
+    _prewarm_hccl_before_memfabric(device_id)
     config = entity.OffloadConfig()
     config.device_id = device_id
     config.reserve_size = slot
