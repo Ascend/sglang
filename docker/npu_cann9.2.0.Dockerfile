@@ -122,6 +122,25 @@ ENV LC_ALL=en_US.UTF-8
 
 RUN git lfs install --system
 
+RUN ${PIP_INSTALL} \
+    wheel==0.45.1 \
+    pybind11 \
+    decorator \
+    attrs \
+    evalscope \
+    pytest \
+    msgpack \
+    cannbot-dsl==0.8.0
+
+### Install PyTorch and PTA
+RUN set -eux; \
+    ${PIP_INSTALL} torch==${PYTORCH_VERSION} \
+        torchvision==${TORCHVISION_VERSION} \
+        torchaudio==${TORCHAUDIO_VERSION} \
+        --index-url https://download.pytorch.org/whl/cpu; \
+    ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
+        --index-url "${TORCH_NPU_INDEX_URL}"
+
 ### Install MemFabric
 RUN set -eux; \
     case "$DEVICE_TYPE" in \
@@ -136,26 +155,7 @@ RUN set -eux; \
     command -v mfcli; \
     mfcli kernel install --soc-version "$MF_SOC_VERSION"
 
-RUN ${PIP_INSTALL} \
-    wheel==0.45.1 \
-    pybind11 \
-    decorator \
-    attrs \
-    evalscope \
-    pytest \
-    msgpack \
-    cannbot-dsl==0.8.0
-
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
-
-### Install PyTorch and PTA
-RUN set -eux; \
-    ${PIP_INSTALL} torch==${PYTORCH_VERSION} \
-        torchvision==${TORCHVISION_VERSION} \
-        torchaudio==${TORCHAUDIO_VERSION} \
-        --index-url https://download.pytorch.org/whl/cpu; \
-    ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
-        --index-url "${TORCH_NPU_INDEX_URL}"
 
 ## Install triton-ascend
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
