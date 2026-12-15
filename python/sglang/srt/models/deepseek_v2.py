@@ -1252,6 +1252,16 @@ class DeepseekV2MoE(nn.Module):
             else self._maybe_quant_moe_input_once(hidden_states)
         )
         self.alt_stream.wait_stream(current_stream)
+        shared_output = None
+        if _is_npu:
+            # On NPU, issue shared experts BEFORE gate+topk+MegaMoe so Stream 91
+            # finishes ahead of MegaMoe and eliminates MegaMoe->EVENT WAIT bubbles.
+            with torch.cuda.stream(self.alt_stream):
+                shared_output = self._forward_shared_experts(
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    pre_quant_input=pre_quant_input,
+                )
         should_quant_routed_input_mxfp8 = (
             not use_flashinfer_trtllm_bypass
             and pre_quant_input is None
@@ -1343,14 +1353,15 @@ class DeepseekV2MoE(nn.Module):
         ):
             final_hidden_states *= self.routed_scaling_factor
 
-        # Shared expert on alt stream, issued AFTER the main (routed) branch. See note above.
-        # Only the quant-once fp8 pair is shared with it; the routed MXFP8 pre-quant is not.
-        with torch.cuda.stream(self.alt_stream):
-            shared_output = self._forward_shared_experts(
-                hidden_states,
-                gemm_output_zero_allocator,
-                pre_quant_input=pre_quant_input,
-            )
+        # Shared expert on alt stream, issued AFTER the main (routed) branch on CUDA/HIP.
+        # On NPU it was already launched ahead of gate+topk+MegaMoe above.
+        if not _is_npu:
+            with torch.cuda.stream(self.alt_stream):
+                shared_output = self._forward_shared_experts(
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    pre_quant_input=pre_quant_input,
+                )
 
         # The routed-input pre-quant was already joined inside the routed MoE apply.
         current_stream.wait_stream(self.alt_stream)

@@ -295,6 +295,30 @@ class MarkovSampleStep:
     def execute(cls, **kwargs) -> torch.Tensor:
         if inputs_on_cuda(**kwargs):
             if _is_npu:
+                if (
+                    kwargs.get("has_sampled_rows") is False
+                    and kwargs.get("logits_out") is None
+                    and kwargs.get("gather") is None
+                    and kwargs.get("gather_logits") is None
+                    and kwargs.get("softcap") is None
+                    and kwargs.get("fold") is None
+                    and kwargs.get("bias") is not None
+                ):
+                    base_logits = kwargs["base_logits"]
+                    bias = kwargs["bias"]
+                    step_dtype = kwargs["step_dtype"]
+                    vocab_limit = kwargs.get("vocab_limit")
+                    vocab_start = int(kwargs.get("vocab_start", 0) or 0)
+                    width = bias.shape[1]
+                    if vocab_limit is not None and vocab_limit < width:
+                        width = int(vocab_limit)
+                    step_logits = base_logits[:, :width] + bias[:, :width]
+                    if step_logits.dtype != step_dtype:
+                        step_logits = step_logits.to(step_dtype)
+                    tokens = step_logits.argmax(dim=-1)
+                    if vocab_start:
+                        tokens = tokens + vocab_start
+                    return tokens
                 from sgl_kernel_npu.operators.sample import markov_sample_step_triton
 
                 return markov_sample_step_triton(**kwargs)
