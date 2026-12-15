@@ -153,7 +153,7 @@ RUN set -eux; \
         "memfabric-hybrid==1.5.0.dev20261208" \
         -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
     command -v mfcli; \
-    mfcli kernel install --soc-version "$MF_SOC_VERSION"
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
 
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
 
