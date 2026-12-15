@@ -36,37 +36,38 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       wheel_version: ${{ steps.build_wheel.outputs.wheel_version }}
-      wheel_filename: ${{ steps.build_wheel.outputs.wheel_filename }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # Required for setuptools-scm / get_version_tag.py
+          fetch-depth: 0  # Required for get_version_tag.py
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install build and verification dependencies
-        run: |
-          pip install --upgrade \
-            build wheel "setuptools>=77.0.0" "setuptools-scm>=8.0" \
-            twine "packaging>=24.2"
-
       - name: Build and verify NPU wheel
         id: build_wheel
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
+          pip install --upgrade \
+            build wheel "setuptools>=77.0.0" "setuptools-scm>=8.0" \
+            twine "packaging>=24.2"
+
           if [ -n "${INPUT_VERSION}" ]; then
             TARGET_VERSION="${INPUT_VERSION#v}"
-          elif [ "${{ github.event_name }}" = "push" ]; then
-            TARGET_VERSION=$(printf '%s' "${GITHUB_REF_NAME}" | sed -E 's/^v?([0-9]+\.[0-9]+\.[0-9]+((a|b|rc|post)[0-9]+)?).*/\1/')
           else
-            BASE_TAG=$(python3 scripts/release/get_version_tag.py --tag-only || echo "v0.5.14")
-            BASE_VER=$(printf '%s' "${BASE_TAG}" | sed -E 's/^v?([0-9]+\.[0-9]+\.[0-9]+((a|b|rc|post)[0-9]+)?).*/\1/')
-            TARGET_VERSION="${BASE_VER}.dev${GITHUB_RUN_NUMBER}"
+            RAW_TAG="${GITHUB_REF_NAME}"
+            if [ "${{ github.event_name }}" != "push" ]; then
+              RAW_TAG="$(python3 scripts/release/get_version_tag.py --tag-only || echo v0.5.14)"
+            fi
+            BASE_VER="$(printf '%s' "${RAW_TAG}" | sed -E 's/^v?([0-9]+\.[0-9]+\.[0-9]+((a|b|rc|post)[0-9]+)?).*/\1/')"
+            TARGET_VERSION="${BASE_VER}"
+            if [ "${{ github.event_name }}" != "push" ]; then
+              TARGET_VERSION="${BASE_VER}.dev${GITHUB_RUN_NUMBER}"
+            fi
           fi
           echo "Using clean PEP 440 wheel version: ${TARGET_VERSION}"
           python3 scripts/release/build_sglang_npu_wheel.py \
@@ -75,27 +76,11 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
           python3 -m twine check --strict python/dist/*.whl
 
-      - name: Upload artifacts
+      - name: Upload wheel
         uses: actions/upload-artifact@v4
         with:
           name: wheel-npu
           path: python/dist/*.whl
-
-      - name: Download published wheel from TestPyPI
-        run: |
-          rm -rf /tmp/wheel-testpypi
-          python3 -m pip download --no-cache-dir --no-deps \
-            --index-url https://test.pypi.org/simple/ \
-            -d /tmp/wheel-testpypi \
-            "sglang-npu==0.5.21.dev5"
-          ls -lh /tmp/wheel-testpypi/
-          sha256sum /tmp/wheel-testpypi/*.whl
-
-      - name: Upload TestPyPI wheel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheel-testpypi
-          path: /tmp/wheel-testpypi/*.whl
 
   verify-npu:
     needs: build
@@ -109,119 +94,53 @@ jobs:
       HF_ENDPOINT: "https://hf-mirror.com"
       GITHUB_PROXY_URL: "https://gh-proxy.test.osinfra.cn/"
       PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
-      STREAMS_PER_DEVICE: "32"
-      TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Download TestPyPI wheel artifact
+      - name: Download built wheel
         uses: actions/download-artifact@v4
         with:
-          name: wheel-testpypi
-          path: /tmp/wheel-testpypi
+          name: wheel-npu
+          path: /tmp/wheel-npu
 
-      - name: Stage Ascend NPU wheels and system libraries
-        shell: bash
-        run: |
-          set -euo pipefail
-          apt-get update -y
-          apt-get install -y --no-install-recommends unzip wget curl libgl1 libglib2.0-0
-          rm -rf /var/lib/apt/lists/*
-
-          CANN_VERSION="${CANN_VERSION:-9.2.0}"
-          ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-${CANN_VERSION}}"
-          DEVICE_ARCH="$(uname -m)"
-          echo "ASCEND_HOME_PATH=${ASCEND_HOME_PATH}" >> "$GITHUB_ENV"
-
-          case "${DEVICE_ARCH}" in
-            aarch64) LIBDIR="/usr/lib/aarch64-linux-gnu" ;;
-            x86_64)  LIBDIR="/usr/lib/x86_64-linux-gnu" ;;
-            *) echo "Unsupported architecture: ${DEVICE_ARCH}" >&2; exit 1 ;;
-          esac
-          if [ -f "${ASCEND_HOME_PATH}/${DEVICE_ARCH}-linux/lib64/libmmpa.so" ]; then
-            install -Dm755 "${ASCEND_HOME_PATH}/${DEVICE_ARCH}-linux/lib64/libmmpa.so" "${LIBDIR}/libmmpa.so"
-            ldconfig
-          fi
-
-          mkdir -p /tmp/npu-wheels
-          python3 - <<'PY'
-          import os
-          import re
-          import subprocess
-          import zipfile
-          from pathlib import Path, PurePosixPath
-          from urllib.parse import unquote, urlparse
-
-          arch = os.uname().machine
-          if arch not in ("aarch64", "x86_64"):
-              raise RuntimeError(f"Unsupported architecture: {arch}")
-
-          args = {}
-          for line in Path("docker/npu.Dockerfile").read_text(encoding="utf-8").splitlines():
-              m = re.match(r"^\s*ARG\s+([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", line)
-              if m:
-                  args[m.group(1)] = m.group(2).strip().strip("\"'")
-
-          cann_version = os.environ.get("CANN_VERSION") or args.get("CANN_VERSION") or "9.2.0"
-          pytorch_version = args["PYTORCH_VERSION"]
-          kernel_tag = args["SGLANG_KERNEL_NPU_TAG"]
-          gh_proxy = os.environ.get("GITHUB_PROXY_URL", "")
-
-          torch_npu_url = args[f"TORCH_NPU_WHEEL_URL_{arch.upper()}"]
-          triton_url = args["TRITON_AARCH64" if arch == "aarch64" else "TRITON_X86_64"]
-          kernel_zip_url = (
-              f"{gh_proxy}https://github.com/sgl-project/sgl-kernel-npu/releases/download/"
-              f"{kernel_tag}/sgl-kernel-npu-{kernel_tag}-torch{pytorch_version}"
-              f"-py312-cann{cann_version}-a3-{arch}.zip"
-          )
-
-          wheel_dir = Path("/tmp/npu-wheels")
-          for url in (torch_npu_url, triton_url):
-              fname = unquote(PurePosixPath(urlparse(url).path).name)
-              dest = wheel_dir / fname
-              print(f"Downloading {url} -> {dest}")
-              subprocess.run(["wget", "-q", "-O", str(dest), url], check=True)
-
-          zip_dest = wheel_dir / "sgl-kernel-npu.zip"
-          print(f"Downloading {kernel_zip_url} -> {zip_dest}")
-          subprocess.run(["wget", "-q", "-O", str(zip_dest), kernel_zip_url], check=True)
-          with zipfile.ZipFile(zip_dest) as zf:
-              for member in zf.namelist():
-                  if member.endswith(".whl"):
-                      out_whl = wheel_dir / PurePosixPath(member).name
-                      out_whl.write_bytes(zf.read(member))
-          zip_dest.unlink()
-          constraints = "\n".join(
-              [
-                  f"torch=={args['PYTORCH_VERSION']}",
-                  f"torchvision=={args['TORCHVISION_VERSION']}",
-                  f"torchaudio=={args['TORCHAUDIO_VERSION']}",
-              ]
-          ) + "\n"
-          Path("/tmp/torch-constraints.txt").write_text(constraints, encoding="utf-8")
-          print("Staged wheels:", sorted(p.name for p in wheel_dir.glob("*.whl")))
-          print("Torch constraints:\n" + constraints.strip())
-          PY
-
-      - name: Install sglang-npu from TestPyPI and verify environment
-        shell: bash
+      - name: Install sglang-npu and verify NPU environment
         env:
-          EXPECTED_VERSION: "0.5.21.dev5"
+          EXPECTED_VERSION: ${{ needs.build.outputs.wheel_version }}
           WORKSPACE_PATH: ${{ github.workspace }}
         run: |
           set -euo pipefail
+          apt-get update -y
+          apt-get install -y --no-install-recommends curl unzip libgl1 libglib2.0-0
+
+          eval "$(sed -nE 's/^[[:space:]]*ARG[[:space:]]+((CANN|PYTORCH|TORCHVISION|TORCHAUDIO)_VERSION|TORCH_NPU_WHEEL_URL_AARCH64|TRITON_AARCH64|SGLANG_KERNEL_NPU_TAG)=(.+)/\1=\3/p' docker/npu.Dockerfile)"
+
+          MMPA="/usr/local/Ascend/cann-${CANN_VERSION}/aarch64-linux/lib64/libmmpa.so"
+          if [ -f "${MMPA}" ]; then
+            install -Dm755 "${MMPA}" /usr/lib/aarch64-linux-gnu/libmmpa.so && ldconfig
+          fi
+
+          mkdir -p /tmp/npu-wheels
+          for url in "${TORCH_NPU_WHEEL_URL_AARCH64}" "${TRITON_AARCH64}"; do
+            fname="${url##*/}"
+            curl -fsSL "${url}" -o "/tmp/npu-wheels/${fname//%2B/+}"
+          done
+          curl -fsSL "${GITHUB_PROXY_URL}https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/sgl-kernel-npu-${SGLANG_KERNEL_NPU_TAG}-torch${PYTORCH_VERSION}-py312-cann${CANN_VERSION}-a3-aarch64.zip" -o /tmp/sgl-kernel-npu.zip
+          unzip -jqo /tmp/sgl-kernel-npu.zip '*.whl' -d /tmp/npu-wheels
+          rm -f /tmp/sgl-kernel-npu.zip
+
+          printf 'torch==%s\ntorchvision==%s\ntorchaudio==%s\n' \
+            "${PYTORCH_VERSION}" "${TORCHVISION_VERSION}" "${TORCHAUDIO_VERSION}" \
+            > /tmp/torch-constraints.txt
+
           python3 -m pip install --no-cache-dir \
             -i https://repo.huaweicloud.com/repository/pypi/simple/ \
-            --extra-index-url https://pypi.org/simple/ \
-            uv
+            --extra-index-url https://pypi.org/simple/ uv
           cd /tmp
-          ls -lh /tmp/wheel-testpypi/
-          sha256sum /tmp/wheel-testpypi/*.whl
           UV_SYSTEM_PYTHON=1 UV_NO_CACHE=1 uv pip install \
-            /tmp/wheel-testpypi/sglang_npu-*.whl \
+            /tmp/wheel-npu/sglang_npu-*.whl \
             -c /tmp/torch-constraints.txt \
             --find-links /tmp/npu-wheels \
             --index-url https://download.pytorch.org/whl/cpu \
@@ -230,92 +149,41 @@ jobs:
             --index-strategy unsafe-best-match
 
           python3 - <<'PY'
-          import os
-          import torch
-          import torch_npu
-          import sglang
+          import os, torch, torch_npu, sglang
           from sglang.srt.utils.device import is_npu
 
-          expected_ver = os.environ["EXPECTED_VERSION"]
-          workspace = os.path.realpath(os.environ["WORKSPACE_PATH"])
-          sglang_file = os.path.realpath(sglang.__file__)
-
-          print("sglang.__file__:", sglang_file)
-          print("sglang.__version__:", sglang.__version__)
-          print("torch.__version__:", torch.__version__, "cuda:", torch.version.cuda)
-          print("torch_npu.__version__:", torch_npu.__version__)
-          print("torch.npu.is_available():", torch.npu.is_available())
-          print("is_npu():", is_npu())
-
-          assert not sglang_file.startswith(workspace), f"loaded from checkout: {sglang_file}"
-          assert "site-packages" in sglang_file, f"not installed in site-packages: {sglang_file}"
-          assert sglang.__version__ == expected_ver, f"{sglang.__version__} != {expected_ver}"
-          assert torch.version.cuda is None, f"unexpected CUDA torch: {torch.version.cuda}"
-          assert torch.npu.is_available(), "NPU not available"
-          assert is_npu(), "is_npu() returned False"
-
-          x = torch.tensor([2.0, 3.0], device="npu:0")
-          print("NPU tensor smoke OK:", (x * x).cpu())
+          f = os.path.realpath(sglang.__file__)
+          assert "site-packages" in f and not f.startswith(os.path.realpath(os.environ["WORKSPACE_PATH"])), f
+          assert sglang.__version__ == os.environ["EXPECTED_VERSION"], sglang.__version__
+          assert torch.version.cuda is None and torch.npu.is_available() and is_npu()
+          print("OK:", sglang.__version__, f, (torch.tensor([2.0, 3.0], device="npu:0") ** 2).cpu())
           PY
 
       - name: Run end-to-end NPU inference smoke test
-        shell: bash
         run: |
           set -euo pipefail
           cd /tmp
-          if [ -d "/root/.cache/modelscope/hub/models/Qwen/Qwen3-0.6B" ]; then
-            MODEL_PATH="/root/.cache/modelscope/hub/models/Qwen/Qwen3-0.6B"
-          else
-            MODEL_PATH="Qwen/Qwen3-0.6B"
-          fi
-          echo "Using model: ${MODEL_PATH}"
+          MODEL_PATH="/root/.cache/modelscope/hub/models/Qwen/Qwen3-0.6B"
+          [ -d "${MODEL_PATH}" ] || MODEL_PATH="Qwen/Qwen3-0.6B"
 
-          rm -f /tmp/sglang_npu_verify.log
           python3 -m sglang.launch_server \
-            --model-path "${MODEL_PATH}" \
-            --attention-backend ascend \
-            --device npu \
-            --host 127.0.0.1 \
-            --port 30000 \
-            --mem-fraction-static 0.6 \
-            > /tmp/sglang_npu_verify.log 2>&1 &
+            --model-path "${MODEL_PATH}" --attention-backend ascend --device npu \
+            --host 127.0.0.1 --port 30000 --mem-fraction-static 0.6 \
+            > /tmp/sglang_verify.log 2>&1 &
           SERVER_PID=$!
           trap 'kill "${SERVER_PID}" 2>/dev/null || true; wait "${SERVER_PID}" 2>/dev/null || true' EXIT
 
-          READY=0
-          for i in $(seq 1 150); do
-            if curl -sf http://127.0.0.1:30000/health >/dev/null 2>&1; then
-              READY=1
-              echo "Server healthy after $((i * 2))s"
-              break
-            fi
-            if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-              echo "::error::sglang.launch_server exited early"
-              cat /tmp/sglang_npu_verify.log
-              exit 1
-            fi
+          for _ in $(seq 1 150); do
+            curl -sf http://127.0.0.1:30000/health >/dev/null && break
+            kill -0 "${SERVER_PID}" 2>/dev/null || { cat /tmp/sglang_verify.log; exit 1; }
             sleep 2
           done
+          curl -sf http://127.0.0.1:30000/health >/dev/null || { tail -n 150 /tmp/sglang_verify.log; exit 1; }
 
-          if [ "${READY}" -ne 1 ]; then
-            echo "::error::Timed out waiting for /health"
-            tail -n 150 /tmp/sglang_npu_verify.log
-            exit 1
-          fi
-
-          RESP=$(curl -sf http://127.0.0.1:30000/v1/chat/completions \
+          curl -sf http://127.0.0.1:30000/v1/chat/completions \
             -H "Content-Type: application/json" \
-            -d "{\"model\":\"${MODEL_PATH}\",\"messages\":[{\"role\":\"user\",\"content\":\"1+1等于几？请简短回答。\"}],\"max_tokens\":32,\"temperature\":0}")
-          echo "Inference response: ${RESP}"
-          RESP_JSON="${RESP}" python3 - <<'PY'
-          import json
-          import os
-
-          data = json.loads(os.environ["RESP_JSON"])
-          content = data["choices"][0]["message"]["content"]
-          assert isinstance(content, str) and content.strip(), f"empty response: {data}"
-          print("Verified non-empty NPU inference output.")
-          PY
+            -d "{\"model\":\"${MODEL_PATH}\",\"messages\":[{\"role\":\"user\",\"content\":\"1+1等于几？请简短回答。\"}],\"max_tokens\":32,\"temperature\":0}" \
+            | python3 -c "import json, sys; d = json.load(sys.stdin); print(d); assert d['choices'][0]['message']['content'].strip()"
 
   publish:
     needs: [build, verify-npu]
@@ -329,9 +197,6 @@ jobs:
           name: wheel-npu
           path: dist/
 
-      - name: List wheels
-        run: ls -lh dist/
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -344,6 +209,7 @@ jobs:
           TEST_PYPI_TOKEN_SGLANG_NPU: ${{ secrets.TEST_PYPI_TOKEN_SGLANG_NPU }}
         run: |
           pip install --upgrade twine "packaging>=24.2"
+          ls -lh dist/
           if [ "${PUBLISH_TARGET}" = "testpypi" ]; then
             python3 -m twine upload --verbose --skip-existing --repository testpypi \
               dist/*.whl -u __token__ -p "${TEST_PYPI_TOKEN_SGLANG_NPU}"

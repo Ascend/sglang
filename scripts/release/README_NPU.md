@@ -7,26 +7,34 @@
 ## Prerequisites
 
 - **Hardware:** Huawei Ascend NPU (e.g., Atlas A2 / A3 / 950 series)
-- **System stack:** Ascend NPU driver and CANN 9.2.0 (`Toolkit`, `Kernels`, and `NNAL`), with the CANN environment sourced (`source /usr/local/Ascend/ascend-toolkit/set_env.sh` or equivalent `set_env.sh` for your CANN installation)
+- **System stack:** Ascend HDK/driver and CANN (for example, the official CANN container image `quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12`), with the CANN environment sourced (`set_env.sh`)
 - **Python:** `>= 3.11`
 
 ## Installation
 
-`sglang-npu` declares runtime dependencies on CPU `torch`, `torch-npu`, `triton-ascend`, and `sgl-kernel-npu`. Because Ascend wheels are hosted outside the default PyPI index—and installing from default PyPI alone would pull CUDA `torch`—pass the NPU wheel index and PyTorch CPU index alongside PyPI:
+`sglang-npu` depends on CPU `torch` together with Ascend runtime packages (`torch-npu`, `triton-ascend`, and `sgl-kernel-npu`). Because Ascend wheels are distributed outside PyPI—and default PyPI would otherwise install CUDA `torch`—choose the flow matching your environment. See the [Ascend NPU Installation Guide](https://docs.sglang.io/hardware-platforms/ascend-npus/getting-started/installation) for the matched CANN / PyTorch / `torch-npu` / `triton-ascend` / `sgl-kernel-npu` version matrix.
+
+### Option 1: Into an existing Ascend PyTorch environment
+
+If CPU `torch`, `torch-npu`, `triton-ascend`, and `sgl-kernel-npu` are already installed:
 
 ```bash
-pip install sglang-npu \
-  --index-url <NPU_WHEEL_INDEX_URL> \
-  --extra-index-url https://download.pytorch.org/whl/cpu \
-  --extra-index-url https://pypi.org/simple
+pip install sglang-npu --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
-If you are using `uv`:
+### Option 2: From a bare CANN environment
+
+1. Download the matched Ascend wheels into a local directory (for example `/tmp/npu-wheels`):
+   - `torch-npu`: [Ascend/pytorch releases](https://gitcode.com/Ascend/pytorch/releases)
+   - `sgl-kernel-npu`: [sgl-kernel-npu releases](https://github.com/sgl-project/sgl-kernel-npu/releases) (unzip the `.whl` files into `/tmp/npu-wheels`)
+   - `triton-ascend`: download the version matching your CANN/PyTorch matrix from the [Ascend NPU Installation Guide](https://docs.sglang.io/hardware-platforms/ascend-npus/getting-started/installation)
+2. Create `torch-constraints.txt` pinning `torch`, `torchvision`, and `torchaudio` to match your `torch-npu` version, then install with `uv`:
 
 ```bash
 uv pip install sglang-npu \
-  --index-url <NPU_WHEEL_INDEX_URL> \
-  --extra-index-url https://download.pytorch.org/whl/cpu \
+  -c torch-constraints.txt \
+  --find-links /tmp/npu-wheels \
+  --index-url https://download.pytorch.org/whl/cpu \
   --extra-index-url https://pypi.org/simple \
   --index-strategy unsafe-best-match
 ```
@@ -38,12 +46,14 @@ Launch an OpenAI-compatible serving endpoint on Ascend NPU:
 ```bash
 python3 -m sglang.launch_server \
   --model-path <MODEL_PATH> \
-  --attention-backend ascend
+  --attention-backend ascend \
+  --device npu
 ```
 
 ## Links
 
 - Repository: https://github.com/sgl-project/sglang
 - Ascend NPU Installation Guide: https://docs.sglang.io/hardware-platforms/ascend-npus/getting-started/installation
+- `sgl-kernel-npu` Releases: https://github.com/sgl-project/sgl-kernel-npu/releases
 - Documentation: https://docs.sglang.io
 - Issue Tracker: https://github.com/sgl-project/sglang/issues
