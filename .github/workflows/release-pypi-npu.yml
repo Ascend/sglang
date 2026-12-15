@@ -88,6 +88,9 @@ jobs:
     runs-on: linux-aarch64-a3-2-
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.0-a3-ubuntu22.04-py3.12
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 60
     env:
       SGLANG_USE_MODELSCOPE: "true"
