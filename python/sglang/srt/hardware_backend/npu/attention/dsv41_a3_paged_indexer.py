@@ -160,15 +160,50 @@ def score_a3_candidate_pages(
     plan: A3CandidatePagePlan,
     topk: int,
     return_scores: bool = False,
+    virtual_keys: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Score the compacted pages and map Top-K back to logical token IDs."""
-    # Expand the singleton KV head so each key is adjacent to its copy.
-    # Materialize once in paged layout instead of repeating along the token axis.
-    virtual_keys = (
-        k.expand(-1, -1, _KEY_COPIES, -1)
-        .contiguous()
-        .view(-1, _PAGED_BLOCK_SIZE, 1, k.shape[-1])
-    )
+    if virtual_keys is None:
+        # Expand the singleton KV head so each key is adjacent to its copy.
+        # Materialize once in paged layout instead of repeating along the token axis.
+        virtual_keys = (
+            k.expand(-1, -1, _KEY_COPIES, -1)
+            .contiguous()
+            .view(-1, _PAGED_BLOCK_SIZE, 1, k.shape[-1])
+        )
+    if (
+        not return_scores
+        and topk == 512
+        and q.device.type == "npu"
+        and plan.logical_blocks.is_contiguous()
+    ):
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_a3_fused_ops import (
+            HAS_TRITON_A3_FUSED_OPS,
+            npu_paged_indexer_even_filter_prep,
+        )
+
+        if HAS_TRITON_A3_FUSED_OPS:
+            selected, _ = indexer(
+                q,
+                virtual_keys,
+                weights,
+                _KEY_COPIES * topk,
+                cu_seqlens_q=plan.query_offsets,
+                seqused_k=plan.launch_key_rows,
+                block_table=plan.physical_pages,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                return_value=0,
+            )
+            s = selected.squeeze(1).contiguous()
+            dst, tok, blk_idx = npu_paged_indexer_even_filter_prep(
+                s, plan.used_key_rows, topk
+            )
+            block = plan.logical_blocks.gather(1, blk_idx)
+            logical = block * A3_CANDIDATE_BLOCK_SIZE + (tok & 7)
+            result = s.new_full((s.shape[0], topk + 1), -1)
+            result.scatter_(1, dst, logical)
+            return result[:, :topk].contiguous()
     selected, scores = indexer(
         q,
         virtual_keys,

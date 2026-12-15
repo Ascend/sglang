@@ -1473,6 +1473,11 @@ class Scheduler(
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
         self._idle_batch_wait = envs.SGL_IDLE_COALESCE_MS.get() / 1000
+        self._idle_batch_quiet_wait = (
+            float(os.getenv("SGL_IDLE_COALESCE_QUIET_MS", "0")) / 1000.0
+        )
+        self._dp_last_step_idle = True
+        self._dp_idle_coalesce_released = False
         self._prefill_decode_interval_remaining = 0
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
@@ -4549,8 +4554,11 @@ class Scheduler(
         elif self._should_defer_prefill(running_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
+        elif self._should_dp_idle_coalesce_wait(running_batch):
+            new_batch = None
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
+            self._dp_idle_coalesce_released = False
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
 
@@ -4597,10 +4605,81 @@ class Scheduler(
             ret, chunked_req=self.chunked_req
         )
 
+        self._dp_last_step_idle = ret is None
+
         if ret:
             set_schedule_time_batch(ret)
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def _should_dp_idle_coalesce_wait(self, running_batch: ScheduleBatch) -> bool:
+        """Coordinate idle burst coalescing across DP ranks when the cluster is idle.
+
+        All DP ranks agree on ``self._dp_last_step_idle`` because it is derived
+        from the synchronized DP batch decision of the previous step. Holding
+        until every rank is full or any rank's coalesce window expires prevents
+        a single DP rank from launching Wave 1 early and stalling the remaining
+        ranks behind ``prefill_decode_interval``.
+        """
+        self._dp_idle_coalesce_released = False
+        if (
+            self._idle_batch_wait <= 0
+            or not self.require_mlp_sync
+            or not self._dp_last_step_idle
+        ):
+            return False
+        parallel = get_parallel()
+        if parallel.num_dp_ranks <= 1 or parallel.tp_group is None:
+            return False
+        is_idle_local = running_batch.is_empty() and self.chunked_req is None
+        has_wait = 0
+        is_full = 0
+        is_expired = 0
+        is_quiet = 0
+        now = time.perf_counter()
+        if not is_idle_local:
+            is_full = 1
+            is_expired = 1
+            is_quiet = 1
+        elif self.waiting_queue:
+            has_wait = 1
+            num_alloc = self.get_num_allocatable_reqs(
+                0, running_batch=running_batch
+            )
+            if len(self.waiting_queue) >= num_alloc:
+                is_full = 1
+            head = self.waiting_queue[0]
+            waited = now - head.time_stats.wait_queue_entry_time
+            if (
+                len(head.origin_input_ids) < self.page_size
+                or waited >= self._idle_batch_wait
+            ):
+                is_expired = 1
+            if self._idle_batch_quiet_wait > 0:
+                tail = self.waiting_queue[-1]
+                if (
+                    now - tail.time_stats.wait_queue_entry_time
+                    >= self._idle_batch_quiet_wait
+                ):
+                    is_quiet = 1
+        elif self._idle_batch_quiet_wait > 0:
+            is_quiet = 1
+        stats = torch.tensor(
+            [has_wait, is_full, is_expired, is_quiet], dtype=torch.int64, device="cpu"
+        )
+        torch.distributed.all_reduce(stats, group=parallel.tp_group.cpu_group)
+        any_wait = int(stats[0].item()) > 0
+        all_full = int(stats[1].item()) >= parallel.tp_group.world_size
+        any_expired = int(stats[2].item()) > 0
+        all_quiet = (
+            self._idle_batch_quiet_wait > 0
+            and int(stats[3].item()) >= parallel.tp_group.world_size
+        )
+        if any_wait and not (all_full or any_expired or all_quiet):
+            return True
+        if any_wait:
+            self._dp_idle_coalesce_released = True
+        return False
 
     def get_num_allocatable_reqs(
         self,
@@ -4755,6 +4834,7 @@ class Scheduler(
         # Collect a burst without sleeping or holding up decode or chunk continuations.
         if (
             self._idle_batch_wait > 0
+            and not self._dp_idle_coalesce_released
             and running_bs == 0
             and self.chunked_req is None
             and len(self.waiting_queue) < num_allocatable_reqs
