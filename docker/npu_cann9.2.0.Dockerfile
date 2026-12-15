@@ -150,7 +150,7 @@ RUN set -eux; \
            exit 1 ;; \
     esac; \
     ${PIP_INSTALL} \
-        "memfabric-hybrid==1.5.0.dev20261214" \
+        "memfabric-hybrid==1.5.0.dev20261208" \
         -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
     command -v mfcli; \
     mfcli kernel install --soc-version "$MF_SOC_VERSION"
