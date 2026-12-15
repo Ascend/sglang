@@ -51,7 +51,7 @@ jobs:
       - name: Install build and verification dependencies
         run: |
           pip install --upgrade \
-            build wheel "setuptools>=61.0" "setuptools-scm>=8.0" \
+            build wheel "setuptools>=77.0.0" "setuptools-scm>=8.0" \
             twine "packaging>=24.2"
 
       - name: Build and verify NPU wheel
@@ -119,6 +119,7 @@ jobs:
           ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-${CANN_VERSION}}"
           DEVICE_ARCH="$(uname -m)"
           echo "ASCEND_HOME_PATH=${ASCEND_HOME_PATH}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/lib64:${ASCEND_HOME_PATH}/lib:${ASCEND_HOME_PATH}/${DEVICE_ARCH}-linux/devlib/device:/usr/local/Ascend/driver/lib64:/usr/local/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
           case "${DEVICE_ARCH}" in
             aarch64) LIBDIR="/usr/lib/aarch64-linux-gnu" ;;
