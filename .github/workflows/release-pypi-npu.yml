@@ -179,7 +179,16 @@ jobs:
                       out_whl = wheel_dir / PurePosixPath(member).name
                       out_whl.write_bytes(zf.read(member))
           zip_dest.unlink()
+          constraints = "\n".join(
+              [
+                  f"torch=={args['PYTORCH_VERSION']}",
+                  f"torchvision=={args['TORCHVISION_VERSION']}",
+                  f"torchaudio=={args['TORCHAUDIO_VERSION']}",
+              ]
+          ) + "\n"
+          Path("/tmp/torch-constraints.txt").write_text(constraints, encoding="utf-8")
           print("Staged wheels:", sorted(p.name for p in wheel_dir.glob("*.whl")))
+          print("Torch constraints:\n" + constraints.strip())
           PY
 
       - name: Install sglang-npu from scratch and verify environment
@@ -193,6 +202,7 @@ jobs:
           cd /tmp
           UV_SYSTEM_PYTHON=1 UV_NO_CACHE=1 uv pip install \
             /tmp/wheel-npu/sglang_npu-*.whl \
+            -c /tmp/torch-constraints.txt \
             --find-links /tmp/npu-wheels \
             --index-url https://download.pytorch.org/whl/cpu \
             --extra-index-url https://repo.huaweicloud.com/repository/pypi/simple/ \

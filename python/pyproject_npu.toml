@@ -180,4 +180,11 @@ fallback_version = "0.0.0.dev0"
 [tool.sglang-npu]
 package-name = "sglang-npu"
 readme = "scripts/release/README_NPU.md"
-dockerfile = "docker/npu.Dockerfile"
+runtime-dependencies = [
+  "sgl-kernel-npu",
+  "torch",
+  "torch-npu",
+  "torchaudio",
+  "torchvision",
+  "triton-ascend",
+]

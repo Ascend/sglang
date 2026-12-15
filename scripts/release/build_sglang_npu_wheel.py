@@ -16,58 +16,19 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
-_ARG_LINE_RE = re.compile(r"^\s*ARG\s+([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$")
-_TRITON_VER_RE = re.compile(r"triton_ascend-([0-9]+(?:\.[0-9]+)*)")
-
 
 def _normalize_req(req: str) -> str:
     return re.sub(r"\s+", "", req.replace("_", "-")).lower()
 
 
-def resolve_runtime_dependencies(dockerfile_path: Path) -> list[str]:
-    """Derive NPU runtime dependency specs from `docker/npu.Dockerfile` ARGs."""
-    args: dict[str, str] = {}
-    for line in dockerfile_path.read_text(encoding="utf-8").splitlines():
-        if match := _ARG_LINE_RE.match(line):
-            key, val = match.group(1), match.group(2).strip().strip("\"'")
-            args[key] = val
-
-    required = (
-        "PYTORCH_VERSION",
-        "TORCHVISION_VERSION",
-        "TORCHAUDIO_VERSION",
-        "TORCH_NPU_VERSION",
-        "SGLANG_KERNEL_NPU_TAG",
-    )
-    missing = [k for k in required if not args.get(k)]
-    if missing:
-        raise RuntimeError(f"{dockerfile_path} is missing required ARG(s): {missing}")
-
-    triton_url = args.get("TRITON_AARCH64") or args.get("TRITON_X86_64") or ""
-    triton_match = _TRITON_VER_RE.search(triton_url)
-    if not triton_match:
-        raise RuntimeError(
-            f"could not extract triton_ascend version from {dockerfile_path}"
-        )
-
-    return sorted(
-        [
-            f"sgl-kernel-npu>={args['SGLANG_KERNEL_NPU_TAG'].lstrip('v')}",
-            f"torch=={args['PYTORCH_VERSION']}",
-            f"torch-npu=={args['TORCH_NPU_VERSION']}",
-            f"torchaudio=={args['TORCHAUDIO_VERSION']}",
-            f"torchvision=={args['TORCHVISION_VERSION']}",
-            f"triton-ascend>={triton_match.group(1)}",
-        ]
-    )
-
-
 def render_npu_pyproject(
-    pyproject_npu_text: str, runtime_deps: list[str]
+    pyproject_npu_text: str, runtime_deps: list[str] | None = None
 ) -> tuple[str, str]:
     """Render a buildable `pyproject.toml` and return `(rendered_toml, package_name)`."""
     cfg = (tomllib.loads(pyproject_npu_text).get("tool") or {}).get("sglang-npu") or {}
     pkg_name = str(cfg.get("package-name") or "sglang-npu").strip()
+    if runtime_deps is None:
+        runtime_deps = [str(d) for d in cfg.get("runtime-dependencies") or []]
 
     rendered, count = re.subn(
         r'^name\s*=\s*"sglang"',
@@ -102,11 +63,9 @@ def build_wheel(
     python_dir = repo_root / "python"
     npu_text = (python_dir / "pyproject_npu.toml").read_text(encoding="utf-8")
     cfg = (tomllib.loads(npu_text).get("tool") or {}).get("sglang-npu") or {}
-    runtime_deps = resolve_runtime_dependencies(
-        repo_root / str(cfg.get("dockerfile") or "docker/npu.Dockerfile")
-    )
+    runtime_deps = [str(d) for d in cfg.get("runtime-dependencies") or []]
     rendered_toml, pkg_name = render_npu_pyproject(npu_text, runtime_deps)
-    print(f"Resolved NPU runtime dependencies: {runtime_deps}")
+    print(f"NPU runtime dependencies: {runtime_deps}")
 
     targets = (
         python_dir / "pyproject.toml",
