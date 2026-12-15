@@ -23,6 +23,7 @@ from pathlib import Path
 
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import check_role
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
+    DEEPSEEK_V4_1_FLASH_1017_W4A8_MODEL_PATH,
     GSM8K_DATASET_TEST_FILE,
     GSM8K_DATASET_TRAIN_FILE,
     TestNpuPerfMultiNodePdMixTestCaseBase,
@@ -35,8 +36,7 @@ CLIENT_DIR = HERE / "dsv41_aisbench"
 AISBENCH_WRAPPER = HERE / "run_aisbench.sh"
 
 DSV41_MODEL_PATH = os.environ.get(
-    "DSV41_MODEL_PATH",
-    "/root/.cache/modelscope/hub/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8",
+    "DSV41_MODEL_PATH", DEEPSEEK_V4_1_FLASH_1017_W4A8_MODEL_PATH
 )
 SERVED_MODEL_NAME = "dsv4"
 WORK_DIR = Path(os.environ.get("DSV41_WORK_DIR", "/tmp/dsv41_ais"))
