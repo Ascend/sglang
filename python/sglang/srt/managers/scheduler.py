@@ -4551,11 +4551,11 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
+        elif self._should_dp_idle_coalesce_wait(running_batch):
+            new_batch = None
         elif self._should_defer_prefill(running_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
-        elif self._should_dp_idle_coalesce_wait(running_batch):
-            new_batch = None
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             self._dp_idle_coalesce_released = False

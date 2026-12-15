@@ -401,7 +401,10 @@ def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
     )
 
     device_id = _current_device_id()
-    _prewarm_hccl_before_memfabric(device_id)
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+    if is_npu_arch22():
+        _prewarm_hccl_before_memfabric(device_id)
     config = entity.OffloadConfig()
     config.device_id = device_id
     config.reserve_size = slot

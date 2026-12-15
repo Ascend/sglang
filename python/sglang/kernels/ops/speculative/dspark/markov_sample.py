@@ -15,6 +15,15 @@ from sglang.srt.utils import is_hip, is_npu
 _is_hip = is_hip()
 _is_npu = is_npu()
 
+
+@functools.lru_cache(maxsize=1)
+def _is_npu_arch22() -> bool:
+    if not _is_npu:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+    return is_npu_arch22()
+
 # Measured fastest for 1-64 rows, where the per-block Philox work sets latency.
 _BLOCK = 1024
 # block width when the kernel computes the step bias (fold): the fold weight dominates
@@ -296,7 +305,8 @@ class MarkovSampleStep:
         if inputs_on_cuda(**kwargs):
             if _is_npu:
                 if (
-                    kwargs.get("has_sampled_rows") is False
+                    _is_npu_arch22()
+                    and kwargs.get("has_sampled_rows") is False
                     and kwargs.get("logits_out") is None
                     and kwargs.get("gather") is None
                     and kwargs.get("gather_logits") is None
