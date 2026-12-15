@@ -81,6 +81,22 @@ jobs:
           name: wheel-npu
           path: python/dist/*.whl
 
+      - name: Download published wheel from TestPyPI
+        run: |
+          rm -rf /tmp/wheel-testpypi
+          python3 -m pip download --no-cache-dir --no-deps \
+            --index-url https://test.pypi.org/simple/ \
+            -d /tmp/wheel-testpypi \
+            "sglang-npu==0.5.21.dev5"
+          ls -lh /tmp/wheel-testpypi/
+          sha256sum /tmp/wheel-testpypi/*.whl
+
+      - name: Upload TestPyPI wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-testpypi
+          path: /tmp/wheel-testpypi/*.whl
+
   verify-npu:
     needs: build
     if: github.repository == 'Ascend/sglang' || github.repository == 'sgl-project/sglang'
@@ -100,6 +116,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Download TestPyPI wheel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wheel-testpypi
+          path: /tmp/wheel-testpypi
 
       - name: Stage Ascend NPU wheels and system libraries
         shell: bash
@@ -191,14 +213,13 @@ jobs:
           WORKSPACE_PATH: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          python3 -m pip install --no-cache-dir uv
+          python3 -m pip install --no-cache-dir \
+            -i https://repo.huaweicloud.com/repository/pypi/simple/ \
+            --extra-index-url https://pypi.org/simple/ \
+            uv
           cd /tmp
-          rm -rf /tmp/wheel-testpypi
-          python3 -m pip download --no-cache-dir --no-deps \
-            --index-url https://test.pypi.org/simple/ \
-            -d /tmp/wheel-testpypi \
-            "sglang-npu==${EXPECTED_VERSION}"
           ls -lh /tmp/wheel-testpypi/
+          sha256sum /tmp/wheel-testpypi/*.whl
           UV_SYSTEM_PYTHON=1 UV_NO_CACHE=1 uv pip install \
             /tmp/wheel-testpypi/sglang_npu-*.whl \
             -c /tmp/torch-constraints.txt \
