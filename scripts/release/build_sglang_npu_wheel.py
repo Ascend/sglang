@@ -46,7 +46,9 @@ def resolve_runtime_dependencies(dockerfile_path: Path) -> list[str]:
     triton_url = args.get("TRITON_AARCH64") or args.get("TRITON_X86_64") or ""
     triton_match = _TRITON_VER_RE.search(triton_url)
     if not triton_match:
-        raise RuntimeError(f"could not extract triton_ascend version from {dockerfile_path}")
+        raise RuntimeError(
+            f"could not extract triton_ascend version from {dockerfile_path}"
+        )
 
     return sorted(
         [
@@ -68,16 +70,24 @@ def render_npu_pyproject(
     pkg_name = str(cfg.get("package-name") or "sglang-npu").strip()
 
     rendered, count = re.subn(
-        r'^name\s*=\s*"sglang"', f'name = "{pkg_name}"', pyproject_npu_text, count=1, flags=re.M
+        r'^name\s*=\s*"sglang"',
+        f'name = "{pkg_name}"',
+        pyproject_npu_text,
+        count=1,
+        flags=re.M,
     )
     if count != 1:
         raise ValueError('could not locate `name = "sglang"` in pyproject_npu.toml')
     rendered = rendered.replace('"sglang[', f'"{pkg_name}[')
 
     if runtime_deps:
-        match = re.search(r"(^dependencies\s*=\s*\[\n)(.*?)(^\])", rendered, re.M | re.S)
+        match = re.search(
+            r"(^dependencies\s*=\s*\[\n)(.*?)(^\])", rendered, re.M | re.S
+        )
         if match is None:
-            raise ValueError("could not locate `dependencies = [...]` in pyproject_npu.toml")
+            raise ValueError(
+                "could not locate `dependencies = [...]` in pyproject_npu.toml"
+            )
         injected = "".join(f'  "{dep}",\n' for dep in runtime_deps)
         rendered = rendered[: match.start(3)] + injected + rendered[match.start(3) :]
 
@@ -106,9 +116,13 @@ def build_wheel(
     backups = {p: p.read_bytes() if p.exists() else None for p in targets}
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="sglang-npu-build-", dir=out_dir) as tmp_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="sglang-npu-build-", dir=out_dir
+    ) as tmp_dir:
         try:
-            shutil.copyfile(repo_root / str(cfg.get("readme") or "README.md"), targets[1])
+            shutil.copyfile(
+                repo_root / str(cfg.get("readme") or "README.md"), targets[1]
+            )
             shutil.copyfile(repo_root / "LICENSE", targets[2])
             targets[0].write_text(rendered_toml, encoding="utf-8")
 
@@ -119,7 +133,15 @@ def build_wheel(
                 env["SETUPTOOLS_SCM_PRETEND_VERSION"] = version.lstrip("v")
 
             subprocess.run(
-                [sys.executable, "-m", "build", "--wheel", "--no-isolation", "--outdir", tmp_dir],
+                [
+                    sys.executable,
+                    "-m",
+                    "build",
+                    "--wheel",
+                    "--no-isolation",
+                    "--outdir",
+                    tmp_dir,
+                ],
                 cwd=python_dir,
                 env=env,
                 check=True,
@@ -152,7 +174,9 @@ def verify_wheel(
             zf.read(next(n for n in names if n.endswith(".dist-info/WHEEL")))
         )
         if str(wheel_meta["Root-Is-Purelib"]).strip().lower() != "true":
-            raise RuntimeError(f"expected pure-Python wheel, got {wheel_meta['Root-Is-Purelib']!r}")
+            raise RuntimeError(
+                f"expected pure-Python wheel, got {wheel_meta['Root-Is-Purelib']!r}"
+            )
         if str(wheel_meta["Tag"]).strip() != "py3-none-any":
             raise RuntimeError(f"expected py3-none-any tag, got {wheel_meta['Tag']!r}")
 
@@ -163,16 +187,24 @@ def verify_wheel(
         if name.lower().replace("_", "-") != expected_name.lower().replace("_", "-"):
             raise RuntimeError(f"expected package {expected_name!r}, found {name!r}")
         if "+" in version:
-            raise RuntimeError(f"PyPI rejects local versions containing '+': {version!r}")
+            raise RuntimeError(
+                f"PyPI rejects local versions containing '+': {version!r}"
+            )
 
         requires = {_normalize_req(r) for r in (meta.get_all("Requires-Dist") or [])}
-        missing = [d for d in expected_runtime_deps if _normalize_req(d) not in requires]
+        missing = [
+            d for d in expected_runtime_deps if _normalize_req(d) not in requires
+        ]
         if missing:
-            raise RuntimeError(f"wheel METADATA is missing NPU runtime dependencies: {missing}")
+            raise RuntimeError(
+                f"wheel METADATA is missing NPU runtime dependencies: {missing}"
+            )
         if "sglang/_version.py" not in names or not any(
             n.startswith("sglang/srt/hardware_backend/npu/") for n in names
         ):
-            raise RuntimeError("wheel is missing sglang/_version.py or NPU backend files")
+            raise RuntimeError(
+                "wheel is missing sglang/_version.py or NPU backend files"
+            )
         if any(n.startswith("sglang/kernels/aot/") for n in names):
             raise RuntimeError("wheel contains excluded sglang/kernels/aot/ files")
 
@@ -180,8 +212,17 @@ def verify_wheel(
         install_dir = Path(tmp_dir) / "installed"
         subprocess.run(
             [
-                sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-                "--no-compile", "--no-deps", "--no-index", "--target", os.fspath(install_dir), os.fspath(wheel),
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-compile",
+                "--no-deps",
+                "--no-index",
+                "--target",
+                os.fspath(install_dir),
+                os.fspath(wheel),
             ],
             check=True,
         )
@@ -202,20 +243,26 @@ def verify_wheel(
         )
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        subprocess.run([sys.executable, "-I", "-c", smoke], cwd=tmp_dir, env=env, check=True)
+        subprocess.run(
+            [sys.executable, "-I", "-c", smoke], cwd=tmp_dir, env=env, check=True
+        )
 
     return name, version
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", help="Pin the PEP 440 wheel version (leading 'v' stripped).")
+    parser.add_argument(
+        "--version", help="Pin the PEP 440 wheel version (leading 'v' stripped)."
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("python/dist"))
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[2]
-    wheel, pkg_name, runtime_deps = build_wheel(repo_root, args.out_dir.resolve(), args.version)
+    wheel, pkg_name, runtime_deps = build_wheel(
+        repo_root, args.out_dir.resolve(), args.version
+    )
     name, version = verify_wheel(wheel, pkg_name, runtime_deps)
     if args.github_output is not None:
         with args.github_output.resolve().open("a", encoding="utf-8") as f:
