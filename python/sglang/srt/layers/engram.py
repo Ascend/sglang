@@ -1944,6 +1944,24 @@ def engram_gate(
         return fused_engram_gate(
             x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
         )
+    if x.device.type == "npu":
+        from sglang.srt.hardware_backend.npu.modules.npu_engram_gate_fused import (
+            try_fused_npu_engram_gate,
+        )
+
+        fused = try_fused_npu_engram_gate(
+            x,
+            kv,
+            q_weight,
+            k_weight,
+            eps,
+            clamp_value,
+            input_ids,
+            image_token_id,
+            gate_basis,
+        )
+        if fused is not None:
+            return fused
     hc_mult, dim = x.shape[-2:]
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc_mult, dim))
