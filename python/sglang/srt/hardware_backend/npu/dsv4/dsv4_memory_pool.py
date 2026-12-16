@@ -21,18 +21,22 @@ from typing import List, Optional, Tuple
 
 import torch
 import torch_npu
-from sglang.srt.environ import envs
 from sgl_kernel_npu.operators.mem_cache import (
     kv_compress_epilog,
     kv_compress_epilog_v2,
 )
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import (
+    is_ascend_910c,
+    is_npu_arch22,
+    is_npu_arch35,
+)
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
     DSV4IndexerBufferInfo,
     DSV4PagedBufferInfo,
@@ -494,10 +498,12 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
             and len(self.index_k_buffer) > 1
         ):
             self.index_k_dup_buffer = [None]
+            # A3 writes two copies of each of the four 16-row tiles.
+            tiles = 8 if is_npu_arch22() and is_ascend_910c() else 4
             for buf in self.index_k_buffer[1:]:
                 self.index_k_dup_buffer.append(
                     torch.zeros(
-                        (buf.shape[0] * 4, 16, 1, buf.shape[-1]),
+                        (buf.shape[0] * tiles, 16, 1, buf.shape[-1]),
                         dtype=buf.dtype,
                         device=buf.device,
                     )
@@ -521,13 +527,16 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         assert index_k_scale is None, "A3 V4.1 index K is unquantized BF16"
         dup = (
             self.index_k_dup_buffer[layer_id]
-            if self.index_k_dup_buffer is not None and layer_id < len(self.index_k_dup_buffer)
+            if self.index_k_dup_buffer is not None
+            and layer_id < len(self.index_k_dup_buffer)
             else None
         )
         _write_dsv41_bf16_rows(self.index_k_buffer[layer_id], loc, index_k, dup_buf=dup)
 
     def get_index_k_dup(self, layer_id):
-        if self.index_k_dup_buffer is not None and layer_id < len(self.index_k_dup_buffer):
+        if self.index_k_dup_buffer is not None and layer_id < len(
+            self.index_k_dup_buffer
+        ):
             return self.index_k_dup_buffer[layer_id]
         return None
 

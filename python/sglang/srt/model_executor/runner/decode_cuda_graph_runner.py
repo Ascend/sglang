@@ -459,6 +459,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and envs.SGLANG_NPU_DSV41_PAGED_INDEXER.get()
         ):
             import os as _os
+
             from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
             from sglang.srt.layers.attention.graph_variants import (
                 A3PagedIndexerGraphVariants,
@@ -466,7 +467,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
             min_seq = int(_os.getenv("SGLANG_NPU_DSV41_PAGED_INDEXER_MIN_SEQ", "24576"))
             if is_npu_arch22() and min_seq > 0:
-                self.attention_graph_variants = A3PagedIndexerGraphVariants(min_seq=min_seq)
+                self.attention_graph_variants = A3PagedIndexerGraphVariants(
+                    min_seq=min_seq
+                )
                 self.attention_variant_sizes = None
         # A sharded-verify target captures both logits formats; each batch picks one.
         self._verify_logits_processor = (
@@ -683,6 +686,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._padded_glue = (
             self._draft_metadata_glue or self._target_metadata_glue
         ) and not self.ragged_verify_mode
+        if self._padded_glue and self.device == "npu":
+            self._padded_glue = all(
+                getattr(b, "supports_padded_glue", True)
+                for b in MetadataGlueGraph._leaves(self.attn_backend)
+            )
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the verify's inputs and metadata glue
         # graph run on a side stream beside the draft graph (stage_verify_metadata_early).
         self._early_verify_metadata: Optional[EarlyVerifyMetadata] = (
