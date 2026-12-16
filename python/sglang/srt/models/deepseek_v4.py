@@ -236,6 +236,8 @@ from sglang.srt.utils.custom_op import register_custom_op
 if _is_npu:
     import torch_npu
 
+    from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3
+
 
 class MhcOps(NamedTuple):
     hc_split_sinkhorn: Callable[..., Any]
@@ -1057,6 +1059,7 @@ class MqaAttentionBase(nn.Module):
     ) -> None:
         super().__init__()
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
+        self._dsv41_a3 = _is_npu and is_dsv41_a3(config)
         self.attn_tp_rank: int = get_parallel().attn_tp_rank
         self.attn_tp_size: int = get_parallel().attn_tp_size
 
@@ -1100,6 +1103,8 @@ class MqaAttentionBase(nn.Module):
         )
         # Separate ModelSlim projections carry their own INT8 quantization
         # parameters, which the native weight/FP8-scale fusion cannot merge.
+        # Plain FLOAT (unquantized BF16) wq_a + wkv pairs can still be fused.
+        modelslim_float_wqkv = False
         if (
             fuse
             and quant_config is not None
@@ -1107,7 +1112,15 @@ class MqaAttentionBase(nn.Module):
             and add_prefix("wqkv_a.weight", prefix)
             not in quant_config.quant_description
         ):
-            fuse = False
+            desc = quant_config.quant_description
+            if (
+                self._dsv41_a3
+                and desc.get(add_prefix("wq_a.weight", prefix)) == "FLOAT"
+                and desc.get(add_prefix("wkv.weight", prefix)) == "FLOAT"
+            ):
+                modelslim_float_wqkv = True
+            else:
+                fuse = False
         fp8: bool = (
             wo_a_fp8_gemm_enabled(quant_config) if wo_a_fp8 is None else wo_a_fp8
         )
@@ -1144,7 +1157,7 @@ class MqaAttentionBase(nn.Module):
                 self.hidden_size,
                 self.q_lora_rank + self.head_dim,
                 bias=False,
-                quant_config=quant_config,
+                quant_config=None if modelslim_float_wqkv else quant_config,
                 prefix=add_prefix("wqkv_a", prefix),
             )
         else:
@@ -2161,7 +2174,9 @@ class MQALayer(MqaAttentionBase):
             stream_q.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            # Keep the existing multi-stream path outside A3 V4.1.
+            if not self._dsv41_a3 or self.q_head_norm:
+                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -2526,42 +2541,114 @@ class MQALayer(MqaAttentionBase):
             elif not (unified and fuse_verify and not fuse_verify_fp8):
                 kv = None
         elif _is_npu:
-            q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
-            q = q.view(-1, self.n_local_heads, self.head_dim)
-            # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
-            # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm:
-                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-
-            if qkv_a is not None:
-                kv = qkv_a[..., self.q_lora_rank :]
-            else:
-                kv, _ = self.wkv(x)
-            kv = self.kv_norm(kv)
-
-            cos4, sin4 = self._get_npu_rope_position_cache(
-                forward_batch, positions, q.dtype, inverse=False
+            use_fused_q_dq = (
+                self._dsv41_a3
+                and self.indexer is None
+                and q_lora.dtype == torch.bfloat16
+                and 0 < q_lora.shape[0] <= 1024
+                and type(
+                    getattr(getattr(self.wq_b, "scheme", None), "kernel", None)
+                ).__name__
+                == "NPUW8A8Int8DynamicLinearMethod"
             )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
-            kv_for_cache = kv
-            if use_cp:
-                kv_for_cache = cp_gather_full_sequence_states(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
+            if use_fused_q_dq:
+                q_in = q_lora
+                zbuf = getattr(self, "_q_norm_zeros_buf", None)
+                if zbuf is None:
+                    zbuf = torch.zeros(
+                        (1024, q_in.shape[1]),
+                        dtype=q_in.dtype,
+                        device=q_in.device,
+                    )
+                    self._q_norm_zeros_buf = zbuf
+                q_int8, _, _, q_scale, _ = torch_npu.npu_add_rms_norm_dynamic_quant(
+                    q_in,
+                    zbuf[: q_in.shape[0]],
+                    self.q_norm.weight,
+                    epsilon=self.q_norm.variance_epsilon,
                 )
-            attn_backend.store_cache(
-                layer_id=self.layer_id,
-                swa_k=kv_for_cache,
-                forward_batch=forward_batch,
+                q_for_wqb = (q_int8, q_scale)
+            else:
+                q_lora = self.q_norm(q_lora)
+                q_for_wqb = q_lora
+
+            use_kv_overlap = (
+                self._dsv41_a3
+                and self.alt_streams is not None
+                and len(self.alt_streams) > 0
+                and not use_cp
+                and qkv_a is not None
+                and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
             )
+            if use_kv_overlap:
+                cur_s = torch.npu.current_stream()
+                stream_kv = self.alt_streams[0]
+                cos4, sin4 = self._get_npu_rope_position_cache(
+                    forward_batch, positions, x.dtype, inverse=False
+                )
+                stream_kv.wait_stream(cur_s)
+                kv_slice = qkv_a[..., self.q_lora_rank :]
+                qkv_a.record_stream(stream_kv)
+                cos4.record_stream(stream_kv)
+                sin4.record_stream(stream_kv)
+                with torch.npu.stream(stream_kv):
+                    kv = self.kv_norm(kv_slice)
+                    Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                        kv.unsqueeze(1),
+                        None,
+                        cos4,
+                        sin4,
+                        qk_nope_dim=self.qk_nope_head_dim,
+                    )
+                    attn_backend.store_cache(
+                        layer_id=self.layer_id,
+                        swa_k=kv,
+                        forward_batch=forward_batch,
+                    )
+                q, _ = self.wq_b(q_for_wqb)
+                q = q.view(-1, self.n_local_heads, self.head_dim)
+                if self.q_head_norm:
+                    q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    None,
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+                cur_s.wait_stream(stream_kv)
+            else:
+                q, _ = self.wq_b(q_for_wqb)
+                q = q.view(-1, self.n_local_heads, self.head_dim)
+                if self.q_head_norm:
+                    q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+                if qkv_a is not None:
+                    kv = qkv_a[..., self.q_lora_rank :]
+                else:
+                    kv, _ = self.wkv(x)
+                kv = self.kv_norm(kv)
+                cos4, sin4 = self._get_npu_rope_position_cache(
+                    forward_batch, positions, q.dtype, inverse=False
+                )
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    kv.unsqueeze(1),
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+                kv_for_cache = kv
+                if use_cp:
+                    kv_for_cache = cp_gather_full_sequence_states(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                attn_backend.store_cache(
+                    layer_id=self.layer_id,
+                    swa_k=kv_for_cache,
+                    forward_batch=forward_batch,
+                )
             kv = None
             if q_out is not None:
                 q_out.copy_(q)
@@ -3332,6 +3419,13 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False),
         )
+
+        if _is_npu and is_dsv41_a3(config) and not is_nextn:
+            # Bind the scope to this layer, never to the process or the current request.
+            self.mlp.experts._dsv41_a3 = True
+            topk_config = getattr(self.mlp.topk, "topk_config", None)
+            if topk_config is not None:
+                topk_config._dsv41_a3 = True
 
         if _use_aiter:
             # V4.1 runs its FP4 routed experts on MXFP8 activations

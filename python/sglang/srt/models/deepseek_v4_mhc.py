@@ -204,7 +204,7 @@ class HcState(msgspec.Struct):
     streams: Union[torch.Tensor, HcPending, None]
     pre: Optional[torch.Tensor] = None
     input: Optional[HcPreOutput] = None
-    stats: Optional[HcTriplet] = None
+    stats: Optional[Union[HcTriplet, Callable[[], HcTriplet]]] = None
 
     def release(self) -> None:
         """Empty the state at its last reader, the combine; the residual the post
@@ -519,8 +519,6 @@ def run_deferred_attn_stats_fork() -> None:
         _deferred_attn_fork = None
 
 
-
-
 try:
     import triton as _triton_mhc
     import triton.language as _tl_mhc
@@ -554,14 +552,22 @@ try:
             r1a = _tl_mhc.load(rb + H + c0).to(_tl_mhc.float32)
             r2a = _tl_mhc.load(rb + 2 * H + c0).to(_tl_mhc.float32)
             r3a = _tl_mhc.load(rb + 3 * H + c0).to(_tl_mhc.float32)
-            y0 = (pr0 * r0a + pr1 * r1a + pr2 * r2a + pr3 * r3a).to(_tl_mhc.bfloat16).to(_tl_mhc.float32)
+            y0 = (
+                (pr0 * r0a + pr1 * r1a + pr2 * r2a + pr3 * r3a)
+                .to(_tl_mhc.bfloat16)
+                .to(_tl_mhc.float32)
+            )
             sq_y = _tl_mhc.sum(y0 * y0, axis=0)
 
             r0b = _tl_mhc.load(rb + c1).to(_tl_mhc.float32)
             r1b = _tl_mhc.load(rb + H + c1).to(_tl_mhc.float32)
             r2b = _tl_mhc.load(rb + 2 * H + c1).to(_tl_mhc.float32)
             r3b = _tl_mhc.load(rb + 3 * H + c1).to(_tl_mhc.float32)
-            y1 = (pr0 * r0b + pr1 * r1b + pr2 * r2b + pr3 * r3b).to(_tl_mhc.bfloat16).to(_tl_mhc.float32)
+            y1 = (
+                (pr0 * r0b + pr1 * r1b + pr2 * r2b + pr3 * r3b)
+                .to(_tl_mhc.bfloat16)
+                .to(_tl_mhc.float32)
+            )
             sq_y += _tl_mhc.sum(y1 * y1, axis=0)
 
             inv_y = _tl_mhc.rsqrt(sq_y * (1.0 / H) + eps)
@@ -575,7 +581,7 @@ except Exception:
 
 
 def _can_npu_side_stream_mhc(
-    hc: "HcSubLayer",
+    hc: HcSubLayer,
     x: torch.Tensor,
     apply_pre: Optional[torch.Tensor],
     stats_stream,
@@ -980,6 +986,7 @@ def _post_fusion(
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
     stats_stream: Optional[torch.cuda.Stream] = None,
+    defer_npu_pre: bool = False,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
@@ -1124,29 +1131,37 @@ def _post_fusion(
 
             next_hc = next.hc
             next_cfg = next_hc.cfg
-            main_stream = torch.npu.current_stream()
-            stats_stream.wait_stream(main_stream)
-            updated.record_stream(stats_stream)
-            pre.record_stream(stats_stream)
-            with torch.npu.stream(stats_stream):
-                _, next_post, next_comb, next_pre = mhc_pre_dpskv4(
-                    updated,
-                    next_hc.fn,
-                    next_hc.scale,
-                    next_hc.base,
-                    next_cfg.mult,
-                    next_cfg.sinkhorn_iters,
-                    next_cfg.eps,
-                    next_cfg.rms_eps,
-                    pre_mix=pre,
-                    return_pre=True,
-                )
-            next_pre.record_stream(main_stream)
-            next_post.record_stream(main_stream)
-            next_comb.record_stream(main_stream)
-            return HcState(
-                updated, pre, HcNormed(normalized), (next_pre, next_post, next_comb)
-            )
+            result = None
+
+            def launch_pre() -> HcTriplet:
+                nonlocal result
+                if result is not None:
+                    return result
+                main_stream = torch.npu.current_stream()
+                stats_stream.wait_stream(main_stream)
+                updated.record_stream(stats_stream)
+                pre.record_stream(stats_stream)
+                with torch.npu.stream(stats_stream):
+                    _, next_post, next_comb, next_pre = mhc_pre_dpskv4(
+                        updated,
+                        next_hc.fn,
+                        next_hc.scale,
+                        next_hc.base,
+                        next_cfg.mult,
+                        next_cfg.sinkhorn_iters,
+                        next_cfg.eps,
+                        next_cfg.rms_eps,
+                        pre_mix=pre,
+                        return_pre=True,
+                    )
+                next_pre.record_stream(main_stream)
+                next_post.record_stream(main_stream)
+                next_comb.record_stream(main_stream)
+                result = (next_pre, next_post, next_comb)
+                return result
+
+            stats = launch_pre if defer_npu_pre else launch_pre()
+            return HcState(updated, pre, HcNormed(normalized), stats)
     return HcState(post(cfg, y, residual, post_mix, comb), pre)
 
 
@@ -1159,6 +1174,7 @@ def run_attn_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    defer_npu_pre: bool = False,
 ) -> HcState:
     """The attention post. An `AttnOutput` rides the collective kernel (which also
     folds ``next``'s norm); the attention may decline the handover even when asked,
@@ -1182,7 +1198,15 @@ def run_attn_post(
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next, stats_stream=stats_stream)
+    return _post_fusion(
+        hc,
+        out,
+        residual,
+        coefficients,
+        next,
+        stats_stream=stats_stream,
+        defer_npu_pre=defer_npu_pre,
+    )
 
 
 def run_moe_post(
@@ -1265,4 +1289,6 @@ def run_moe_post(
         ):
             out += pieces.shared
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next, stats_stream=stats_stream)
+    return _post_fusion(
+        hc, out, residual, coefficients, next, stats_stream=stats_stream
+    )
