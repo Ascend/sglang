@@ -572,38 +572,73 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         forward_batch: ForwardBatch,
         prev_pre: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # The draft stages run the plain four steps: no fused post, no seams, so
-        # they need nothing from `bind_next` and never hand anything forward.
-        assert self.attn_hc is not None and self.ffn_hc is not None
-        stats_stream = None
-        if mhc.use_stats_stream(self.hc_cfg, forward_batch, hidden_states):
-            stats_stream = self.hc_stats_stream
+        state = self.forward_with_mhc_state(
+            positions, mhc.HcState(hidden_states, prev_pre), forward_batch, None
+        )
+        return state.residual, state.pre
 
-        residual = hidden_states
+    def forward_with_mhc_state(
+        self,
+        positions: torch.Tensor,
+        attn_state: mhc.HcState,
+        forward_batch: ForwardBatch,
+        next_attention: Optional[mhc.HcNextBoundary],
+        *,
+        ffn_boundary: Optional[mhc.HcNextBoundary] = None,
+    ) -> mhc.HcState:
+        assert self.attn_hc is not None and self.ffn_hc is not None
+        residual = attn_state.residual
+        stats_stream = None
+        if mhc.use_stats_stream(self.hc_cfg, forward_batch, residual):
+            stats_stream = self.hc_stats_stream
+        cur_stream = torch.get_device_module().current_stream()
+
         mhc.fork_stats_stream(stats_stream)
-        attn_state = mhc.HcState(hidden_states, prev_pre)
         x = mhc.combine(self.attn_hc, attn_state)
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             x = self.self_attn(positions, x, forward_batch)
-        attn_pre, attn_post, attn_comb = mhc.mix_stats_from_state(
-            self.attn_hc, hidden_states, attn_state, stats_stream
+        attn_stats = mhc.mix_stats_from_state(
+            self.attn_hc, residual, attn_state, stats_stream
         )
+        attn_state.release()
         if stats_stream is not None:
-            torch.cuda.current_stream().wait_stream(stats_stream)
-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
+            cur_stream.wait_stream(stats_stream)
+        if ffn_boundary is None:
+            pre, post, comb = attn_stats
+            ffn_state = mhc.HcState(self.hc_post(x, residual, post, comb), pre)
+        else:
+            ffn_state = mhc.run_attn_post(
+                self.attn_hc,
+                x,
+                residual,
+                stats_stream=stats_stream,
+                next=ffn_boundary,
+                world_size=self.self_attn.attn_tp_size,
+                precomputed=attn_stats,
+            )
 
-        residual = hidden_states
+        residual = ffn_state.residual
         mhc.fork_stats_stream(stats_stream)
-        ffn_state = mhc.HcState(hidden_states, attn_pre)
         x = mhc.combine(self.ffn_hc, ffn_state)
         x = self._run_ffn(x, forward_batch)
-        ffn_pre, ffn_post, ffn_comb = mhc.mix_stats_from_state(
-            self.ffn_hc, hidden_states, ffn_state, stats_stream
+        ffn_stats = mhc.mix_stats_from_state(
+            self.ffn_hc, residual, ffn_state, stats_stream
         )
+        ffn_state.release()
         if stats_stream is not None:
-            torch.cuda.current_stream().wait_stream(stats_stream)
-        hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
-        return hidden_states, ffn_pre
+            cur_stream.wait_stream(stats_stream)
+        if next_attention is not None:
+            return mhc.run_moe_post(
+                self.ffn_hc,
+                x,
+                residual,
+                stats_stream=stats_stream,
+                next=next_attention,
+                world_size=self.mlp.tp_size,
+                precomputed=ffn_stats,
+            )
+        pre, post, comb = ffn_stats
+        return mhc.HcState(self.hc_post(x, residual, post, comb), pre)
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
         shape = x.shape

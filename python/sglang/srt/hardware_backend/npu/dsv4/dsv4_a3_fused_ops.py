@@ -249,3 +249,40 @@ def scatter_dsv41_bf16_rows_dup(
         D=dim,
         BLOCK_D=block_d,
     )
+
+
+_NPU_QNORM_ZEROS_CACHE: dict[tuple, torch.Tensor] = {}
+_NPU_QNORM_MAX_ROWS = 1024
+
+
+def try_npu_q_norm_dynamic_quant(
+    q_lora: torch.Tensor,
+    q_norm: torch.nn.Module,
+    wq_b: torch.nn.Module,
+):
+    """Fuse q_norm + INT8 dynamic quant for NPU W8A8 dynamic wq_b using a shared zero buffer."""
+    if (
+        q_lora.dtype != torch.bfloat16
+        or not (0 < q_lora.shape[0] <= _NPU_QNORM_MAX_ROWS)
+        or type(getattr(getattr(wq_b, "scheme", None), "kernel", None)).__name__
+        != "NPUW8A8Int8DynamicLinearMethod"
+    ):
+        return None
+    import torch_npu
+
+    key = (q_lora.device, q_lora.dtype, q_lora.shape[1])
+    zbuf = _NPU_QNORM_ZEROS_CACHE.get(key)
+    if zbuf is None:
+        zbuf = torch.zeros(
+            (_NPU_QNORM_MAX_ROWS, q_lora.shape[1]),
+            dtype=q_lora.dtype,
+            device=q_lora.device,
+        )
+        _NPU_QNORM_ZEROS_CACHE[key] = zbuf
+    q_int8, _, _, q_scale, _ = torch_npu.npu_add_rms_norm_dynamic_quant(
+        q_lora,
+        zbuf[: q_lora.shape[0]],
+        q_norm.weight,
+        epsilon=q_norm.variance_epsilon,
+    )
+    return (q_int8, q_scale)

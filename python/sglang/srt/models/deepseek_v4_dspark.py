@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
+from functools import cached_property
 from typing import Iterable, List, Optional, Tuple
 
 import msgspec
@@ -789,12 +790,17 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             else None
         )
         self.hc_stats_stream = (
-            torch.cuda.Stream()
+            torch.get_device_module().Stream()
             if use_multi_stream
-            and torch.version.cuda is not None
-            and get_platform().is_blackwell
+            and (
+                _is_npu
+                or (torch.version.cuda is not None and get_platform().is_blackwell)
+            )
             and getattr(config, "hc_pre_from_prev_sublayer", False)
             else None
+        )
+        self.use_npu_draft_mega_mhc = (
+            getattr(config, "hc_pre_from_prev_sublayer", False) and _is_npu
         )
         with (
             layer_stack(final_read=hc_boundary.FinalRead())
@@ -961,6 +967,26 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         finally:
             residual_batch.clear(forward_batch)
 
+    @cached_property
+    def _draft_mhc_boundaries(
+        self,
+    ) -> tuple[tuple[mhc.HcNextBoundary, Optional[mhc.HcNextBoundary]], ...]:
+        next_attention = tuple(
+            mhc.make_boundary(
+                stage.input_layernorm, accepts_mxfp8=False, hc=stage.attn_hc
+            )
+            for stage in self.stages[1:]
+        ) + (None,)
+        return tuple(
+            (
+                mhc.make_boundary(
+                    stage.post_attention_layernorm, accepts_mxfp8=False, hc=stage.ffn_hc
+                ),
+                attention,
+            )
+            for stage, attention in zip(self.stages, next_attention)
+        )
+
     def _forward_impl(self, input_ids, positions, forward_batch, input_embeds):
         if input_embeds is None:
             input_embeds = self.forward_embed(input_ids)
@@ -972,11 +998,25 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             residual_batch.start(forward_batch)
         # Draft stages do not have recorder layer indices.
         with get_global_expert_distribution_recorder().disable_this_region():
-            for stage in self.stages:
-                if _is_cuda:
-                    x = stage(positions, x, forward_batch)
-                else:
-                    x, pre = stage(positions, x, forward_batch, pre)
+            if self.use_npu_draft_mega_mhc:
+                state = mhc.HcState(x)
+                for stage, (ffn_boundary, next_attention) in zip(
+                    self.stages, self._draft_mhc_boundaries
+                ):
+                    state = stage.forward_with_mhc_state(
+                        positions,
+                        state,
+                        forward_batch,
+                        next_attention,
+                        ffn_boundary=ffn_boundary,
+                    )
+                x, pre = state.residual, state.pre
+            else:
+                for stage in self.stages:
+                    if _is_cuda:
+                        x = stage(positions, x, forward_batch)
+                    else:
+                        x, pre = stage(positions, x, forward_batch, pre)
         if _is_cuda:
             x = residual_batch.read_output(
                 x, forward_batch, hc_boundary.FinalRead(), None
@@ -1149,6 +1189,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
+        self.__dict__.pop("_draft_mhc_boundaries", None)
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set
