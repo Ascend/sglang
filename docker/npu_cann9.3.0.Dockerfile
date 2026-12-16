@@ -165,8 +165,6 @@ RUN ${PIP_INSTALL} \
     cannbot-dsl==0.8.0 \
     tilelang==0.1.15
 
-RUN ${PIP_INSTALL} cann-shmem==1.7.0 --index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple/
-
 ### Install PyTorch and PTA
 RUN set -eux; \
     ${PIP_INSTALL} torch==${PYTORCH_VERSION} \
@@ -191,6 +189,7 @@ RUN set -eux; \
 
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
 
+RUN ${PIP_INSTALL} cann-shmem==1.7.0 --index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple/
 ## Install triton-ascend
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
 
