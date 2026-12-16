@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import weakref
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
@@ -233,9 +234,14 @@ def prepare_mega_moe_arch22_weights(
 
 
 def _refresh_arch22_int4_operands(layer, prefix):
-    """Keep W4A8 scale/bias rows address-stable across graph refits."""
+    """Keep W4A8 scale/bias rows address-stable across graph refits and EPLB rebalances."""
+    cache_attr = f"_mega_moe_{prefix}_prepacked_sb"
+    if hasattr(layer, cache_attr):
+        delattr(layer, cache_attr)
+    mega_moe, _ = _mega_moe_ops()
+    scale_dtype = torch.int64 if _is_arch22_ascendc_active(mega_moe) else torch.uint64
     _, scales, biases = _make_arch22_expert_args(
-        layer, prefix, True, True, torch.uint64
+        layer, prefix, True, True, scale_dtype
     )
     field = f"_prebuilt_mega_moe_{prefix}_operands"
     previous = getattr(layer, field, None)
@@ -406,6 +412,116 @@ def _is_arch22_ascendc_active(mega_moe_fn) -> bool:
     return hasattr(torch.ops.npu, "sgl_mega_moe")
 
 
+def refresh_mega_moe_operands_after_eplb(model, layer_ids) -> None:
+    """Refresh graph-bound W4A8 MegaMoE scale/bias buffers in place after EPLB rebalance."""
+    layers = getattr(getattr(model, "model", None), "layers", None)
+    if layers is None:
+        return
+    for layer_id in layer_ids:
+        if not (0 <= layer_id < len(layers)):
+            continue
+        experts = getattr(getattr(layers[layer_id], "mlp", None), "experts", None)
+        if experts is None:
+            continue
+        for prefix in ("w13", "w2"):
+            if (
+                getattr(experts, f"_prebuilt_mega_moe_{prefix}_operands", None)
+                is not None
+            ):
+                _refresh_arch22_int4_operands(experts, prefix)
+
+
+def _prepare_npu_mega_moe_shared_operands(
+    shared_experts,
+    routed_scaling_factor: float,
+    fused_in_topk: bool,
+):
+    """Pre-pack W8A8 INT8 FRACTAL_NZ shared-expert weights/scales for SglMegaMoe (zero-copy weights)."""
+    try:
+        mega_moe_fn, _ = _mega_moe_ops()
+    except Exception:
+        return None
+    if not _is_arch22_ascendc_active(mega_moe_fn):
+        return None
+    gu = getattr(shared_experts, "gate_up_proj", None)
+    dn = getattr(shared_experts, "down_proj", None)
+    if gu is None or dn is None:
+        return None
+    w1 = getattr(gu, "weight", None)
+    w2 = getattr(dn, "weight", None)
+    s1 = getattr(gu, "weight_scale", None)
+    s2 = getattr(dn, "weight_scale", None)
+    if (
+        w1 is None
+        or w2 is None
+        or s1 is None
+        or s2 is None
+        or getattr(gu, "bias", None) is not None
+        or getattr(dn, "bias", None) is not None
+        or w1.dtype != torch.int8
+        or w2.dtype != torch.int8
+    ):
+        return None
+    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+
+    nz_fmt = int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
+    if (
+        torch.ops.npu.get_npu_format(w1) != nz_fmt
+        or torch.ops.npu.get_npu_format(w2) != nz_fmt
+    ):
+        return None
+
+    def _pack_int8_scale_i64(st: torch.Tensor) -> torch.Tensor:
+        t = st.flatten().float().contiguous().view(torch.int32).to(torch.int64)
+        return (t & 0xFFFFFFFF).view(torch.int64).contiguous()
+
+    ss1 = _pack_int8_scale_i64(s1)
+    ss2 = _pack_int8_scale_i64(s2)
+    routed_scale = 1.0 if fused_in_topk else float(routed_scaling_factor)
+    return ([w1], [w2], [ss1], [ss2], routed_scale)
+
+
+def should_fuse_npu_mega_moe_shared_experts(
+    moe_module, sbo_enabled_flag: bool
+) -> bool:
+    """Lazily prepare and check whether shared experts run fused inside SglMegaMoe for this step."""
+    if not getattr(moe_module, "_npu_mega_moe_shared_checked", False):
+        moe_module._npu_mega_moe_shared_checked = True
+        moe_module._npu_mega_moe_shared_ready = False
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        modes = getattr(moe_module.experts.dispatcher, "moe_ascend_ops_config", None)
+        if (
+            not is_npu_arch35()
+            and modes is not None
+            and (modes.decode == "fused_op" or modes.prefill == "fused_op")
+            and not getattr(moe_module.experts, "is_draft", False)
+            and moe_module.shared_experts is not None
+            and moe_module._shared_expert_tp1
+            and moe_module.num_fused_shared_experts == 0
+            and not sbo_enabled_flag
+        ):
+            ops = _prepare_npu_mega_moe_shared_operands(
+                moe_module.shared_experts,
+                moe_module.routed_scaling_factor,
+                moe_module.routed_scaling_factor_fused_in_topk,
+            )
+            if ops is not None:
+                moe_module.experts._npu_mega_moe_shared_operands = ops
+                moe_module._npu_mega_moe_shared_ready = True
+    if not getattr(moe_module, "_npu_mega_moe_shared_ready", False):
+        return False
+    from sglang.srt.layers.dp_attention import get_is_extend_in_batch
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_prefill_graph_scope,
+    )
+
+    modes = moe_module.experts.dispatcher.moe_ascend_ops_config
+    is_prefill_step = get_is_extend_in_batch() or is_in_prefill_graph_scope()
+    step_mode = modes.prefill if is_prefill_step else modes.decode
+    return step_mode == "fused_op"
+
+
 def _can_fast_prepare(
     x: torch.Tensor,
     state: _MegaMoEState,
@@ -474,25 +590,45 @@ def _dummy_ids(topk: int, device: torch.device) -> torch.Tensor:
     return ids
 
 
+_ACTIVE_MASK_LAST_KEY: Optional[tuple] = None
+_ACTIVE_MASK_LAST_VAL: Optional[torch.Tensor] = None
+_ACTIVE_MASK_LAST_HOLDER_REF: Any = None
+
+
 def _get_active_mask(rows: int, num_token_non_padded: torch.Tensor) -> torch.Tensor:
-    # Computed once per ForwardBatch: during full-graph capture the comparison
-    # reads the static count buffer, so replay refreshes the shared mask while
-    # every MegaMoE layer reuses the same tensor with zero per-layer mask ops.
-    forward_batch = get_forward().forward_batch
-    key = (rows, num_token_non_padded.data_ptr())
-    if forward_batch is not None:
-        cache = getattr(forward_batch, _MASK_CACHE_ATTR, None)
-        if cache is not None and key in cache:
-            return cache[key]
+    # Computed once per forward: during full-graph capture the comparison reads
+    # the static count buffer, so replay refreshes the shared mask while every
+    # MegaMoE layer reuses the same tensor with zero per-layer mask ops.
+    global _ACTIVE_MASK_LAST_KEY, _ACTIVE_MASK_LAST_VAL, _ACTIVE_MASK_LAST_HOLDER_REF
+    holder = get_forward().forward_batch
+    if holder is None and has_forward_context():
+        holder = get_forward_context()
+    key = (
+        id(holder) if holder is not None else 0,
+        rows,
+        num_token_non_padded.data_ptr(),
+        torch.npu.is_current_stream_capturing() if hasattr(torch, "npu") else False,
+    )
+    if (
+        holder is not None
+        and _ACTIVE_MASK_LAST_HOLDER_REF is not None
+        and _ACTIVE_MASK_LAST_HOLDER_REF() is holder
+        and _ACTIVE_MASK_LAST_KEY == key
+        and _ACTIVE_MASK_LAST_VAL is not None
+    ):
+        return _ACTIVE_MASK_LAST_VAL
     mask = (_row_indices(rows, num_token_non_padded.device) < num_token_non_padded).to(
         torch.int8
     )
-    if forward_batch is not None:
-        cache = getattr(forward_batch, _MASK_CACHE_ATTR, None)
-        if cache is None:
-            cache = {}
-            setattr(forward_batch, _MASK_CACHE_ATTR, cache)
-        cache[key] = mask
+    if holder is not None:
+        try:
+            _ACTIVE_MASK_LAST_HOLDER_REF = weakref.ref(holder)
+            _ACTIVE_MASK_LAST_KEY = key
+            _ACTIVE_MASK_LAST_VAL = mask
+        except TypeError:
+            _ACTIVE_MASK_LAST_HOLDER_REF = None
+            _ACTIVE_MASK_LAST_KEY = None
+            _ACTIVE_MASK_LAST_VAL = None
     return mask
 
 
@@ -554,6 +690,7 @@ try:
         in_x_stride,
         in_ids_stride,
         in_w_stride,
+        w_scale,
         BLOCK_H: _tl.constexpr,
         BLOCK_K: _tl.constexpr,
     ):
@@ -569,7 +706,7 @@ try:
                 in_id = _tl.load(in_ids_ptr + r * in_ids_stride + k, mask=kmask, other=0)
                 in_w = _tl.load(in_w_ptr + r * in_w_stride + k, mask=kmask, other=0.0)
                 _tl.store(out_ids_ptr + r * topk + k, in_id.to(_tl.int32), mask=kmask)
-                _tl.store(out_w_ptr + r * topk + k, in_w.to(_tl.float32), mask=kmask)
+                _tl.store(out_w_ptr + r * topk + k, in_w.to(_tl.float32) * w_scale, mask=kmask)
                 for c in range(0, H, BLOCK_H):
                     cols = c + h_offs
                     cmask = cols < H
@@ -597,6 +734,7 @@ def _pad_moe_inputs_triton(
     in_ids: torch.Tensor,
     in_weights: torch.Tensor,
     cap: int,
+    w_scale: float = 1.0,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     if (
         not _HAS_TRITON_PAD_ROUTING
@@ -634,6 +772,7 @@ def _pad_moe_inputs_triton(
         in_x_stride=x.stride(0),
         in_ids_stride=in_ids.stride(0),
         in_w_stride=in_weights.stride(0),
+        w_scale=w_scale,
         BLOCK_H=block_h,
         BLOCK_K=block_k,
     )
@@ -681,6 +820,7 @@ def _prepare_inputs_fast(
     num_experts: int,
     int4: bool,
     num_token_non_padded: Optional[torch.Tensor],
+    weights_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     rows = x.shape[0]
     topk = state.topk_ids.shape[1]
@@ -696,7 +836,11 @@ def _prepare_inputs_fast(
             fused_all = (x, ids, weights)
         else:
             fused_all = _pad_moe_inputs_triton(
-                x, state.topk_ids, state.topk_weights, state.buffer_capacity
+                x,
+                state.topk_ids,
+                state.topk_weights,
+                state.buffer_capacity,
+                w_scale=weights_scale,
             )
         if fused_all is not None:
             x, ids, weights = fused_all
@@ -715,10 +859,15 @@ def _prepare_inputs_fast(
                     (ids, _dummy_ids(topk, ids.device).expand(pad, topk)), dim=0
                 )
                 weights = F.pad(weights, (0, 0, 0, pad))
+            if weights_scale != 1.0:
+                weights = weights * weights_scale
         mask_rows = state.buffer_capacity
     else:
         ids = state.topk_ids.to(torch.int32).contiguous()
-        weights = state.topk_weights.float().contiguous()
+        weights = state.topk_weights.float()
+        if weights_scale != 1.0:
+            weights = weights * weights_scale
+        weights = weights.contiguous()
         mask_rows = rows
 
     if num_token_non_padded is not None:
@@ -813,6 +962,19 @@ def run_mega_moe(
             f"on {'arch35' if is_arch35 else 'arch22'}"
         )
 
+    shared_kwargs = {}
+    routed_scale = 1.0
+    if not is_arch35 and _is_arch22_ascendc_active(mega_moe):
+        shared_ops = getattr(layer, "_npu_mega_moe_shared_operands", None)
+        if shared_ops is not None:
+            sw1, sw2, ss1, ss2, routed_scale = shared_ops
+            shared_kwargs = {
+                "shared_l1_weights": sw1,
+                "shared_l2_weights": sw2,
+                "shared_l1_weights_sf": ss1,
+                "shared_l2_weights_sf": ss2,
+                "shared_expert_quant_out_dtype": torch.int8,
+            }
     num_token_non_padded = _resolve_num_token_non_padded()
     if _can_fast_prepare(
         x,
@@ -825,7 +987,12 @@ def run_mega_moe(
         num_token_non_padded,
     ):
         x, ids, weights, mask = _prepare_inputs_fast(
-            x, state, config.num_experts, int4, num_token_non_padded
+            x,
+            state,
+            config.num_experts,
+            int4,
+            num_token_non_padded,
+            weights_scale=routed_scale,
         )
     else:
         x, ids, weights, mask = _prepare_inputs(
@@ -835,6 +1002,8 @@ def run_mega_moe(
             state.buffer_capacity,
             is_arch35,
         )
+        if routed_scale != 1.0:
+            weights = weights * routed_scale
     output, _ = mega_moe(
         x=x,
         topk_ids=ids,
@@ -851,5 +1020,6 @@ def run_mega_moe(
         x_active_mask=mask,
         **_activation_args(config),
         **weight_types,
+        **shared_kwargs,
     )
     return output[:rows]
