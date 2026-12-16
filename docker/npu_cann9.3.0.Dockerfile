@@ -165,7 +165,7 @@ RUN ${PIP_INSTALL} \
     cannbot-dsl==0.8.0 \
     tilelang==0.1.15
 
-RUN ${PIP_INSTALL} cann-shmem==1.7.0 --index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
+RUN ${PIP_INSTALL} cann-shmem==1.7.0 --index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple/
 
 ### Install PyTorch and PTA
 RUN set -eux; \
