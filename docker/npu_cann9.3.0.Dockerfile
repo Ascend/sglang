@@ -54,7 +54,7 @@ ARG SGLANG_TAG=main
 
 ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post6
 
-ARG CANN_SHMEM_VERSION=1.9.0
+ARG CANN_SHMEM_VERSION=1.7.0
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
