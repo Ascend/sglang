@@ -44,6 +44,19 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+class _GraphWithPostReplay:
+    """Refresh host-dispatched metadata immediately after the device graph."""
+
+    def __init__(self, graph, callbacks):
+        self.graph = graph
+        self.callbacks = callbacks
+
+    def replay(self) -> None:
+        self.graph.replay()
+        for refresh in self.callbacks:
+            refresh()
+
+
 class MetadataGlueGraph:
     NUM_WARMUP = 2
 
@@ -122,9 +135,7 @@ class MetadataGlueGraph:
 
         is_npu = torch.device(self.device).type == "npu"
         if self._capture_stream is None:
-            self._capture_stream = (
-                torch.npu.Stream() if is_npu else torch.cuda.Stream()
-            )
+            self._capture_stream = torch.npu.Stream() if is_npu else torch.cuda.Stream()
         graph = torch.npu.NPUGraph() if is_npu else torch.cuda.CUDAGraph()
         try:
             # captured while serving: other threads may use the device meanwhile
@@ -155,6 +166,15 @@ class MetadataGlueGraph:
             return
 
         st["meta"] = [(b, b.forward_metadata) for b in self._leaves(attn_backend)]
+        if is_npu:
+            callbacks = [
+                hook
+                for backend, _ in st["meta"]
+                if (hook := getattr(backend, "post_glue_graph_replay", None))
+                is not None
+            ]
+            if callbacks:
+                graph = _GraphWithPostReplay(graph, callbacks)
         st["graph"] = graph
         # Capture records without executing; replay once to do this step's prep.
         graph.replay()

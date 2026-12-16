@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-import os
 import functools
 import logging
 import math
+import os
 from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
 import torch
-import triton
-import triton.language as tl
 import torch.nn.functional as F
 import torch_npu
+import triton
+import triton.language as tl
 from sgl_kernel_npu.operators import attention as npu_attention_ops
 from sgl_kernel_npu.operators import indexer as npu_indexer_ops
 from sgl_kernel_npu.operators import mem_cache as npu_cache_ops
@@ -48,8 +48,11 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_req_positions,
     ring_row_loc,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
-from sglang.srt.utils import cached_const_arange
+from sglang.srt.hardware_backend.npu.utils import (
+    is_dsv41_a3,
+    is_npu_arch22,
+    is_npu_arch35,
+)
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     LateLayerTail,
@@ -74,6 +77,7 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+from sglang.srt.utils import cached_const_arange
 
 _PAGE8_ENABLED = os.getenv("SGLANG_OPT_DSV41_A3_PAGE8_INDEXER", "0") == "1"
 
@@ -147,7 +151,6 @@ def _zero_dead_attn_rows_by_loc(
         BLOCK=block,
     )
     return True
-
 
 
 # Ascend 950 kv-quant KV layout: nope is quantized in groups of 64 and the RoPE half is
@@ -441,6 +444,8 @@ def _zero_invalid_attention(output, slots, page, tile=8192):
         output, slots, result, 32768, page, tile
     )
     return result
+
+
 def _build_cycle_state_block_table(req_pool_indices: torch.Tensor) -> torch.Tensor:
     """C2 takes one cycle-bank ID per request, not an explicit per-token table."""
     if req_pool_indices.ndim != 1:
@@ -1930,11 +1935,14 @@ class LowRatioCompressAscendBackendMixin:
         )
 
     def _dsv41_use_candidate_pages(self, forward_batch, rows):
-        if not (
-            self._dsv41_a3_paged_indexer
-            or self._dsv41_a3_paged_verify_indexer
-            or self._dsv41_a3_paged_extend_indexer
-        ) or not rows:
+        if (
+            not (
+                self._dsv41_a3_paged_indexer
+                or self._dsv41_a3_paged_verify_indexer
+                or self._dsv41_a3_paged_extend_indexer
+            )
+            or not rows
+        ):
             return False
         if getattr(self.forward_metadata, "dsv41_cp_kv_lens", None) is not None:
             return False
@@ -2033,7 +2041,9 @@ class LowRatioCompressAscendBackendMixin:
                             ),
                         )
                         fm.dsv41_a3_page8_plan = cached
-                    return score_eight(q_packed, k, w, cached[1], self._dsv4_index_topk).view(t, -1)
+                    return score_eight(
+                        q_packed, k, w, cached[1], self._dsv4_index_topk
+                    ).view(t, -1)
                 plan = fm.dsv41_a3_candidate_page_plan
                 if plan is None or plan.num_key_pages != k.shape[0]:
                     plan = build_a3_candidate_page_plan(
@@ -3302,6 +3312,7 @@ class DeepseekV4AscendAttnBackend(
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
+    _a3_dspark_glue = False
 
     def __init__(
         self,
@@ -3391,6 +3402,7 @@ class DeepseekV4AscendAttnBackend(
             getattr(model_runner, "is_draft_worker", False)
             and self._is_dspark_algorithm
         )
+        self._a3_dspark_glue = self._is_dspark_algorithm and is_dsv41_a3(hf)
         self._is_dsv41_a3_dspark_draft = (
             self._is_dspark_draft_worker
             and self._dsv4_is_v41_model
@@ -3694,16 +3706,12 @@ class DeepseekV4AscendAttnBackend(
                 context_lens = (seq_lens.to(torch.int32) - start).clamp(min=0)
 
         positions = torch.full((bs, width), -1, dtype=torch.int32, device=device)
-        window_col = cached_const_arange(
-            swa_window, dtype=torch.int32, device=device
-        )
+        window_col = cached_const_arange(swa_window, dtype=torch.int32, device=device)
         window_pos = start.unsqueeze(1) + window_col
         window_valid = window_col.unsqueeze(0) < context_lens.unsqueeze(1)
         positions[:, :swa_window] = torch.where(window_valid, window_pos, -1)
 
-        block_off = cached_const_arange(
-            block_size, dtype=torch.int32, device=device
-        )
+        block_off = cached_const_arange(block_size, dtype=torch.int32, device=device)
         block_row = cached_const_arange(bs, device=device).unsqueeze(1)
         positions[block_row, context_lens.unsqueeze(1) + block_off] = (
             seq_lens.unsqueeze(1) + block_off
@@ -4010,11 +4018,10 @@ class DeepseekV4AscendAttnBackend(
             )
 
     def glue_target_verify_metadata(self) -> str:
-        # NPU A5 DSV4.1 static verify: host-free replay prep allows
-        # MetadataGlueGraph capture instead of eager per-replay launch.
-        # Arch22 keeps AICPU kernel metadata eager so tiling tracks seq_lens.
+        # A5 captures the full prep. A3 runs the AICPU tiling after each
+        # replay so it uses the current sequence lengths.
         for bad, why in (
-            (not is_npu_arch35(), "not arch35 (A3 AICPU metadata)"),
+            (not (is_npu_arch35() or self._a3_dspark_glue), "not arch35 or A3 DSpark"),
             (self._is_dspark_draft_worker, "a draft runner"),
             (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
             (not self._is_dspark_algorithm, "not DSpark"),
@@ -4032,7 +4039,7 @@ class DeepseekV4AscendAttnBackend(
 
     def glue_draft_metadata(self) -> str:
         for bad, why in (
-            (not is_npu_arch35(), "not arch35 (A3 AICPU metadata)"),
+            (not (is_npu_arch35() or self._a3_dspark_glue), "not arch35 or A3 DSpark"),
             (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
             (not self._is_dspark_draft_worker, "not the DSpark draft runner"),
             (self.needs_cpu_seq_lens, "host sequence lengths"),
@@ -4498,7 +4505,7 @@ class DeepseekV4AscendAttnBackend(
             # Scheduler's max_seq_len_host hint (+1 page overlap-lag slack)
             # bounds the refresh width; page-multiple override never overshoots
             # the c4/c128 page-table buffers. No hint: captured buffer width.
-            hint = getattr(forward_batch, "max_seq_len_host", None)
+            hint = self._graph_seq_len_hint(forward_batch)
             full_width = (
                 int(self.graph_metadata["block_tables"].shape[1]) * self.page_size
             )
@@ -4952,8 +4959,42 @@ class DeepseekV4AscendAttnBackend(
             )
             self._copy_page_table_into_graph("swa_page_table", table)
 
+    @property
+    def supports_padded_glue(self) -> bool:
+        return not self._a3_dspark_glue
+
+    def _graph_seq_len_hint(self, forward_batch):
+        # A host bound recorded at capture would truncate later, longer replays.
+        if self._a3_dspark_glue and torch.npu.is_current_stream_capturing():
+            return None
+        return getattr(forward_batch, "max_seq_len_host", None)
+
+    @property
+    def post_glue_graph_replay(self):
+        return self._refresh_a3_kernel_metadata if self._a3_dspark_glue else None
+
+    def _refresh_a3_kernel_metadata(self) -> None:
+        fm = self.forward_metadata
+        bs = getattr(fm, "_a3_eager_kernel_meta_bs", None)
+        if bs is None:
+            return
+        mode = getattr(fm, "_a3_eager_kernel_meta_mode", None)
+        fb = SimpleNamespace(
+            batch_size=bs,
+            forward_mode=mode,
+            seq_lens=fm.actual_seq_lengths_kv,
+        )
+        ctx = SimpleNamespace(fm=fm, forward_batch=fb, bs=bs, graph_mode=mode)
+        self._refresh_graph_kernel_metadata(ctx)
+
     def _refresh_graph_kernel_metadata(self, ctx) -> None:
         fm = ctx.fm
+        if self._a3_dspark_glue and torch.npu.is_current_stream_capturing():
+            # A3 SparseFlashMlaMetadata is an AICPU op whose tiling freezes if
+            # captured into NPUGraph; run it eagerly right after glue replay.
+            fm._a3_eager_kernel_meta_bs = int(ctx.bs)
+            fm._a3_eager_kernel_meta_mode = ctx.graph_mode
+            return
         if self._dsv4_has_low_ratio:
             # V4.1: the ds41 metadata ops recompute and refresh the graph
             # buffers in place (kernel_metadata.get(key) refresh).
@@ -5039,9 +5080,7 @@ class DeepseekV4AscendAttnBackend(
             metadata.block_tables[:bs, : src.shape[1]].copy_(src)
             metadata.block_tables[:bs].mul_(keep)
             if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
-                swa = (
-                    self.full_to_swa_index_mapping[full_page_locs] // self.page_size
-                )
+                swa = self.full_to_swa_index_mapping[full_page_locs] // self.page_size
                 swa_width = metadata.block_tables_swa.shape[1]
                 swa_pages = torch.arange(
                     swa_width, device=metadata.block_tables_swa.device
@@ -5073,7 +5112,7 @@ class DeepseekV4AscendAttnBackend(
                 # Mirrorless: bound by the scheduler's max_seq_len_host hint
                 # (+1 page overlap-lag slack) when available, else the full
                 # captured width.
-                hint = getattr(forward_batch, "max_seq_len_host", None)
+                hint = self._graph_seq_len_hint(forward_batch)
                 max_len = (
                     hint + self.page_size
                     if hint

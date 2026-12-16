@@ -150,6 +150,34 @@ def _finalize_topk_npu(
         )
     routed_ids = topk_ids[:, :-num_shared] if num_shared else topk_ids
     capture_routed_experts_if_allowed(topk_config, layer_id, routed_ids)
+    recorder = get_global_expert_distribution_recorder()
+    info = expert_location_dispatch_info
+    if (
+        getattr(topk_config, "_dsv41_a3", False) is True
+        and num_shared == 0
+        and info is not None
+        and info.ep_dispatch_algorithm == "dynamic"
+    ):
+        from sglang.srt.hardware_backend.npu.moe.a3_moe_prep_fused import (
+            try_fused_dynamic_eplb_map_and_zero_weights,
+        )
+
+        count_buf = (
+            recorder.get_current_pass_count_buffer() if recorder.recording else None
+        )
+        if not recorder.recording or count_buf is not None:
+            fused = try_fused_dynamic_eplb_map_and_zero_weights(
+                routed_ids,
+                topk_weights,
+                info.partial_logical_to_all_physical_map,
+                info.partial_logical_to_all_physical_map_num_valid,
+                num_token_non_padded,
+                rank_invariant=info.rank_invariant,
+                count_buf=count_buf,
+            )
+            if fused is not None:
+                ids, weights = fused
+                return StandardTopKOutput(weights, ids, router_logits)
     routed_ids = topk_ids_logical_to_physical(routed_ids, expert_location_dispatch_info)
     topk_ids = (
         torch.cat([routed_ids, topk_ids[:, -num_shared:]], dim=-1)
@@ -159,7 +187,6 @@ def _finalize_topk_npu(
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
     _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
-    recorder = get_global_expert_distribution_recorder()
     if recorder.recording:
         recorder_ids = routed_ids
         if num_token_non_padded is not None:

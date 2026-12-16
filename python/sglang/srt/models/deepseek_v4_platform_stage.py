@@ -181,6 +181,7 @@ class NonCudaDecoderMixin:
                 next=local_boundary,
                 world_size=world_size,
                 precomputed=precomputed,
+                defer_npu_pre=getattr(self.self_attn, "_dsv41_a3", False),
             )
 
         def run_ffn_hc(state: mhc.HcState) -> mhc.HcState:
@@ -194,13 +195,25 @@ class NonCudaDecoderMixin:
             fuse_all_reduce_mhc = self._can_fuse_ffn_mhc and can_fuse_all_reduce(
                 x.shape[0], self.hc_cfg.hidden
             )
-            y = self._run_moe_ffn_dp_sync(
-                x,
-                forward_batch,
-                input_ids=input_ids,
-                input_ids_global=input_ids_global,
-                return_moe_output=fuse_all_reduce_mhc,
-            )
+            token = None
+            if getattr(self.self_attn, "_dsv41_a3", False) and callable(precomputed):
+                from sglang.srt.hardware_backend.npu.moe.mega_moe import a3_mhc_pre
+
+                token = a3_mhc_pre.set((self.mlp.experts, precomputed))
+            try:
+                y = self._run_moe_ffn_dp_sync(
+                    x,
+                    forward_batch,
+                    input_ids=input_ids,
+                    input_ids_global=input_ids_global,
+                    return_moe_output=fuse_all_reduce_mhc,
+                )
+            finally:
+                if token is not None:
+                    a3_mhc_pre.reset(token)
+            if token is not None:
+                # Idempotent fallback when this step did not use MegaMoE.
+                precomputed = precomputed()
             del x
             return mhc.run_moe_post(
                 self.ffn_hc,
@@ -604,6 +617,65 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
             torch.cuda.current_stream().wait_stream(stats_stream)
         hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
         return hidden_states, ffn_pre
+
+    def forward_with_mhc_state(
+        self,
+        positions: torch.Tensor,
+        attn_state: mhc.HcState,
+        forward_batch: ForwardBatch,
+        next_attention: Optional[mhc.HcNextBoundary],
+        *,
+        ffn_boundary: mhc.HcNextBoundary,
+    ) -> mhc.HcState:
+        assert self.attn_hc is not None and self.ffn_hc is not None
+        residual = attn_state.residual
+        stats_stream = None
+        if mhc.use_stats_stream(self.hc_cfg, forward_batch, residual):
+            stats_stream = self.hc_stats_stream
+        cur_stream = torch.npu.current_stream()
+
+        mhc.fork_stats_stream(stats_stream)
+        x = mhc.combine(self.attn_hc, attn_state)
+        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+            x = self.self_attn(positions, x, forward_batch)
+        attn_stats = mhc.mix_stats_from_state(
+            self.attn_hc, residual, attn_state, stats_stream
+        )
+        attn_state.release()
+        if stats_stream is not None:
+            cur_stream.wait_stream(stats_stream)
+        ffn_state = mhc.run_attn_post(
+            self.attn_hc,
+            x,
+            residual,
+            stats_stream=stats_stream,
+            next=ffn_boundary,
+            world_size=self.self_attn.attn_tp_size,
+            precomputed=attn_stats,
+        )
+
+        residual = ffn_state.residual
+        mhc.fork_stats_stream(stats_stream)
+        x = mhc.combine(self.ffn_hc, ffn_state)
+        x = self._run_ffn(x, forward_batch)
+        ffn_stats = mhc.mix_stats_from_state(
+            self.ffn_hc, residual, ffn_state, stats_stream
+        )
+        ffn_state.release()
+        if stats_stream is not None:
+            cur_stream.wait_stream(stats_stream)
+        if next_attention is not None:
+            return mhc.run_moe_post(
+                self.ffn_hc,
+                x,
+                residual,
+                stats_stream=stats_stream,
+                next=next_attention,
+                world_size=self.mlp.tp_size,
+                precomputed=ffn_stats,
+            )
+        pre, post, comb = ffn_stats
+        return mhc.HcState(self.hc_post(x, residual, post, comb), pre)
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
         shape = x.shape

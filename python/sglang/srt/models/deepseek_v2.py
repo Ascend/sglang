@@ -278,8 +278,10 @@ else:
 if _is_npu:
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch22 as _is_npu_arch22
 else:
+
     def _is_npu_arch22() -> bool:
         return False
+
 
 from sglang.kernels.ops.gemm.fused_a_gemm import (
     fused_a_gemm_weight_eligible,
@@ -1667,10 +1669,28 @@ class DeepseekV2MoE(nn.Module):
             sbo_enabled_flag and SboFlags.enable_combine_shared_two_stream_overlap()
         )
 
+        fuse_npu_mega_moe_shared = False
+        if (
+            _is_npu
+            and getattr(self.experts, "_dsv41_a3", False)
+            and get_moe_a2a_backend().is_ascend_ops()
+        ):
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                should_fuse_npu_mega_moe_shared_experts,
+            )
+
+            fuse_npu_mega_moe_shared = should_fuse_npu_mega_moe_shared_experts(
+                self, sbo_enabled_flag
+            )
+
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-            if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
+            if (
+                not sbo_enabled_flag
+                and self.num_fused_shared_experts == 0
+                and not fuse_npu_mega_moe_shared
+            ):
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
@@ -1850,6 +1870,9 @@ class DeepseekV2MoE(nn.Module):
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+
+        if fuse_npu_mega_moe_shared:
+            return final_hidden_states
 
         if (
             hidden_states.shape[0] > 0

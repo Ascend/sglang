@@ -1370,6 +1370,10 @@ class Envs:
     # the vendored arch22 ascendc op and standard NPU TopK contract are active.
     # Opt-in for A/B; unsupported configurations fall back to the full prep path.
     SGLANG_NPU_MEGA_MOE_FAST_PREP = EnvBool(False)
+    # Optional A3 DeepSeek-V4.1 fusions.
+    SGLANG_NPU_MEGA_MOE_FUSE_SHARED_EXPERT = EnvBool(False)
+    SGLANG_NPU_A3_FUSED_ENGRAM_GATE = EnvBool(False)
+    SGLANG_NPU_DSPARK_MEGA_MHC = EnvBool(False)
     # Opt in to paged C1 rescoring for arch22 verification and hot extends.
     SGLANG_NPU_DSV41_PAGED_INDEXER = EnvBool(False)
     # DSV4.1 A3 page8 and paged extend/verify indexer switches.

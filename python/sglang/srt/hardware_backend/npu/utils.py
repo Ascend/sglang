@@ -51,6 +51,15 @@ def is_npu_arch22() -> bool:
     return _is_npu_arch(2201)
 
 
+def is_dsv41_a3(config) -> bool:
+    """Only the V4.1 model on A3. Arch22 alone also includes A2."""
+    return (
+        getattr(config, "model_type", None) == "deepseek_v41"
+        and is_npu_arch22()
+        and is_ascend_910c()
+    )
+
+
 @functools.lru_cache(maxsize=1)
 def is_npu_arch35() -> bool:
     """Whether the runtime is on NPU architecture 35."""
