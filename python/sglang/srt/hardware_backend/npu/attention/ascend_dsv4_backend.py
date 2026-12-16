@@ -4014,7 +4014,7 @@ class DeepseekV4AscendAttnBackend(
         # MetadataGlueGraph capture instead of eager per-replay launch.
         # Arch22 keeps AICPU kernel metadata eager so tiling tracks seq_lens.
         for bad, why in (
-            (not is_npu_arch35(), "not arch35 (A3 AICPU metadata)"),
+            (not (is_npu_arch22() or is_npu_arch35()), "not arch22/arch35"),
             (self._is_dspark_draft_worker, "a draft runner"),
             (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
             (not self._is_dspark_algorithm, "not DSpark"),
@@ -4032,7 +4032,7 @@ class DeepseekV4AscendAttnBackend(
 
     def glue_draft_metadata(self) -> str:
         for bad, why in (
-            (not is_npu_arch35(), "not arch35 (A3 AICPU metadata)"),
+            (not (is_npu_arch22() or is_npu_arch35()), "not arch22/arch35"),
             (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
             (not self._is_dspark_draft_worker, "not the DSpark draft runner"),
             (self.needs_cpu_seq_lens, "host sequence lengths"),
@@ -4952,8 +4952,34 @@ class DeepseekV4AscendAttnBackend(
             )
             self._copy_page_table_into_graph("swa_page_table", table)
 
+    @property
+    def supports_padded_glue(self) -> bool:
+        return not is_npu_arch22()
+
+    def post_glue_graph_replay(self) -> None:
+        if not is_npu_arch22():
+            return
+        fm = self.forward_metadata
+        bs = getattr(fm, "_a3_eager_kernel_meta_bs", None)
+        if bs is None:
+            return
+        mode = getattr(fm, "_a3_eager_kernel_meta_mode", None)
+        fb = SimpleNamespace(
+            batch_size=bs,
+            forward_mode=mode,
+            seq_lens=fm.actual_seq_lengths_kv,
+        )
+        ctx = SimpleNamespace(fm=fm, forward_batch=fb, bs=bs, graph_mode=mode)
+        self._refresh_graph_kernel_metadata(ctx)
+
     def _refresh_graph_kernel_metadata(self, ctx) -> None:
         fm = ctx.fm
+        if is_npu_arch22() and torch.npu.is_current_stream_capturing():
+            # A3 SparseFlashMlaMetadata is an AICPU op whose tiling freezes if
+            # captured into NPUGraph; run it eagerly right after glue replay.
+            fm._a3_eager_kernel_meta_bs = int(ctx.bs)
+            fm._a3_eager_kernel_meta_mode = ctx.graph_mode
+            return
         if self._dsv4_has_low_ratio:
             # V4.1: the ds41 metadata ops recompute and refresh the graph
             # buffers in place (kernel_metadata.get(key) refresh).
@@ -5073,7 +5099,7 @@ class DeepseekV4AscendAttnBackend(
                 # Mirrorless: bound by the scheduler's max_seq_len_host hint
                 # (+1 page overlap-lag slack) when available, else the full
                 # captured width.
-                hint = getattr(forward_batch, "max_seq_len_host", None)
+                hint = None if torch.npu.is_current_stream_capturing() else getattr(forward_batch, "max_seq_len_host", None)
                 max_len = (
                     hint + self.page_size
                     if hint

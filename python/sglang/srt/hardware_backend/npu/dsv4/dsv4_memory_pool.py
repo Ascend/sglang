@@ -497,7 +497,7 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
             for buf in self.index_k_buffer[1:]:
                 self.index_k_dup_buffer.append(
                     torch.zeros(
-                        (buf.shape[0] * 4, 16, 1, buf.shape[-1]),
+                        (buf.shape[0] * 8, 16, 1, buf.shape[-1]),
                         dtype=buf.dtype,
                         device=buf.device,
                     )
