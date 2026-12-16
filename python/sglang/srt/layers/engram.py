@@ -88,7 +88,13 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_serving,
 )
-from sglang.srt.utils import cached_const_arange, is_cuda, is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import (
+    cached_const_arange,
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    is_npu,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1986,6 +1992,11 @@ class Engram(nn.Module):
         image_token_id: Optional[int] = None,
     ):
         super().__init__()
+        self._use_a3_fused_gate = False
+        if is_npu() and envs.SGLANG_NPU_A3_FUSED_ENGRAM_GATE.get():
+            from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3
+
+            self._use_a3_fused_gate = is_dsv41_a3(config)
         self.layer_hash_index = layout.layer_ids.index(layer_id)
         self.image_token_id = image_token_id
         self.eps = config.rms_norm_eps
@@ -2052,6 +2063,24 @@ class Engram(nn.Module):
             return x
         kv, _ = self.wkv(emb.flatten(-2))
         image_ids = input_ids if self.image_token_id is not None else None
+        if self._use_a3_fused_gate:
+            from sglang.srt.hardware_backend.npu.modules.a3_engram_gate_fused import (
+                try_fused_a3_engram_gate,
+            )
+
+            fused = try_fused_a3_engram_gate(
+                x,
+                kv,
+                self.q_weight,
+                self.k_weight,
+                self.eps,
+                self.clamp_value,
+                image_ids,
+                self.image_token_id,
+                gate_basis,
+            )
+            if fused is not None:
+                return fused
         return engram_gate(
             x,
             kv,
