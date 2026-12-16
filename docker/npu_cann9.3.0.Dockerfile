@@ -50,7 +50,7 @@ ARG TORCHAUDIO_VERSION="2.11.0"
 ARG TORCH_NPU_VERSION="2.13.0"
 ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
-ARG SGLANG_TAG=release/20261215
+ARG SGLANG_TAG=main
 
 ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post6
 
@@ -69,7 +69,17 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN pip config set global.index-url $PIP_INDEX_URL
 
-# Install development tools and utilities
+# Ubuntu 22.04 does not ship GCC 13 by default.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        gnupg \
+        software-properties-common; \
+    add-apt-repository -y ppa:ubuntu-toolchain-r/test; \
+    rm -rf /var/lib/apt/lists/*
+
+# Install development tools, utilities, and GCC/G++ 13.4.0.
 RUN apt-get update -y && apt upgrade -y && apt-get install -y \
     unzip \
     build-essential \
@@ -111,10 +121,32 @@ RUN apt-get update -y && apt upgrade -y && apt-get install -y \
     libcli11-dev \
     libibverbs-dev \
     git-lfs \
+    cpp-13=13.4.0-6ubuntu1~22~ppa2 \
+    gcc-13=13.4.0-6ubuntu1~22~ppa2 \
+    g++-13=13.4.0-6ubuntu1~22~ppa2 \
     && rm -rf /var/cache/apt/* \
     && rm -rf /var/lib/apt/lists/* \
     && update-ca-certificates \
-    && locale-gen en_US.UTF-8
+    && locale-gen en_US.UTF-8 \
+    && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 130 \
+    && update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 130 \
+    && update-alternatives --install /usr/bin/cpp cpp /usr/bin/cpp-13 130 \
+    && update-alternatives --set gcc /usr/bin/gcc-13 \
+    && update-alternatives --set g++ /usr/bin/g++-13 \
+    && update-alternatives --set cpp /usr/bin/cpp-13
+
+ENV CC=/usr/bin/gcc-13 \
+    CXX=/usr/bin/g++-13 \
+    HOST_CC=/usr/bin/gcc-13 \
+    HOST_CXX=/usr/bin/g++-13
+
+RUN set -eux; \
+    gcc --version | head -n 1; \
+    g++ --version | head -n 1; \
+    test "$(gcc-13 -dumpfullversion)" = "13.4.0"; \
+    test "$(g++-13 -dumpfullversion)" = "13.4.0"; \
+    test "$(gcc -dumpfullversion)" = "13.4.0"; \
+    test "$(g++ -dumpfullversion)" = "13.4.0"
 
 ENV LANG=en_US.UTF-8
 ENV LANGUAGE=en_US:en
@@ -131,9 +163,9 @@ RUN ${PIP_INSTALL} \
     pytest \
     msgpack \
     cannbot-dsl==0.8.0 \
-    sharemem==1.7.0 \
-    tilelang==0.1.15 \
-    gcc==13.4.0
+    tilelang==0.1.15
+
+RUN ${PIP_INSTALL} cann-shmem==1.7.0 --index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
 
 ### Install PyTorch and PTA
 RUN set -eux; \
@@ -162,10 +194,9 @@ RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3
 ## Install triton-ascend
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
 
-#Install SGLang
-RUN git clone https://github.com/Ascend/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
+# Install SGLang
+RUN git clone https://github.com/sgl-project/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
     cd /sgl-workspace/sglang/python && rm -rf pyproject.toml && mv pyproject_npu.toml pyproject.toml && \
-    export SETUPTOOLS_SCM_PRETEND_VERSION=0.5.21 && \
     ${PIP_INSTALL} -v -e .[all_npu]
 
 ENV ASCEND_HOME_PATH=/usr/local/Ascend/cann-${CANN_VERSION}
