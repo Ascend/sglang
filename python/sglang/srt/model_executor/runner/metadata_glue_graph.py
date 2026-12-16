@@ -85,11 +85,19 @@ class MetadataGlueGraph:
         for backend, metadata in self._states[key]["meta"]:
             backend.forward_metadata = metadata
 
+    @staticmethod
+    def _post_replay(meta) -> None:
+        for backend, _ in meta:
+            fn = getattr(backend, "post_glue_graph_replay", None)
+            if fn is not None:
+                fn()
+
     def replay(self, key) -> None:
         """Replay ``key``'s captured prep on the current stream (a staging side stream
         included); the caller reinstalls its metadata before the forward."""
         self.reinstall(key)
         self._states[key]["graph"].replay()
+        self._post_replay(self._states[key]["meta"])
         self.replays += 1
 
     def run(self, attn_backend, fb_view, key) -> None:
@@ -112,6 +120,7 @@ class MetadataGlueGraph:
             for backend, metadata in st["meta"]:
                 backend.forward_metadata = metadata
             st["graph"].replay()
+            self._post_replay(st["meta"])
             self.replays += 1
             return
 
@@ -158,3 +167,4 @@ class MetadataGlueGraph:
         st["graph"] = graph
         # Capture records without executing; replay once to do this step's prep.
         graph.replay()
+        self._post_replay(st["meta"])

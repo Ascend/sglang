@@ -150,17 +150,65 @@ def _finalize_topk_npu(
         )
     routed_ids = topk_ids[:, :-num_shared] if num_shared else topk_ids
     capture_routed_experts_if_allowed(topk_config, layer_id, routed_ids)
-    routed_ids = topk_ids_logical_to_physical(routed_ids, expert_location_dispatch_info)
-    topk_ids = (
-        torch.cat([routed_ids, topk_ids[:, -num_shared:]], dim=-1)
-        if num_shared
-        else routed_ids
-    )
-    # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
-    # expert zero can exceed per-expert capacity in fused dispatch backends.
-    _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder = get_global_expert_distribution_recorder()
-    if recorder.recording:
+    count_buf = (
+        recorder.get_current_pass_count_buffer() if recorder.recording else None
+    )
+    can_fuse_count = (not recorder.recording) or (count_buf is not None)
+    fused_eplb = None
+    fused_counted = False
+    if (
+        num_shared == 0
+        and can_fuse_count
+        and expert_location_dispatch_info is not None
+    ):
+        if (
+            expert_location_dispatch_info.ep_dispatch_algorithm == "static"
+            or expert_location_dispatch_info.rank_invariant
+        ):
+            from sglang.srt.hardware_backend.npu.moe.npu_moe_prep_fused import (
+                try_fused_static_eplb_map_and_zero_weights,
+            )
+
+            fused_eplb = try_fused_static_eplb_map_and_zero_weights(
+                routed_ids,
+                topk_weights,
+                expert_location_dispatch_info.partial_logical_to_rank_dispatch_physical_map,
+                num_token_non_padded,
+                count_buf=count_buf,
+            )
+        elif expert_location_dispatch_info.ep_dispatch_algorithm == "dynamic":
+            from sglang.srt.hardware_backend.npu.moe.npu_moe_prep_fused import (
+                try_fused_dynamic_eplb_map_and_zero_weights,
+            )
+            from sglang.srt.runtime_context import get_parallel
+
+            fused_eplb = try_fused_dynamic_eplb_map_and_zero_weights(
+                routed_ids,
+                topk_weights,
+                expert_location_dispatch_info.partial_logical_to_all_physical_map,
+                expert_location_dispatch_info.partial_logical_to_all_physical_map_num_valid,
+                num_token_non_padded,
+                rank_offset=get_parallel().moe_ep_rank,
+                count_buf=count_buf,
+            )
+    if fused_eplb is not None:
+        topk_ids, topk_weights = fused_eplb
+        routed_ids = topk_ids
+        fused_counted = count_buf is not None
+    else:
+        routed_ids = topk_ids_logical_to_physical(
+            routed_ids, expert_location_dispatch_info
+        )
+        topk_ids = (
+            torch.cat([routed_ids, topk_ids[:, -num_shared:]], dim=-1)
+            if num_shared
+            else routed_ids
+        )
+        # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
+        # expert zero can exceed per-expert capacity in fused dispatch backends.
+        _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
+    if recorder.recording and not fused_counted:
         recorder_ids = routed_ids
         if num_token_non_padded is not None:
             rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)

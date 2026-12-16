@@ -1100,6 +1100,8 @@ class MqaAttentionBase(nn.Module):
         )
         # Separate ModelSlim projections carry their own INT8 quantization
         # parameters, which the native weight/FP8-scale fusion cannot merge.
+        # Plain FLOAT (unquantized BF16) wq_a + wkv pairs can still be fused.
+        modelslim_float_wqkv = False
         if (
             fuse
             and quant_config is not None
@@ -1107,7 +1109,14 @@ class MqaAttentionBase(nn.Module):
             and add_prefix("wqkv_a.weight", prefix)
             not in quant_config.quant_description
         ):
-            fuse = False
+            desc = quant_config.quant_description
+            if (
+                desc.get(add_prefix("wq_a.weight", prefix)) == "FLOAT"
+                and desc.get(add_prefix("wkv.weight", prefix)) == "FLOAT"
+            ):
+                modelslim_float_wqkv = True
+            else:
+                fuse = False
         fp8: bool = (
             wo_a_fp8_gemm_enabled(quant_config) if wo_a_fp8 is None else wo_a_fp8
         )
@@ -1144,7 +1153,7 @@ class MqaAttentionBase(nn.Module):
                 self.hidden_size,
                 self.q_lora_rank + self.head_dim,
                 bias=False,
-                quant_config=quant_config,
+                quant_config=None if modelslim_float_wqkv else quant_config,
                 prefix=add_prefix("wqkv_a", prefix),
             )
         else:
@@ -2161,7 +2170,8 @@ class MQALayer(MqaAttentionBase):
             stream_q.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            if self.q_head_norm:
+                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -2526,42 +2536,94 @@ class MQALayer(MqaAttentionBase):
             elif not (unified and fuse_verify and not fuse_verify_fp8):
                 kv = None
         elif _is_npu:
-            q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
-            q = q.view(-1, self.n_local_heads, self.head_dim)
-            # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
-            # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm:
-                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-
-            if qkv_a is not None:
-                kv = qkv_a[..., self.q_lora_rank :]
-            else:
-                kv, _ = self.wkv(x)
-            kv = self.kv_norm(kv)
-
-            cos4, sin4 = self._get_npu_rope_position_cache(
-                forward_batch, positions, q.dtype, inverse=False
-            )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
-            kv_for_cache = kv
-            if use_cp:
-                kv_for_cache = cp_gather_full_sequence_states(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
+            q_for_wqb = None
+            if self.indexer is None:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_a3_fused_ops import (
+                    try_npu_q_norm_dynamic_quant,
                 )
-            attn_backend.store_cache(
-                layer_id=self.layer_id,
-                swa_k=kv_for_cache,
-                forward_batch=forward_batch,
+
+                q_for_wqb = try_npu_q_norm_dynamic_quant(
+                    q_lora, self.q_norm, self.wq_b
+                )
+            if q_for_wqb is None:
+                q_lora = self.q_norm(q_lora)
+                q_for_wqb = q_lora
+
+            use_kv_overlap = (
+                self.alt_streams is not None
+                and not use_cp
+                and qkv_a is not None
+                and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
             )
+            if use_kv_overlap:
+                cur_s = torch.npu.current_stream()
+                stream_kv = self.alt_streams[0]
+                cos4, sin4 = self._get_npu_rope_position_cache(
+                    forward_batch, positions, x.dtype, inverse=False
+                )
+                stream_kv.wait_stream(cur_s)
+                kv_slice = qkv_a[..., self.q_lora_rank :]
+                qkv_a.record_stream(stream_kv)
+                cos4.record_stream(stream_kv)
+                sin4.record_stream(stream_kv)
+                with torch.npu.stream(stream_kv):
+                    kv = self.kv_norm(kv_slice)
+                    Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                        kv.unsqueeze(1),
+                        None,
+                        cos4,
+                        sin4,
+                        qk_nope_dim=self.qk_nope_head_dim,
+                    )
+                    attn_backend.store_cache(
+                        layer_id=self.layer_id,
+                        swa_k=kv,
+                        forward_batch=forward_batch,
+                    )
+                q, _ = self.wq_b(q_for_wqb)
+                q = q.view(-1, self.n_local_heads, self.head_dim)
+                if self.q_head_norm:
+                    q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    None,
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+                cur_s.wait_stream(stream_kv)
+            else:
+                q, _ = self.wq_b(q_for_wqb)
+                q = q.view(-1, self.n_local_heads, self.head_dim)
+                if self.q_head_norm:
+                    q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+                if qkv_a is not None:
+                    kv = qkv_a[..., self.q_lora_rank :]
+                else:
+                    kv, _ = self.wkv(x)
+                kv = self.kv_norm(kv)
+                cos4, sin4 = self._get_npu_rope_position_cache(
+                    forward_batch, positions, q.dtype, inverse=False
+                )
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    kv.unsqueeze(1),
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+                kv_for_cache = kv
+                if use_cp:
+                    kv_for_cache = cp_gather_full_sequence_states(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                attn_backend.store_cache(
+                    layer_id=self.layer_id,
+                    swa_k=kv_for_cache,
+                    forward_batch=forward_batch,
+                )
             kv = None
             if q_out is not None:
                 q_out.copy_(q)
