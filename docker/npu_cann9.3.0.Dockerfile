@@ -54,6 +54,8 @@ ARG SGLANG_TAG=main
 
 ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post6
 
+ARG CANN_SHMEM_VERSION=1.9.0
+
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
 ARG TARGETARCH
@@ -189,7 +191,8 @@ RUN set -eux; \
 
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
 
-RUN ${PIP_INSTALL} cann-shmem==1.7.0 --index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple/
+RUN ${PIP_INSTALL} "cann-shmem==${CANN_SHMEM_VERSION}" --index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple/
+
 ## Install triton-ascend
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
 
@@ -198,11 +201,17 @@ RUN git clone https://github.com/sgl-project/sglang --branch ${SGLANG_TAG} /sgl-
     cd /sgl-workspace/sglang/python && rm -rf pyproject.toml && mv pyproject_npu.toml pyproject.toml && \
     ${PIP_INSTALL} -v -e .[all_npu]
 
-ENV ASCEND_HOME_PATH=/usr/local/Ascend/cann-${CANN_VERSION}
+# Preserve the base image's ASCEND_HOME_PATH, which is already architecture- and
+# CANN-version-specific, e.g. /usr/local/Ascend/cann-9.3.0-beta.2.
+ENV LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/lib64:${ASCEND_HOME_PATH}/lib:${ASCEND_HOME_PATH}/aarch64-linux/devlib/device:${ASCEND_HOME_PATH}/x86_64-linux/devlib/device:/usr/local/Ascend/driver/lib64:/usr/local/lib:${LD_LIBRARY_PATH}
 
-ENV LD_LIBRARY_PATH=/usr/local/Ascend/cann-${CANN_VERSION}/lib64:/usr/local/Ascend/cann-${CANN_VERSION}/lib:/usr/local/Ascend/cann-${CANN_VERSION}/x86_64-linux/devlib/device:/usr/local/Ascend/driver/lib64:/usr/local/lib:${LD_LIBRARY_PATH}
-
-RUN sed -Ei -e '/^[[:space:]]*"torch\.npu\.random\.manual_seed(_all)?",[[:space:]]*$/d' -e 's/^([[:space:]]*)"torch\.npu\.set_device",/\1"torch.npu.random.manual_seed_all",\n\1"torch.npu.random.manual_seed",\n\1"torch.npu.set_device",/' /usr/local/python3.12.15/lib/python3.12/site-packages/torch_npu/dynamo/trace_rule.py
+RUN set -eux; \
+    TRACE_RULE="$(python3 -c 'import importlib.util, pathlib; spec = importlib.util.find_spec("torch_npu"); print(pathlib.Path(spec.origin).resolve().parent / "dynamo" / "trace_rule.py")')"; \
+    test -f "$TRACE_RULE"; \
+    sed -Ei \
+      -e '/^[[:space:]]*"torch\.npu\.random\.manual_seed(_all)?",[[:space:]]*$/d' \
+      -e 's/^([[:space:]]*)"torch\.npu\.set_device",/\1"torch.npu.random.manual_seed_all",\n\1"torch.npu.random.manual_seed",\n\1"torch.npu.set_device",/' \
+      "$TRACE_RULE"
 
 RUN set -eux; \
     case "${TARGETARCH}" in \
@@ -220,7 +229,7 @@ RUN set -eux; \
             ;; \
     esac; \
     install -Dm755 \
-        "/usr/local/Ascend/cann-${CANN_VERSION}/${ASCEND_ARCH}-linux/lib64/libmmpa.so" \
+        "${ASCEND_HOME_PATH}/${ASCEND_ARCH}-linux/lib64/libmmpa.so" \
         "${LIBDIR}/libmmpa.so"; \
     ldconfig; \
     ldconfig -p | grep libmmpa.so
