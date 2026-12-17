@@ -354,9 +354,48 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     # Decode (MC2 low latency)
 
+    _a3_draft_rows: Optional[int] = None
+
+    def configure_a3_dspark_mc2(self) -> Optional[int]:
+        """Size the draft collective independently of target MegaMoE.
+
+        MC2 needs a common row count across EP, even when ranks replay
+        different graph buckets. Only shrink an explicit uniform verify
+        capacity if it covers the scheduler and every decode graph.
+        """
+        from sglang.srt.runtime_context import get_exec, get_spec
+
+        parallel = get_parallel()
+        width = get_spec().speculative_num_draft_tokens
+        requests = get_schedule().max_running_requests
+        sizes = get_exec().graph.cuda_graph_bs_decode
+        capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        if (
+            self.moe_ascend_ops_config.decode != "low_latency"
+            or not (parallel.tp_size == parallel.num_dp_ranks == self.ep_size)
+            or not width
+            or width < 2
+            or not requests
+            or not sizes
+            or capacity is None
+            or capacity <= 0
+            or capacity % width
+        ):
+            return None
+        max_bs = capacity // width
+        if requests != max_bs * self.ep_size or max(sizes) > max_bs:
+            return None
+        # DSpark proposes gamma tokens. The additional verify row belongs
+        # only to the target and is never passed to the draft FFN.
+        self._a3_draft_rows = max_bs * (width - 1)
+        return self._a3_draft_rows
+
     def _dispatch_low_latency(self, hidden_states, topk_weights, topk_ids):
         num_tokens = hidden_states.shape[0]
-        pad_bs = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        pad_bs = (
+            self._a3_draft_rows
+            or envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        )
         if pad_bs and num_tokens > pad_bs:
             raise ValueError(
                 f"ascend_ops decode got {num_tokens} tokens on this rank but "
@@ -468,6 +507,11 @@ class AscendOpsDispatcher(BaseDispatcher):
     ):
         """Copy a possibly shorter batch into reusable padded buffers."""
         key = (padded_bs, hidden_states.shape[1], topk_ids.shape[1])
+        if self._a3_draft_rows is not None:
+            # A replay does not update the Python 'filled' counter. Isolate
+            # each graph's live prefix and immutable zero tail. The full draft
+            # bucket bypasses this function entirely.
+            key += (num_tokens,)
         bufs = self._pad_buffers.get(key)
         if bufs is None:
             bufs = (

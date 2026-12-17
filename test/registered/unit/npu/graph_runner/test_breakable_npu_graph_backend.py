@@ -113,6 +113,76 @@ class TestBreakableNPUGraphBackend(CustomTestCase):
 
         self.assertIsInstance(backend, BreakableCudaGraphBackend)
 
+    def test_a3_fused_prefill_scope(self):
+        runner = _make_runner()
+        runner.max_num_tokens = 24
+        runner.buffer_registry = SimpleNamespace(has_slot=lambda name: True)
+        runner.enable_lora = runner.is_multimodal = False
+        model = runner.model_runner
+        model.is_draft_worker = False
+        model.spec_algorithm = SimpleNamespace(is_dspark=lambda: True)
+        model.model_config = SimpleNamespace(hf_text_config=object())
+        model.attn_backend = SimpleNamespace()
+        config = SimpleNamespace(
+            prefill="fused_op", decode="fused_op", fused_op_max_tokens_per_rank=24
+        )
+        parallel = SimpleNamespace(
+            nnodes=1, attn_dp_size=16, tp_size=16, moe_ep_size=16
+        )
+        with (
+            mock.patch.object(
+                mod.envs.SGLANG_OPT_DSV41_A3_FUSED_PREFILL_GRAPH,
+                "get",
+                return_value=True,
+            ) as enabled,
+            mock.patch.object(
+                mod.envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER,
+                "get",
+                return_value=True,
+            ) as idle,
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel", return_value=parallel
+            ),
+            mock.patch(
+                "sglang.srt.hardware_backend.npu.utils.is_dsv41_a3", return_value=True
+            ) as platform,
+        ):
+            self.assertTrue(mod._supports_fused_prefill(runner, config))
+            for obj, key, value in (
+                (config, "prefill", "alltoallv"),
+                (config, "decode", "low_latency"),
+                (config, "fused_op_max_tokens_per_rank", None),
+                (runner, "max_num_tokens", 25),
+                (runner, "enable_lora", True),
+                (runner, "is_multimodal", True),
+                (model, "is_draft_worker", True),
+                (model.spec_algorithm, "is_dspark", lambda: False),
+                (parallel, "nnodes", 2),
+                (parallel, "attn_dp_size", 8),
+                (runner.buffer_registry, "has_slot", lambda name: False),
+            ):
+                with self.subTest(key=key), mock.patch.object(obj, key, value):
+                    self.assertFalse(mod._supports_fused_prefill(runner, config))
+            for flag in (enabled, idle, platform):
+                flag.return_value = False
+                self.assertFalse(mod._supports_fused_prefill(runner, config))
+                flag.return_value = True
+            idle.return_value = False
+            model.attn_backend = SimpleNamespace(
+                _a3_dspark_glue=True,
+                _dsv4_has_low_ratio=True,
+                use_captured_forward_metadata_for_breakable_cuda_graph=False,
+                enable_decoder_swa_bounded_replay=False,
+                enable_encoder_swa_bounded_replay=False,
+            )
+            self.assertTrue(mod._supports_fused_prefill(runner, config))
+            for key, value in vars(model.attn_backend).items():
+                with (
+                    self.subTest(key=key),
+                    mock.patch.object(model.attn_backend, key, not value),
+                ):
+                    self.assertFalse(mod._supports_fused_prefill(runner, config))
+
 
 class TestDeviceGraphCls(CustomTestCase):
     def test_dispatch_follows_device(self):

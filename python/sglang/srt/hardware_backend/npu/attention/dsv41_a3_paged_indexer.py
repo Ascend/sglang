@@ -161,6 +161,7 @@ def score_a3_candidate_pages(
     topk: int,
     return_scores: bool = False,
     virtual_keys: torch.Tensor | None = None,
+    fused_unpack: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Score the compacted pages and map Top-K back to logical token IDs."""
     if virtual_keys is None:
@@ -196,6 +197,14 @@ def score_a3_candidate_pages(
                 return_value=0,
             )
             s = selected.squeeze(1).contiguous()
+            if fused_unpack:
+                from sglang.srt.hardware_backend.npu.dsv4.a3_verify_pages import (
+                    try_unpack_selected,
+                )
+
+                result = try_unpack_selected(s, plan.used_key_rows, plan.logical_blocks)
+                if result is not None:
+                    return result
             dst, tok, blk_idx = npu_paged_indexer_even_filter_prep(
                 s, plan.used_key_rows, topk
             )

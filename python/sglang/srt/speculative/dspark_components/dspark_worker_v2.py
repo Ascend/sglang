@@ -476,6 +476,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             and torch.device(self.device).type == "cuda"
             else None
         )
+        self._resolve_npu_verify_event = False
+        if (
+            _is_npu
+            and target_is_dsv41
+            and envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
+            and envs.SGLANG_OPT_DSV41_A3_METADATA_GRAPH.get()
+            and self._verify_planner.mode_value == "static"
+        ):
+            from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3
+
+            self._resolve_npu_verify_event = is_dsv41_a3(
+                self.target_worker.model_runner.model_config.hf_text_config
+            )
         static_mode = (
             self._verify_planner.mode_value == "static"
             and not get_parallel().attn_dp_enabled
@@ -1107,6 +1120,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
         )
+        # The target attention backend and its graphs are built after this worker.
+        if _is_npu and self._resolve_npu_verify_event:
+            runner = getattr(
+                self.target_worker.model_runner, "decode_cuda_graph_runner", None
+            )
+            if getattr(runner, "_early_verify_metadata", None) is not None:
+                self._verify_inputs_ready = torch.npu.Event()
+            self._resolve_npu_verify_event = False
         if self._verify_inputs_ready is not None:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
