@@ -182,6 +182,20 @@ class TargetVerifyExecutor:
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
+        self._a3_greedy_tail = False
+        if (
+            _is_npu
+            and self._target_is_dsv41
+            and envs.SGLANG_OPT_DSV41_A3_VERIFY_FUSION.get()
+            and envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get()
+            and simulate_acc_len <= 0
+            and simulated_correct_len is None
+        ):
+            from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3
+
+            self._a3_greedy_tail = is_dsv41_a3(
+                target_worker.model_runner.model_config.hf_text_config
+            ) and not tp_sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_GREEDY)
 
     def accept_and_finalize(
         self,
@@ -207,6 +221,25 @@ class TargetVerifyExecutor:
         """
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
+
+        if (
+            getattr(self, "_a3_greedy_tail", False)
+            and layout is None
+            and simulate_bonus_sampling_info is None
+            and (sampling_info is None or sampling_info.is_all_greedy)
+            and self.gamma + 1 == self.verify_num_draft_tokens
+            and verify_ids_2d.shape == (bs, self.verify_num_draft_tokens)
+            and draft_tokens.shape == (bs, self.gamma)
+            and envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get() <= bs
+            and (envs.SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS.get() or bs) >= bs
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.a3_verify_fusion import (
+                greedy_verify,
+            )
+
+            accepted = greedy_verify(verify_ids_2d, target_logits, prefix_lens)
+            if accepted is not None:
+                return accepted
 
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,

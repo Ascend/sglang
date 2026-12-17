@@ -377,6 +377,10 @@ class EngramHasher(nn.Module):
             config.engram_compressed_vocab_size,
         )
         result.image_token_id = image_token_id
+        if envs.SGLANG_OPT_DSV41_A3_VERIFY_FUSION.get() and is_npu():
+            from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3
+
+            result._a3_verify_hash = is_dsv41_a3(config)
         return result
 
     def new_hash_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -443,6 +447,21 @@ class EngramHasher(nn.Module):
                     f"{num_tokens} tokens for {bs} requests of {block}"
                 )
                 kmode = MODE_VERIFY
+                if getattr(self, "_a3_verify_hash", False):
+                    from sglang.srt.hardware_backend.npu.dsv4.a3_verify_fusion import (
+                        hash_verify,
+                    )
+
+                    hashes = hash_verify(
+                        self,
+                        input_ids,
+                        forward_batch.positions,
+                        req_slots,
+                        block,
+                        MM_PAD_SHIFT_VALUE,
+                    )
+                    if hashes is not None:
+                        return hashes
             else:
                 # Packed (compact) verify: a token belongs to the last run starting
                 # at or before it, so graph padding hashes with the row the layout
@@ -2041,12 +2060,15 @@ class Engram(nn.Module):
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
         gate_basis: torch.Tensor | None = None,
+        a3_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
+        if a3_rows is not None:
+            emb = a3_rows
+        elif (
             self.embed.staged_by_scheduler
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend_without_speculative()

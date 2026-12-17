@@ -4192,6 +4192,14 @@ class DeepseekV4Model(nn.Module):
                 self.engram_layout,
                 image_token_id=_engram_image_token_id(config),
             )
+            if (
+                _is_npu
+                and use_stream_pool
+                and envs.SGLANG_OPT_DSV41_A3_ENGRAM_PREFETCH.get()
+                and is_dsv41_a3(config)
+                and getattr(self.engram_hasher, "_a3_verify_hash", False)
+            ):
+                self._a3_engram_stream = device_module.Stream()
 
         if not _is_cuda:
             self.use_fused_mhc_post_pre = (
@@ -4326,8 +4334,25 @@ class DeepseekV4Model(nn.Module):
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
+        pending_rows = None
         if self.engram_hasher is not None:
-            if cp_extend:
+            prefetch = None
+            if (
+                _is_npu
+                and getattr(self, "_a3_engram_stream", None) is not None
+                and not cp_extend
+                and not is_in_breakable_cuda_graph()
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.a3_engram_prefetch import (
+                    start_prefetch,
+                    take_rows,
+                )
+
+                prefetch = start_prefetch(self, input_ids, forward_batch)
+            if prefetch is not None:
+                hash_ids, pending_rows = prefetch
+                del prefetch
+            elif cp_extend:
                 # N-gram hashing needs each token's predecessors, so hash the
                 # whole prompt before selecting this CP rank's interleaved rows.
                 total = int(forward_batch.attn_cp_metadata.total_seq_lens)
@@ -4535,7 +4560,12 @@ class DeepseekV4Model(nn.Module):
             if engram is not None:
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
-                hidden_states = engram(
+                run_engram = engram
+                if pending_rows is not None:
+                    run_engram = functools.partial(
+                        engram, a3_rows=take_rows(pending_rows, i)
+                    )
+                hidden_states = run_engram(
                     state.residual,
                     hash_ids[:, engram.layer_hash_index],
                     forward_batch,
@@ -4545,6 +4575,7 @@ class DeepseekV4Model(nn.Module):
                         getattr(self, "engram_gate_basis", None) if _is_npu else None
                     ),
                 )
+                del run_engram
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
