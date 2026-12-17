@@ -519,6 +519,9 @@ class Scheduler(
 ):
     """A scheduler that manages a tensor parallel GPU worker."""
 
+    _a3_admission_feedback = None
+    _a3_last_dispatch = 0.0
+
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
@@ -964,6 +967,10 @@ class Scheduler(
         writer.publish_counter = 0
         try:
             load = self.load_inquirer.get_loads()
+            if getattr(self, "_a3_admission_feedback", None) is not None:
+                load.dispatch_feedback = self._a3_admission_feedback(
+                    self, self._a3_last_dispatch
+                )
             writer.write(load)
             return load
         except Exception as e:
@@ -2972,6 +2979,27 @@ class Scheduler(
         )
 
     def init_load_inquirer(self) -> None:
+        if (
+            _is_npu
+            and envs.SGLANG_OPT_DSV41_A3_DP_FEEDBACK.get()
+            and envs.SGLANG_OPT_DSV41_A3_DP_INFLIGHT.get()
+            and self.load_snapshot_writer is not None
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and get_parallel().load_balance_method.lower() == "total_requests"
+            and get_parallel().attn_dp_enabled
+            and get_parallel().nnodes == 1
+            and get_parallel().pp_size == 1
+            and get_exec().moe.elastic_ep_backend is None
+        ):
+            from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3
+
+            if is_dsv41_a3(self.model_config.hf_text_config):
+                from sglang.srt.hardware_backend.npu.dsv4.a3_request_budget import (
+                    admission_feedback,
+                )
+
+                self._a3_admission_feedback = admission_feedback
+                logger.info("A3 DP reporting live admission counts after completion")
         self.total_prefill_uncached_tokens = 0
         self.total_prefill_busy_us = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
@@ -3449,6 +3477,11 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        if getattr(self, "_a3_admission_feedback", None) is not None:
+            self._a3_last_dispatch = max(
+                self._a3_last_dispatch,
+                getattr(recv_req.time_stats, "dpc_dispatch_time", 0.0),
+            )
         with ExitStack() as mm_cleanup:
             if isinstance(
                 recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)
@@ -4643,9 +4676,7 @@ class Scheduler(
             is_quiet = 1
         elif self.waiting_queue:
             has_wait = 1
-            num_alloc = self.get_num_allocatable_reqs(
-                0, running_batch=running_batch
-            )
+            num_alloc = self.get_num_allocatable_reqs(0, running_batch=running_batch)
             if len(self.waiting_queue) >= num_alloc:
                 is_full = 1
             head = self.waiting_queue[0]
@@ -6154,7 +6185,10 @@ class Scheduler(
         # never runs then, so a throttled idle rank's snapshot would lag its
         # queues by many group steps.
         force_publish = batch.forward_mode.is_extend() or batch.forward_mode.is_idle()
-        snapshot = self.publish_load_snapshot(force=force_publish)
+        # The opt-in local controller needs the live owners *after* this
+        # result retires its requests. The other publishers keep their timing.
+        feedback = getattr(self, "_a3_admission_feedback", None) is not None
+        snapshot = None if feedback else self.publish_load_snapshot(force=force_publish)
         # Router-facing gauge on the dedicated PUB socket, reusing the
         # snapshot above rather than walking the queues again.
         self.load_publisher.publish_load_stat(
@@ -6183,6 +6217,9 @@ class Scheduler(
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
         self._on_step_processed(batch, result)
+
+        if feedback:
+            self.publish_load_snapshot(force=force_publish)
 
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()

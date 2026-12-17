@@ -79,7 +79,7 @@ from sglang.srt.server_args import (
     PortArgs,
     ServerArgs,
 )
-from sglang.srt.utils import numa_utils
+from sglang.srt.utils import is_npu, numa_utils
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import maybe_reindex_device_id
 from sglang.srt.utils.log_utils import configure_logger
@@ -165,6 +165,9 @@ class DPBudget:
 class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
 
+    _a3_feedback_budget = None
+    _dispatch_time_stats = DPControllerReqTimeStats
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -233,7 +236,7 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
-        self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        self._init_request_budget(server_args, parallel)
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -280,6 +283,46 @@ class DataParallelController:
 
         if get_observability().enable_metrics:
             start_cpu_monitor_thread("data_parallel_controller")
+
+    def _init_request_budget(self, server_args, parallel):
+        self.dp_budget = DPBudget(parallel.num_dp_ranks)
+        if not (
+            envs.SGLANG_OPT_DSV41_A3_DP_INFLIGHT.get()
+            and is_npu()
+            and self.load_balance_method == LoadBalanceMethod.TOTAL_REQUESTS
+            and parallel.attn_dp_enabled
+            and parallel.nnodes == 1
+            and get_exec().moe.elastic_ep_backend is None
+        ):
+            return
+
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.hardware_backend.npu.utils import is_ascend_910c, is_dsv41_a3
+
+        if not is_ascend_910c() or not is_dsv41_a3(
+            model_config_of(server_args).hf_text_config
+        ):
+            return
+
+        from sglang.srt.hardware_backend.npu.dsv4.a3_request_budget import (
+            FeedbackRequestBudget,
+            InflightRequestBudget,
+            LocalDispatchTimeStats,
+        )
+
+        if (
+            envs.SGLANG_OPT_DSV41_A3_DP_FEEDBACK.get()
+            and parallel.pp_size == 1
+            and get_disagg().disaggregation_mode == "null"
+        ):
+            self.dp_budget = self._a3_feedback_budget = FeedbackRequestBudget(
+                parallel.num_dp_ranks
+            )
+            self._dispatch_time_stats = LocalDispatchTimeStats
+            logger.info("A3 DP using scheduler admission feedback")
+        else:
+            self.dp_budget = InflightRequestBudget(parallel.num_dp_ranks)
+            logger.info("A3 DP tracking in-flight requests for total_requests")
 
     def _send_to_worker(self, slot: int, obj) -> None:
         if slot not in self._draining_slots:
@@ -407,7 +450,9 @@ class DataParallelController:
         # using speculative counters, then refreshes from the real
         # scheduler load for the next batch.
         now = time.perf_counter()
-        if now - self._last_refresh_time < 0.02:
+        if now - self._last_refresh_time < (
+            0.002 if getattr(self, "_a3_feedback_budget", None) is not None else 0.02
+        ):
             return
         self._last_refresh_time = now
         self.dp_budget.update_budget(self.load_snapshot_reader.read_all())
@@ -421,11 +466,13 @@ class DataParallelController:
         ):
             self.refresh_load_budget()
 
-        time_stats = DPControllerReqTimeStats.new_from_obj(
+        time_stats = self._dispatch_time_stats.new_from_obj(
             unwrap_from_pickle(req.time_stats)
         )
 
         time_stats.set_dp_dispatch_time()
+        if getattr(self, "_a3_feedback_budget", None) is not None:
+            self._a3_feedback_budget.dispatch_stamp = time_stats.dpc_dispatch_time
         req.time_stats = wrap_as_pickle(time_stats)
         if is_health_check:
             self.dispatch_health_check(req)
