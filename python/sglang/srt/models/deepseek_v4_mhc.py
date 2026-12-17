@@ -1218,6 +1218,7 @@ def run_moe_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    defer_npu_pre: bool = False,
 ) -> HcState:
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
@@ -1290,5 +1291,11 @@ def run_moe_post(
             out += pieces.shared
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
     return _post_fusion(
-        hc, out, residual, coefficients, next, stats_stream=stats_stream
+        hc,
+        out,
+        residual,
+        coefficients,
+        next,
+        stats_stream=stats_stream,
+        defer_npu_pre=defer_npu_pre,
     )

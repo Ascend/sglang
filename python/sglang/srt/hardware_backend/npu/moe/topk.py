@@ -30,10 +30,23 @@ def fused_topk_npu(
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
     correction_bias = topk_config.correction_bias
+    draw = None
 
     # sqrtsoftplus (DSV4 noaux_tc): top-k over (scores + bias); weights from
     # un-biased scores. norm_type=2 fuses softplus/sqrt/topk/gather/norm/cast.
     if topk_config.scoring_func == "sqrtsoftplus":
+        stream = getattr(topk_config, "_a3_draw_stream", None)
+        if stream is not None and not routing_simulation_enabled():
+            from sglang.srt.hardware_backend.npu.moe.a3_gate_maps import draw_replicas
+
+            draw = draw_replicas(
+                stream, router_logits, topk_config, expert_location_dispatch_info
+            )
+        owner = getattr(topk_config, "_a3_mhc_owner", None)
+        if owner is not None:
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import launch_gate_mhc_pre
+
+            launch_gate_mhc_pre(owner)
         routed_scaling_factor = (
             topk_config.routed_scaling_factor
             if topk_config.apply_routed_scaling_factor_on_output
@@ -121,6 +134,7 @@ def fused_topk_npu(
         num_token_non_padded=num_token_non_padded,
         expert_location_dispatch_info=expert_location_dispatch_info,
         layer_id=layer_id,
+        draw=draw,
     )
 
 
@@ -133,6 +147,7 @@ def _finalize_topk_npu(
     num_token_non_padded,
     expert_location_dispatch_info,
     layer_id,
+    draw=None,
 ):
     num_shared = topk_config.num_shared_topk_slots
     if routing_simulation_enabled():
@@ -152,6 +167,12 @@ def _finalize_topk_npu(
     capture_routed_experts_if_allowed(topk_config, layer_id, routed_ids)
     recorder = get_global_expert_distribution_recorder()
     info = expert_location_dispatch_info
+    samples = None
+    if draw is not None:
+        samples, stream = draw
+        current = torch.npu.current_stream()
+        current.wait_stream(stream)
+        samples.record_stream(current)
     if (
         getattr(topk_config, "_dsv41_a3", False) is True
         and num_shared == 0
@@ -166,6 +187,13 @@ def _finalize_topk_npu(
             recorder.get_current_pass_count_buffer() if recorder.recording else None
         )
         if not recorder.recording or count_buf is not None:
+            from sglang.srt.environ import envs
+
+            packed_maps = None
+            if envs.SGLANG_OPT_DSV41_A3_PACKED_GATE.get():
+                from sglang.srt.hardware_backend.npu.moe.a3_gate_maps import layer_maps
+
+                packed_maps = layer_maps(info, layer_id)
             fused = try_fused_dynamic_eplb_map_and_zero_weights(
                 routed_ids,
                 topk_weights,
@@ -174,11 +202,20 @@ def _finalize_topk_npu(
                 num_token_non_padded,
                 rank_invariant=info.rank_invariant,
                 count_buf=count_buf,
+                packed_maps=packed_maps,
+                samples=samples,
             )
             if fused is not None:
                 ids, weights = fused
                 return StandardTopKOutput(weights, ids, router_logits)
-    routed_ids = topk_ids_logical_to_physical(routed_ids, expert_location_dispatch_info)
+    if samples is None:
+        routed_ids = topk_ids_logical_to_physical(
+            routed_ids, expert_location_dispatch_info
+        )
+    else:
+        from sglang.srt.hardware_backend.npu.moe.a3_gate_maps import map_draw
+
+        routed_ids = map_draw(routed_ids, info, samples)
     topk_ids = (
         torch.cat([routed_ids, topk_ids[:, -num_shared:]], dim=-1)
         if num_shared
