@@ -2,6 +2,56 @@
   "manifests": [
     {
       "schema_version": 1,
+      "image": "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B069.post5",
+      "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
+      "generated_at": "2026-12-17T11:50:42.075356+00:00",
+      "build_args": {
+        "CANN_VERSION": "9.2.0",
+        "DEVICE_TYPE": "a3",
+        "OS": "ubuntu22.04",
+        "PYTHON_VERSION": "py3.12",
+        "SGLANG_TAG": "release/20261215",
+        "PYTORCH_VERSION": "2.13.0",
+        "TORCHVISION_VERSION": "0.28.0",
+        "TORCHAUDIO_VERSION": "2.11.0",
+        "TORCH_NPU_VERSION": "2.13.0",
+        "TORCH_NPU_INDEX_URL": "https://ascend.devcloud.huaweicloud.com/pypi/simple/",
+        "SGLANG_KERNEL_NPU_TAG": "2026.12.0.post6",
+        "PIP_INDEX_URL": "https://pypi.org/simple/",
+        "PIP_INSTALL": "python3 -m pip install --no-cache-dir"
+      },
+      "git_clones": [
+        {
+          "remote": "https://github.com/Ascend/sglang",
+          "branch": "release/20261215",
+          "dir": "/sgl-workspace/sglang"
+        }
+      ],
+      "declared_pip_pins": [
+        "torch==2.13.0",
+        "torch-npu==2.13.0",
+        "triton-ascend==3.6.0.post3"
+      ],
+      "sglang": {
+        "dir": "/sgl-workspace/sglang",
+        "remote": "https://github.com/Ascend/sglang",
+        "branch": "release/20261215",
+        "commit": "1633629bb62eef364074aee22327bdd0563d9b0b",
+        "describe": "1633629bb6",
+        "commit_date": "2026-12-17T14:03:35+08:00"
+      },
+      "os": {
+        "distro": "Ubuntu 22.04.5 LTS",
+        "kernel": "6.8.0-1073-azure",
+        "arch": "aarch64"
+      },
+      "cann": {
+        "toolkit": "latest set_env.sh",
+        "version_files": ""
+      }
+    },
+    {
+      "schema_version": 1,
       "image": "quay.io/ascend/sglang:cann9.2.0-950-B069.post5",
       "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
       "generated_at": "2026-12-17T11:39:01.335398+00:00",
