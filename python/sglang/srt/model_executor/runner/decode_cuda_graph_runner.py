@@ -1999,9 +1999,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and not self.model_runner.is_draft_worker
             and self.model_runner.spec_algorithm.is_dspark()
             and not self.ragged_verify_mode
-            and torch.device(self.model_runner.device).type == "cuda"
-            and not get_parallel().attn_dp_enabled
-            and not self.require_gathered_buffer
+            and (
+                (
+                    torch.device(self.model_runner.device).type == "cuda"
+                    and not get_parallel().attn_dp_enabled
+                    and not self.require_gathered_buffer
+                )
+                or (
+                    # On A3 all four staged input slots are per DP rank. Never
+                    # stage the eager post-replay tiling callback on a side stream.
+                    torch.device(self.model_runner.device).type == "npu"
+                    and self._uses_a3_verify_metadata()
+                    and self.attn_backend.glue_target_verify_metadata() == ""
+                )
+            )
             and not self.enable_two_batch_overlap
         )
 
@@ -2027,8 +2038,25 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return contextlib.nullcontext()
         return _attention_variant_during_prep(attention_variant)
 
+    def _uses_a3_verify_metadata(self) -> bool:
+        backend = getattr(self, "attn_backend", None)
+        return getattr(backend, "_a3_graph_metadata", False) is True
+
     def _early_variant_for(self, max_seq_len: Optional[int]) -> Optional[str]:
         variants = self.attention_graph_variants
+        if self._uses_a3_verify_metadata():
+            from sglang.srt.layers.attention.graph_variants import (
+                A3_PAGED_INDEXER_VARIANT,
+                A3_SPARSE_INDEXER_VARIANT,
+                A3PagedIndexerGraphVariants,
+            )
+
+            if isinstance(variants, A3PagedIndexerGraphVariants):
+                return (
+                    A3_PAGED_INDEXER_VARIANT
+                    if max_seq_len is None or max_seq_len > variants.min_seq
+                    else A3_SPARSE_INDEXER_VARIANT
+                )
         if not isinstance(variants, Dsv41CandidateGraphVariants):
             return None
         return variants.select_for_max_seq_len(max_seq_len)
@@ -2054,7 +2082,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         key = self._glue_key(bs, str(ForwardMode.TARGET_VERIFY), variant)
         if (
             bs not in self.capture_bs
-            or variant not in DSV41_EARLY_VERIFY_VARIANTS
+            or (
+                variant not in DSV41_EARLY_VERIFY_VARIANTS
+                and not self._uses_a3_verify_metadata()
+            )
             or positions.shape[0] != num_tokens
             or out_cache_loc is None
             or out_cache_loc.shape[0] != num_tokens

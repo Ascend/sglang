@@ -625,6 +625,19 @@ class DSparkV4StageMixin:
         self.stage_id = stage_id
         self.dim = config.hidden_size
 
+        if _is_npu and envs.SGLANG_OPT_DSV41_A3_DSPARK_MC2.get():
+            from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3
+
+            if is_dsv41_a3(config):
+                from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
+                    AscendOpsDispatcher,
+                )
+
+                experts = getattr(self.mlp, "experts", None)
+                dispatcher = getattr(experts, "dispatcher", None)
+                if isinstance(dispatcher, AscendOpsDispatcher):
+                    dispatcher.configure_a3_dspark_mc2()
+
         if stage_id == 0:
             if num_target_layers <= 0:
                 raise ValueError(

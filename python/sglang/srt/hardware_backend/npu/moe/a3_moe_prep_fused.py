@@ -92,6 +92,46 @@ try:
             )
             tl.atomic_add(count_buf_ptr + mapped_id, 1, mask=cnt_mask)
 
+    @triton.jit
+    def _packed_dynamic_gate_kernel(
+        ids,
+        weights,
+        headers,
+        packed,
+        valid_ptr,
+        counts,
+        out_ids,
+        out_weights,
+        samples,
+        n,
+        PHYSICAL: tl.constexpr,
+        BLOCK: tl.constexpr,
+        PADDED: tl.constexpr,
+        RECORD: tl.constexpr,
+    ):
+        # Two vector gathers in UB instead of per-element reads from GM.
+        off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        i = tl.arange(0, 512)
+        header = tl.load(headers + i, mask=i < 384, other=1)
+        physical = tl.load(packed + i, mask=i < PHYSICAL, other=0)
+        raw = tl.load(ids + off, mask=off < n, other=0)
+        vals = tl.load(weights + off, mask=off < n, other=0.0)
+        draw = tl.load(samples + off, mask=off < n, other=0)
+        live = off < n
+        if PADDED:
+            live = live & (off < tl.load(valid_ptr) * 6)
+        raw = tl.where(raw < 0, raw + 384, raw)
+        entry = tl.gather(header, raw, axis=0)
+        slot = draw % (entry & 65535)
+        mapped = tl.gather(physical, (entry >> 16) + slot, axis=0)
+        tl.store(out_ids + off, mapped, mask=off < n)
+        tl.store(out_weights + off, tl.where(live, vals, 0.0), mask=off < n)
+        if RECORD:
+            # Reduce duplicate expert IDs locally, then add one contiguous vector.
+            match = (mapped[:, None] == i[None, :]) & live[:, None]
+            total = tl.sum(match.to(tl.int32), axis=0)
+            tl.atomic_add(counts + i, total, mask=i < PHYSICAL)
+
     _HAS_TRITON = True
 except Exception:
     _HAS_TRITON = False
@@ -116,6 +156,8 @@ def try_fused_dynamic_eplb_map_and_zero_weights(
     *,
     rank_invariant: bool,
     count_buf: Optional[torch.Tensor] = None,
+    packed_maps: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    samples: Optional[torch.Tensor] = None,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """Match the reference dynamic dispatch, including its RNG consumption."""
     if (
@@ -157,16 +199,55 @@ def try_fused_dynamic_eplb_map_and_zero_weights(
     ):
         return None
     # Use the same shape, generator and range as expert_location_dispatch.
-    samples = (
-        None
-        if rank_invariant
-        else torch.randint(
+    if samples is not None:
+        if (
+            rank_invariant
+            or samples.dtype != torch.int32
+            or samples.device != topk_ids.device
+            or samples.shape != (rows * topk,)
+            or not samples.is_contiguous()
+        ):
+            return None
+    elif not rank_invariant:
+        samples = torch.randint(
             0, 65536, (rows * topk,), dtype=torch.int32, device=topk_ids.device
         )
-    )
     has_cnt = count_buf is not None
     out_ids = torch.empty((rows, topk), dtype=torch.int32, device=topk_ids.device)
     out_w = torch.empty((rows, topk), dtype=torch.float32, device=topk_weights.device)
+    if (
+        packed_maps is not None
+        and not rank_invariant
+        and topk == 6
+        and all_physical_map.shape[0] == 384
+        and 384 <= all_physical_map.shape[1] <= 512
+        and rows <= 256
+        and all(
+            t.dtype == torch.int32 and t.device == topk_ids.device and t.is_contiguous()
+            for t in packed_maps
+        )
+        and packed_maps[0].shape == (384,)
+        and packed_maps[1].shape == (all_physical_map.shape[1],)
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+        and (not has_cnt or count_buf.numel() == all_physical_map.shape[1])
+    ):
+        _packed_dynamic_gate_kernel[(triton.cdiv(rows * topk, 32),)](
+            topk_ids,
+            topk_weights,
+            *packed_maps,
+            num_token_non_padded if num_token_non_padded is not None else out_ids,
+            count_buf if has_cnt else out_ids,
+            out_ids,
+            out_w,
+            samples,
+            rows * topk,
+            PHYSICAL=all_physical_map.shape[1],
+            BLOCK=32,
+            PADDED=num_token_non_padded is not None,
+            RECORD=has_cnt,
+        )
+        return out_ids, out_w
     block_r = 8 if has_cnt else 32
     block_k = triton.next_power_of_2(topk)
     grid = (triton.cdiv(rows, block_r),)

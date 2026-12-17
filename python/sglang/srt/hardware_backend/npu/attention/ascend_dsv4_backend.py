@@ -2045,6 +2045,23 @@ class LowRatioCompressAscendBackendMixin:
                         q_packed, k, w, cached[1], self._dsv4_index_topk
                     ).view(t, -1)
                 plan = fm.dsv41_a3_candidate_page_plan
+                if (
+                    getattr(self, "_a3_fast_verify", False)
+                    and forward_batch.forward_mode.is_target_verify()
+                    and (plan is None or plan.num_key_pages != k.shape[0])
+                ):
+                    from sglang.srt.hardware_backend.npu.dsv4.a3_verify_pages import (
+                        try_compact_pages,
+                    )
+
+                    plan = try_compact_pages(
+                        candidate_indices,
+                        kwargs["cu_seqlens_q"],
+                        kwargs["seqused_k"],
+                        kwargs["block_table"],
+                        k.shape[0],
+                    )
+                    fm.dsv41_a3_candidate_page_plan = plan
                 if plan is None or plan.num_key_pages != k.shape[0]:
                     plan = build_a3_candidate_page_plan(
                         candidate_indices,
@@ -2088,6 +2105,10 @@ class LowRatioCompressAscendBackendMixin:
                         plan,
                         self._dsv4_index_topk,
                         virtual_keys=k_dup,
+                        fused_unpack=(
+                            getattr(self, "_a3_fast_verify", False)
+                            and forward_batch.forward_mode.is_target_verify()
+                        ),
                     )
             indices, _ = ops.sparse_indexer(
                 q_packed,
@@ -3403,6 +3424,12 @@ class DeepseekV4AscendAttnBackend(
             and self._is_dspark_algorithm
         )
         self._a3_dspark_glue = self._is_dspark_algorithm and is_dsv41_a3(hf)
+        self._a3_fast_verify = (
+            self._a3_dspark_glue and envs.SGLANG_OPT_DSV41_A3_VERIFY_PAGES.get()
+        )
+        self._a3_graph_metadata = (
+            self._a3_dspark_glue and envs.SGLANG_OPT_DSV41_A3_METADATA_GRAPH.get()
+        )
         self._is_dsv41_a3_dspark_draft = (
             self._is_dspark_draft_worker
             and self._dsv4_is_v41_model
@@ -3704,6 +3731,19 @@ class DeepseekV4AscendAttnBackend(
                 # A stale PD mark can exceed the committed length; keep the
                 # block addressable instead of indexing with a negative length.
                 context_lens = (seq_lens.to(torch.int32) - start).clamp(min=0)
+
+        if (
+            getattr(self, "_a3_fast_verify", False)
+            and seq_lens.device.type == "npu"
+            and bs > 0
+            and block_size > 0
+            and width <= 512
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.a3_verify_pages import (
+                draft_window,
+            )
+
+            return draft_window(seq_lens, context_lens, block_size, width)
 
         positions = torch.full((bs, width), -1, dtype=torch.int32, device=device)
         window_col = cached_const_arange(swa_window, dtype=torch.int32, device=device)
@@ -4017,9 +4057,14 @@ class DeepseekV4AscendAttnBackend(
                 device=device,
             )
 
+    def enable_early_verify_metadata(self) -> None:
+        # Only the graph-safe A3 path can run without a host tiling callback.
+        if getattr(self, "_a3_graph_metadata", False):
+            self.builds_verify_metadata_early = True
+
     def glue_target_verify_metadata(self) -> str:
-        # A5 captures the full prep. A3 runs the AICPU tiling after each
-        # replay so it uses the current sequence lengths.
+        # A3 keeps the eager AICPU tiling callback unless the runtime
+        # supports replay with live sequence lengths and is explicitly opted in.
         for bad, why in (
             (not (is_npu_arch35() or self._a3_dspark_glue), "not arch35 or A3 DSpark"),
             (self._is_dspark_draft_worker, "a draft runner"),
@@ -4971,6 +5016,8 @@ class DeepseekV4AscendAttnBackend(
 
     @property
     def post_glue_graph_replay(self):
+        if getattr(self, "_a3_graph_metadata", False):
+            return None
         return self._refresh_a3_kernel_metadata if self._a3_dspark_glue else None
 
     def _refresh_a3_kernel_metadata(self) -> None:
@@ -4989,9 +5036,13 @@ class DeepseekV4AscendAttnBackend(
 
     def _refresh_graph_kernel_metadata(self, ctx) -> None:
         fm = ctx.fm
-        if self._a3_dspark_glue and torch.npu.is_current_stream_capturing():
-            # A3 SparseFlashMlaMetadata is an AICPU op whose tiling freezes if
-            # captured into NPUGraph; run it eagerly right after glue replay.
+        if (
+            self._a3_dspark_glue
+            and not getattr(self, "_a3_graph_metadata", False)
+            and torch.npu.is_current_stream_capturing()
+        ):
+            # Keep eager tiling on runtimes that freeze the AICPU output during
+            # capture. Graph replay is opt-in on validated A3 runtimes.
             fm._a3_eager_kernel_meta_bs = int(ctx.bs)
             fm._a3_eager_kernel_meta_mode = ctx.graph_mode
             return
@@ -5080,7 +5131,20 @@ class DeepseekV4AscendAttnBackend(
             metadata.block_tables[:bs, : src.shape[1]].copy_(src)
             metadata.block_tables[:bs].mul_(keep)
             if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
-                swa = self.full_to_swa_index_mapping[full_page_locs] // self.page_size
+                if getattr(self, "_a3_fast_verify", False):
+                    # Preserve negative (sentinel) indices used in masked columns.
+                    mapping = self.full_to_swa_index_mapping
+                    locs = torch.where(
+                        full_page_locs < 0,
+                        full_page_locs + mapping.shape[0],
+                        full_page_locs,
+                    )
+                    swa = mapping.index_select(0, locs.flatten().long()).view_as(locs)
+                    swa = swa // self.page_size
+                else:
+                    swa = (
+                        self.full_to_swa_index_mapping[full_page_locs] // self.page_size
+                    )
                 swa_width = metadata.block_tables_swa.shape[1]
                 swa_pages = torch.arange(
                     swa_width, device=metadata.block_tables_swa.device

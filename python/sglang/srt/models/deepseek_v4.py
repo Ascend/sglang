@@ -2343,6 +2343,7 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
+        a3_attn_pre: Optional[Callable] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
         if self.fuse_wqa_wkv:
@@ -2553,6 +2554,11 @@ class MQALayer(MqaAttentionBase):
             )
             if use_fused_q_dq:
                 q_in = q_lora
+                if a3_attn_pre is not None:
+                    # Issue the strided Q slice before mHC takes the vector
+                    # cores. Keep the same CANN quantizer and W8A8 projection.
+                    q_in = q_lora.contiguous()
+                    a3_attn_pre()
                 zbuf = getattr(self, "_q_norm_zeros_buf", None)
                 if zbuf is None:
                     zbuf = torch.zeros(
@@ -2815,6 +2821,7 @@ class MQALayer(MqaAttentionBase):
         forward_batch: ForwardBatch,
         x_quant: Optional[torch.Tensor] = None,
         defer_all_reduce: bool = False,
+        a3_attn_pre: Optional[Callable] = None,
     ) -> Union[torch.Tensor, mhc.AttnOutput]:
         if not get_attn_tp_context().input_scattered and x.shape[0] == 0:
             return x
@@ -3028,6 +3035,7 @@ class MQALayer(MqaAttentionBase):
                 q_rope_out=q_rope,
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
+                a3_attn_pre=a3_attn_pre,
             )
 
         if unified_fp8_prefill and is_cp_active(forward_batch):
@@ -3423,9 +3431,28 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         if _is_npu and is_dsv41_a3(config) and not is_nextn:
             # Bind the scope to this layer, never to the process or the current request.
             self.mlp.experts._dsv41_a3 = True
+            if (
+                envs.SGLANG_OPT_DSV41_A3_MHC_Q_OVERLAP.get()
+                and self.self_attn.fuse_wqa_wkv
+                and self.self_attn.indexer is None
+            ):
+                self.self_attn._a3_mhc_q_overlap = True
             topk_config = getattr(self.mlp.topk, "topk_config", None)
             if topk_config is not None:
                 topk_config._dsv41_a3 = True
+                if (
+                    alt_streams
+                    and envs.SGLANG_OPT_DSV41_A3_GATE_DRAW_OVERLAP.get()
+                    and envs.SGLANG_OPT_DSV41_A3_PACKED_GATE.get()
+                ):
+                    # The attention KV stream has already joined at the FFN.
+                    topk_config._a3_draw_stream = alt_streams[0]
+                if envs.SGLANG_OPT_DSV41_A3_MHC_GATE_OVERLAP.get():
+                    # Identify the owning FFN even if another model uses the
+                    # same layer number. Avoid retaining a module on its gate.
+                    owner = object()
+                    self.mlp.experts._a3_mhc_owner = owner
+                    topk_config._a3_mhc_owner = owner
 
         if _use_aiter:
             # V4.1 runs its FP4 routed experts on MXFP8 activations
@@ -4165,6 +4192,14 @@ class DeepseekV4Model(nn.Module):
                 self.engram_layout,
                 image_token_id=_engram_image_token_id(config),
             )
+            if (
+                _is_npu
+                and use_stream_pool
+                and envs.SGLANG_OPT_DSV41_A3_ENGRAM_PREFETCH.get()
+                and is_dsv41_a3(config)
+                and getattr(self.engram_hasher, "_a3_verify_hash", False)
+            ):
+                self._a3_engram_stream = device_module.Stream()
 
         if not _is_cuda:
             self.use_fused_mhc_post_pre = (
@@ -4299,8 +4334,25 @@ class DeepseekV4Model(nn.Module):
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
+        pending_rows = None
         if self.engram_hasher is not None:
-            if cp_extend:
+            prefetch = None
+            if (
+                _is_npu
+                and getattr(self, "_a3_engram_stream", None) is not None
+                and not cp_extend
+                and not is_in_breakable_cuda_graph()
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.a3_engram_prefetch import (
+                    start_prefetch,
+                    take_rows,
+                )
+
+                prefetch = start_prefetch(self, input_ids, forward_batch)
+            if prefetch is not None:
+                hash_ids, pending_rows = prefetch
+                del prefetch
+            elif cp_extend:
                 # N-gram hashing needs each token's predecessors, so hash the
                 # whole prompt before selecting this CP rank's interleaved rows.
                 total = int(forward_batch.attn_cp_metadata.total_seq_lens)
@@ -4508,7 +4560,12 @@ class DeepseekV4Model(nn.Module):
             if engram is not None:
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
-                hidden_states = engram(
+                run_engram = engram
+                if pending_rows is not None:
+                    run_engram = functools.partial(
+                        engram, a3_rows=take_rows(pending_rows, i)
+                    )
+                hidden_states = run_engram(
                     state.residual,
                     hash_ids[:, engram.layer_hash_index],
                     forward_batch,
@@ -4518,6 +4575,7 @@ class DeepseekV4Model(nn.Module):
                         getattr(self, "engram_gate_basis", None) if _is_npu else None
                     ),
                 )
+                del run_engram
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4729,6 +4787,26 @@ class DeepseekV4Model(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         if not _is_cuda:
+            if (
+                _is_npu
+                and envs.SGLANG_OPT_DSV41_A3_VERIFY_MASK.get()
+                and is_dsv41_a3(self.config)
+                and forward_batch is not None
+                and forward_batch.forward_mode.is_target_verify()
+                and forward_batch.num_token_non_padded is not None
+            ):
+                from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                    a3_verify_mask_scope,
+                )
+
+                with a3_verify_mask_scope(forward_batch.num_token_non_padded):
+                    return self._forward_impl(
+                        input_ids,
+                        positions,
+                        forward_batch,
+                        input_embeds,
+                        pp_proxy_tensors,
+                    )
             return self._forward_impl(
                 input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
             )

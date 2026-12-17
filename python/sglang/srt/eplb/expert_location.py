@@ -377,7 +377,13 @@ class ExpertLocationMetadata:
 
     def _refresh_mega_gate_maps(self) -> None:
         for algorithm, (to_physical_map, logical_count) in self._mega_gate_maps.items():
-            if algorithm == "static":
+            if algorithm == "a3_packed_dynamic":
+                from sglang.srt.hardware_backend.npu.moe.a3_gate_maps import (
+                    refresh_replica_maps,
+                )
+
+                refresh_replica_maps(self, to_physical_map, logical_count)
+            elif algorithm == "static":
                 to_physical_map[..., 0].copy_(
                     self.logical_to_rank_dispatch_physical_map
                 )

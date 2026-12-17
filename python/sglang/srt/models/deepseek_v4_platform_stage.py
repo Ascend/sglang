@@ -5,7 +5,7 @@ The mixins own platform mHC state, fusion, and TBO operations.
 
 from __future__ import annotations
 
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
@@ -95,6 +95,20 @@ def _prepare_ffn_input(layer, hidden_states, residual, post, comb, forward_batch
     return residual, hidden_states, post, comb
 
 
+def _defer_a3_attn_pre(layer, forward_batch, stats_stream) -> bool:
+    # Only target verification keeps the row layout unchanged at this seam.
+    if stats_stream is None or layer is None:
+        return False
+    attn = layer.self_attn
+    if getattr(attn, "_a3_mhc_q_overlap", False) is not True:
+        return False
+    kernel = getattr(getattr(attn.wq_b, "scheme", None), "kernel", None)
+    return (
+        type(kernel).__name__ == "NPUW8A8Int8DynamicLinearMethod"
+        and forward_batch.forward_mode.is_target_verify()
+    )
+
+
 class NonCudaDecoderMixin:
     """Platform tuple and HcState execution for target and NextN decoders.
 
@@ -164,14 +178,24 @@ class NonCudaDecoderMixin:
             fuse_all_reduce_mhc = self._can_fuse_attn_mhc and can_fuse_all_reduce(
                 x.shape[0], self.hc_cfg.hidden
             )
+            attention = self.self_attn
+            deferred = getattr(
+                attention, "_a3_mhc_q_overlap", False
+            ) is True and callable(precomputed)
+            if deferred:
+                attention = partial(attention, a3_attn_pre=precomputed)
             with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
-                y = self.self_attn(
+                y = attention(
                     x=x,
                     positions=positions,
                     forward_batch=forward_batch,
                     x_quant=quantized[0] if quantized else None,
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
+            if deferred:
+                # launch_pre is idempotent. Fall back if the fast path was
+                # bypassed (e.g. a shape unsupported by the Q quantizer).
+                precomputed = precomputed()
             del x
             return mhc.run_attn_post(
                 self.attn_hc,
@@ -223,6 +247,8 @@ class NonCudaDecoderMixin:
                 next=next_boundary,
                 world_size=self.mlp.tp_size,
                 precomputed=precomputed,
+                defer_npu_pre=getattr(self.self_attn, "_dsv41_a3", False)
+                and _defer_a3_attn_pre(self._next_layer, forward_batch, stats_stream),
             )
 
         return run_ffn_hc(run_attn_hc(state))

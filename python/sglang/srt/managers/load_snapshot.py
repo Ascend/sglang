@@ -200,8 +200,7 @@ class QueueMetrics(msgspec.Struct, array_like=True):
     prealloc_ready: int
 
 
-# LoadSnapshot's nested sub-struct fields; every other struct field is a flat
-# scalar returned under "core".
+# Nested sections of the public load snapshot.
 _SECTION_FIELDS = frozenset(
     {"memory", "speculative", "lora", "disaggregation", "queues"}
 )
@@ -238,6 +237,8 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     lora: Optional[LoRAMetrics] = None
     disaggregation: Optional[DisaggregationMetrics] = None
     queues: Optional[QueueMetrics] = None
+    # Local scheduling only. Never expose a process's monotonic clock in /v1/loads.
+    dispatch_feedback: Optional[tuple[float, int]] = None
 
     VALID_SECTIONS = frozenset(
         {"core", "memory", "spec", "lora", "disagg", "queues", "all"}
@@ -272,9 +273,11 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
         return load
 
 
-# Flat scalar fields returned under "core": every struct field but the sections.
+# Exclude nested sections and internal scheduling feedback from the public core.
 _CORE_KEYS = tuple(
-    f for f in LoadSnapshot.__struct_fields__ if f not in _SECTION_FIELDS
+    f
+    for f in LoadSnapshot.__struct_fields__
+    if f not in _SECTION_FIELDS and f != "dispatch_feedback"
 )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
@@ -23,11 +24,25 @@ if TYPE_CHECKING:
 
 # Bound only for the FFN that owns this deferred mHC work.
 a3_mhc_pre = ContextVar("a3_mhc_pre", default=None)
+_a3_verify_masks = ContextVar("a3_verify_masks", default=None)
 _BUFFER_NAME = "ascend_ops_mega_moe"
 _MASK_CACHE_ATTR = "_npu_mega_moe_active_masks"
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
 _STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
+
+
+def launch_gate_mhc_pre(owner) -> None:
+    """Start the side stream after the gate GEMM, before Top-K and remapping."""
+    pending = a3_mhc_pre.get()
+    if (
+        owner is not None
+        and pending is not None
+        and getattr(pending[0], "_a3_mhc_owner", None) is owner
+    ):
+        # launch_pre caches its result. MegaMoE's existing launch remains
+        # the fallback for other routers and the post hook still joins it.
+        pending[1]()
 
 
 class _BufferRegistration(NamedTuple):
@@ -249,6 +264,33 @@ def _refresh_arch22_int4_operands(layer, prefix):
     _, scales, biases = _make_arch22_expert_args(layer, prefix, True, True, scale_dtype)
     field = f"_prebuilt_mega_moe_{prefix}_operands"
     previous = getattr(layer, field, None)
+    if (
+        getattr(layer, "_dsv41_a3", False)
+        and envs.SGLANG_OPT_DSV41_A3_EPLB_BULK_COPY.get()
+    ):
+        # The public row lists are graph inputs. Keep the two backing matrices
+        # alive and refresh each in one copy, preserving every captured address.
+        packed = getattr(layer, cache_attr, None)
+        storage_field = f"{field}_storage"
+        storage = getattr(layer, storage_field, None)
+        if packed is not None and packed[2] is scales and packed[4] is biases:
+            sources = (packed[1], packed[3])
+            if previous is None:
+                storage = tuple(src.clone() for src in sources)
+                setattr(layer, storage_field, storage)
+                setattr(layer, field, tuple(list(buf.unbind(0)) for buf in storage))
+                return
+            if storage is not None:
+                if any(
+                    old.dtype != new.dtype or old.shape != new.shape
+                    for old, new in zip(storage, sources, strict=True)
+                ):
+                    raise ValueError(
+                        f"A3 {prefix} graph refit changed MegaMoE operand shape or dtype"
+                    )
+                for old, new in zip(storage, sources, strict=True):
+                    old.copy_(new)
+                return
     if previous is None:
         setattr(
             layer,
@@ -595,12 +637,33 @@ def _dummy_ids(topk: int, device: torch.device) -> torch.Tensor:
     return ids
 
 
+@contextmanager
+def a3_verify_mask_scope(bound):
+    """Share row masks inside one target pass, as in mega_gate_forward_scope.
+
+    Graph warmup and capture can reuse a ForwardBatch. The comparison must
+    be recorded again during capture to read the live count on each replay.
+    """
+    token = _a3_verify_masks.set((bound, {}))
+    try:
+        yield
+    finally:
+        _a3_verify_masks.reset(token)
+
+
 def _get_active_mask(
     rows: int, num_token_non_padded: torch.Tensor, *, dsv41_a3: bool = False
 ) -> torch.Tensor:
     # Computed once per ForwardBatch: during full-graph capture the comparison
     # reads the static count buffer, so replay refreshes the shared mask while
     # every MegaMoE layer reuses the same tensor with zero per-layer mask ops.
+    scope = _a3_verify_masks.get() if dsv41_a3 else None
+    if scope is not None and scope[0] is num_token_non_padded:
+        masks = scope[1]
+        if rows not in masks:
+            indices = _row_indices(rows, num_token_non_padded.device)
+            masks[rows] = (indices < num_token_non_padded).to(torch.int8)
+        return masks[rows]
     forward_batch = get_forward().forward_batch
     key = (rows, num_token_non_padded.data_ptr())
     if dsv41_a3:

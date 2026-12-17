@@ -21,6 +21,7 @@ from sglang.srt.eplb.expert_location import (
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
+from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -73,6 +74,29 @@ class EPLBManager:
             f"[EPLBManager] system started, will rebalance per {self._rebalance_num_iterations} iterations."
         )
 
+        self._bootstrap_pending = False
+        if envs.SGLANG_OPT_DSV41_A3_EPLB_BOOTSTRAP.get() and is_npu():
+            from sglang.srt.hardware_backend.npu.moe.a3_eplb_bootstrap import enabled
+
+            self._bootstrap_pending = (
+                self._rebalance_num_iterations > 64
+                and get_exec().moe.expert_distribution_recorder_buffer_size >= 64
+                and enabled(model_config, get_exec().moe, get_parallel())
+            )
+        self._a3_online_placement = self._bootstrap_pending
+        self._a3_load_capacity = 0
+        self._a3_load_retries = 0
+        if (
+            self._a3_online_placement
+            and envs.SGLANG_OPT_DSV41_A3_EPLB_LOAD_WINDOW.get()
+            and envs.SGLANG_OPT_DSV41_A3_EPLB_SHARD.get()
+        ):
+            tokens = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+            k = getattr(model_config.hf_text_config, "num_experts_per_tok", 0)
+            if tokens and tokens > 0 and k and k > 0:
+                self._a3_load_capacity = tokens * k * get_parallel().ep_size
+                # Never delay the first placement beyond the regular cadence.
+                self._a3_load_retries = min(3, self._rebalance_num_iterations // 64 - 1)
         self._main_generator = self._entrypoint()
 
     def on_forward_pass_end(self):
@@ -93,13 +117,20 @@ class EPLBManager:
 
     # can be more complex if needed
     def _entrypoint(self):
+        # First pass only. The normal periodic policy resumes with a clean
+        # recorder after the placement change, on the same step on all ranks.
+        while getattr(self, "_bootstrap_pending", False):
+            for _ in range(64):
+                yield
+            self._bootstrap_pending = False
+            yield from self.rebalance(bootstrap=True)
         while True:
             for _ in range(self._rebalance_num_iterations):
                 yield
 
             yield from self.rebalance()
 
-    def rebalance(self):
+    def rebalance(self, *, bootstrap: bool = False):
         if self._rebalance_disabled_reason is not None:
             if not self._rebalance_disabled_logged:
                 logger.debug(
@@ -142,10 +173,38 @@ class EPLBManager:
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
             return
 
-        expert_location_metadata = self._compute_expert_location_metadata(
-            logical_count,
-            broadcast_over_world=is_post_scale_rebalance,
-        )
+        if (
+            (bootstrap or getattr(self, "_a3_online_placement", False))
+            and not is_post_scale_rebalance
+            and logical_count.ndim == 3
+        ):
+            from sglang.srt.hardware_backend.npu.moe.a3_eplb_bootstrap import (
+                bootstrap_layout,
+                loaded_history,
+            )
+
+            if getattr(self, "_a3_load_capacity", 0):
+                # dump_record already all-reduced the counts and reset the
+                # recorder. No local batch length participates in this vote.
+                logical_count = loaded_history(
+                    logical_count,
+                    self._a3_load_capacity,
+                    may_defer=bootstrap and self._a3_load_retries > 0,
+                )
+                if logical_count is None:
+                    self._a3_load_retries -= 1
+                    self._bootstrap_pending = True
+                    return
+            if bootstrap:
+                logger.info("[EPLBManager] A3 first online placement")
+            expert_location_metadata = bootstrap_layout(
+                get_global_expert_location_metadata(), logical_count
+            )
+        else:
+            expert_location_metadata = self._compute_expert_location_metadata(
+                logical_count,
+                broadcast_over_world=is_post_scale_rebalance,
+            )
 
         from sglang.srt.elastic_ep.elastic_ep import (
             cohort_vote_via_store,
