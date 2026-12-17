@@ -1376,8 +1376,11 @@ class Envs:
     SGLANG_NPU_DSPARK_MEGA_MHC = EnvBool(False)
     # Optional DeepSeek V4.1 paths for Ascend 910C. Each use also checks the model and SoC.
     SGLANG_OPT_DSV41_A3_DSPARK_MC2 = EnvBool(False)
+    SGLANG_OPT_DSV41_A3_EPLB_BOOTSTRAP = EnvBool(False)
     SGLANG_OPT_DSV41_A3_VERIFY_PAGES = EnvBool(False)
     SGLANG_OPT_DSV41_A3_METADATA_GRAPH = EnvBool(False)
+    SGLANG_OPT_DSV41_A3_EPLB_SHARD = EnvBool(False)
+    SGLANG_OPT_DSV41_A3_EPLB_LOAD_WINDOW = EnvBool(False)
     SGLANG_OPT_DSV41_A3_FUSED_PREFILL_GRAPH = EnvBool(False)
     # Opt in to paged C1 rescoring for arch22 verification and hot extends.
     SGLANG_NPU_DSV41_PAGED_INDEXER = EnvBool(False)
