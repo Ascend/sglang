@@ -495,6 +495,31 @@ class DSparkWorkerV2(BaseSpecWorker):
             and get_parallel().pp_size == 1
         )
         dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
+        # An idle DP rank participates in verification with a closed commit
+        # gate (TargetVerifyExecutor.run_idle_participation). Active ranks
+        # still need fold_eligible before accepting tokens or committing KV.
+        self._log_first_dp_fold = False
+        if (
+            _is_npu
+            and envs.SGLANG_NPU_DSV41_DP_FOLD_ACCEPT.get()
+            and parallel.attn_dp_enabled
+            and parallel.attn_tp_size == 1
+            and parallel.attn_cp_size == 1
+            and parallel.pp_size == 1
+            and target_is_dsv41
+            and self._draft_is_moe
+            and self._verify_planner.mode_value == "static"
+            and self._decode_graph_allowed
+            and not envs.SGLANG_DSPARK_DEFER_CONTEXT_KV.get()
+        ):
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if is_npu_arch35():
+                dsv41_static = True
+                self._log_first_dp_fold = True
+                logger.info(
+                    "DSpark static verify epilogue enabled for A5 attention DP."
+                )
         # The KV pools do not exist yet; alloc_memory_pool checks that the draft
         # really folds once they do.
         self._static_epilogue_needs_draft_fold = (
@@ -1313,6 +1338,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        if folded_accept and getattr(self, "_log_first_dp_fold", False):
+            self._log_first_dp_fold = False
+            logger.info(
+                "DSpark A5 DP first folded accept, bs=%d, fold_commit=%s",
+                bs,
+                epilogue.folds_static_commit,
+            )
         region_accept = None
         if (
             not folded_accept

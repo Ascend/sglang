@@ -622,6 +622,8 @@ class Envs:
     )
     SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS = EnvInt(1)
     SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS = EnvInt(0)
+    # A5 DSpark static verify with one attention TP rank per DP replica.
+    SGLANG_NPU_DSV41_DP_FOLD_ACCEPT = EnvBool(False)
     # Static verify graphs stage the draft KV store; the next draft graph
     # writes it on a side stream forked at its head, joined at its first KV store.
     SGLANG_DSPARK_DEFER_CONTEXT_KV = EnvBool(
