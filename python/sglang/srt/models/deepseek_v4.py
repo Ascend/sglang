@@ -531,16 +531,18 @@ def _apply_wo_a_bf16_matmul(
     if (
         npu_transpose_bmm
         and is_target_verify
-        and 32 <= o.shape[0] <= 132
+        and 32 <= o.shape[0] <= 256
         and o.shape[1:] == (8, 4096)
         and wo_a.shape == (8, 1024, 4096)
         and o.dtype == wo_a.dtype == torch.bfloat16
         and o.is_contiguous()
         and wo_a.is_contiguous()
     ):
+        from torch_npu import npu_transpose_batchmatmul
+
         # Keep the checkpoint weight order and write token-major rows for wo_b.
         # Larger Verify graphs can pick a slower CANN tiling.
-        return torch_npu.npu_transpose_batchmatmul(
+        return npu_transpose_batchmatmul(
             o, wo_a, perm_x1=(1, 0, 2), perm_x2=(0, 2, 1), perm_y=(1, 0, 2)
         )
 
