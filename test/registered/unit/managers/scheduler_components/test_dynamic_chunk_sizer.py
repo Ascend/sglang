@@ -36,6 +36,7 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
             ),
             get_pp_proxy_topk_size=lambda: None,
             get_pp_proxy_residual_num_blocks=lambda: None,
+            get_pp_proxy_hc_pre_width=lambda: 4,
         )
 
         def make_req(**kwargs):
@@ -68,11 +69,14 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
             live.remove(req.rid)
             req.kv.holds_kv = False
 
-        runner.forward = Mock(
-            side_effect=RuntimeError("synthetic forward failed")
-            if fail_forward
-            else None
-        )
+        def forward(*args, **kwargs):
+            proxy = kwargs["pp_proxy_tensors"]
+            self.assertEqual(proxy["mhc_pre"].shape[1], 4)
+            self.assertEqual(proxy["mhc_pre"].dtype, torch.float32)
+            if fail_forward:
+                raise RuntimeError("synthetic forward failed")
+
+        runner.forward = Mock(side_effect=forward)
         with (
             patch.object(
                 module, "get_parallel", return_value=SimpleNamespace(pp_rank=0)

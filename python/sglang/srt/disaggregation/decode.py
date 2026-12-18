@@ -2235,6 +2235,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return ring_rows.astype(np.int32)
 
         def _request_state_payload():
+            kv_args = self.kv_manager.kv_args
+            index = state_types.index(StateType.DSV4_REQUEST_STATE)
+            if not kv_args.state_data_ptrs[index]:
+                return None
             return self.token_to_kv_pool.request_state_transfer_indices(
                 int(decode_req.req.kv.req_pool_idx), seq_len
             )

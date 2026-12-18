@@ -3482,6 +3482,8 @@ class KVCacheConfigurator:
         Page alignment is handled by the configurator, not here.
         If constraints change the value, the configurator re-runs and re-aligns.
         """
+        from sglang.srt.model_executor.pool_configurator import _NO_LOCAL_TOKEN_LIMIT
+
         user_limit = get_schedule().max_total_tokens
 
         # Apply user-specified upper bound
@@ -3503,6 +3505,11 @@ class KVCacheConfigurator:
             )
             token_capacity = tensor.item()
 
+        if token_capacity == _NO_LOCAL_TOKEN_LIMIT:
+            raise RuntimeError(
+                "No PP stage has a token-scaled KV pool to bound the token "
+                "capacity. Set --max-total-tokens explicitly."
+            )
         return token_capacity
 
     def resolve_max_num_reqs(self, token_capacity: int) -> int:

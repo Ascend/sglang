@@ -394,12 +394,16 @@ class PrefillBootstrapQueue:
                 hf_text_config=self.scheduler.model_config.hf_text_config,
             )
         )
+        draft_kv_pool = (
+            self.draft_token_to_kv_pool
+            if transfer_draft_cache
+            and (not _is_npu or get_parallel().pp_group.is_last_rank)
+            else None
+        )
         storage = kv_storage_of(
             self.scheduler.req_to_token_pool,
             self.scheduler.token_to_kv_pool_allocator,
-            draft_token_to_kv_pool=(
-                self.draft_token_to_kv_pool if transfer_draft_cache else None
-            ),
+            draft_token_to_kv_pool=draft_kv_pool,
             num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
         )
         kv_data_ptrs, kv_data_lens, kv_item_lens = get_kv_transfer_buf_infos(storage)
@@ -416,12 +420,6 @@ class PrefillBootstrapQueue:
                 self.token_to_kv_pool, "end_layer", None
             )
 
-        draft_kv_pool = (
-            self.draft_token_to_kv_pool
-            if transfer_draft_cache
-            and (not _is_npu or get_parallel().pp_group.is_last_rank)
-            else None
-        )
         num_draft_entries = 0
         if draft_kv_pool is not None:
             # Draft KV shares target virtual ids. Unified target KV is transferred
@@ -480,7 +478,7 @@ class PrefillBootstrapQueue:
         setup_state_kv_args(
             kv_args,
             storage,
-            self.draft_token_to_kv_pool if transfer_draft_cache else None,
+            draft_kv_pool,
             self.scheduler.model_config.num_hidden_layers,
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
@@ -1977,7 +1975,14 @@ class SchedulerDisaggregationPrefillMixin:
                 ring_rows = state_slot * ring_stride + (positions % ring_stride)
                 return ring_rows.astype(np.int32)
 
+            kv_args = self.disagg_prefill_bootstrap_queue.kv_manager.kv_args
+
             def _request_state_payload():
+                # Dispatch only calls a payload for a registered type; an
+                # empty PP placeholder has no pointers and sends nothing.
+                index = kv_args.state_types.index(StateType.DSV4_REQUEST_STATE)
+                if not kv_args.state_data_ptrs[index]:
+                    return None
                 kvcache = self.token_to_kv_pool_allocator.get_kvcache()
                 return kvcache.request_state_transfer_indices(
                     int(req.kv.req_pool_idx), c128_seq_len
@@ -1992,9 +1997,7 @@ class SchedulerDisaggregationPrefillMixin:
             def _request_row_payload():
                 return np.array([req.kv.req_pool_idx], dtype=np.int32)
 
-            state_types = (
-                self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
-            )
+            state_types = kv_args.state_types
             payloads = {
                 StateType.MAMBA: _mamba_payload,
                 StateType.QSA_PENDING: _qsa_pending_payload,
@@ -2029,7 +2032,7 @@ class SchedulerDisaggregationPrefillMixin:
                     )
                 )
             state_indices = state_indices_per_entry(
-                self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
+                kv_args,
                 state_types,
                 payloads,
                 _swa_payload,

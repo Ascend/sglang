@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
+import torch
+
 from sglang.srt.arg_groups.choices import (
     CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS,
 )
@@ -99,6 +101,32 @@ def resolve_pp_proxy_residual_num_blocks(
     if block_size is None:
         return None
     return (start_layer + block_size - 1) // block_size
+
+
+def resolve_pp_proxy_mhc_pre_width(*, pp_group: Any, model_config: Any) -> int:
+    # The draft runner has its own PP group, including during recapture.
+    if pp_group.world_size == 1 or pp_group.is_first_rank:
+        return 0
+    hf_config = model_config.hf_text_config
+    if getattr(hf_config, "hc_pre_from_prev_sublayer", False):
+        return int(hf_config.hc_mult)
+    return 0
+
+
+def validate_pp_proxy_mhc_pre(*, pp_proxy_tensors: Any, width: int) -> None:
+    """Validate incoming mHC rows before graph replay copies them."""
+    if width <= 0:
+        return
+    tensors = pp_proxy_tensors.tensors if pp_proxy_tensors is not None else {}
+    for name in ("hidden_states", "mhc_pre"):
+        if tensors.get(name) is None:
+            raise ValueError(f"PP proxy is missing {name!r} required by this stage")
+    pre, hidden = tensors["mhc_pre"], tensors["hidden_states"]
+    if pre.dtype != torch.float32 or pre.shape != (hidden.shape[0], width):
+        raise ValueError(
+            f"PP proxy 'mhc_pre' must be fp32 [{hidden.shape[0]}, {width}], "
+            f"got {pre.dtype} {tuple(pre.shape)}"
+        )
 
 
 @runtime_checkable

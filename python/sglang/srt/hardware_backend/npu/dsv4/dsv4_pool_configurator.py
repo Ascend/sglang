@@ -1,13 +1,43 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+from sglang.srt.runtime_context import get_exec
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
 
 class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
     """Budget the Ascend KV layouts and reserved pages."""
+
+    def __init__(self, kvc: KVCacheConfigurator):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        self._draft_paged_swa_bytes_per_token = 0
+        cfg = kvc.model_config
+        if (
+            any(r in (1, 2) for r in cfg.compress_ratios)
+            and kvc.spec_algorithm.is_dspark()
+            and not get_exec().features.enable_encoder_swa_bounded_replay
+        ):
+            self._draft_kv_priced_exactly = True
+            if kvc.pp_size == 1 or kvc.pp_group.is_last_rank:
+                aux = kvc.spec_aux_config
+                layers = int(aux.dspark_num_stages or aux.dflash_draft_num_layers or 0)
+                assert layers > 0, "DSpark draft layer count is required"
+                layout = (
+                    NPUDSV4KVLayout.V4_FP8
+                    if is_npu_arch35()
+                    else NPUDSV4KVLayout.V4_BF16
+                )
+                dim, dtype = layout.kv_info(cfg.qk_nope_head_dim, cfg.qk_rope_head_dim)
+                self._draft_paged_swa_bytes_per_token = layers * dim * dtype.itemsize
+        super().__init__(kvc)
 
     def _init_row_bytes(self, model_ratios: list[int]) -> None:
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -43,6 +73,11 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             k * k_dtype.itemsize + scale * scale_dtype.itemsize
         )
 
+    def _get_bytes_per_swa_token(self) -> float:
+        return (
+            super()._get_bytes_per_swa_token() + self._draft_paged_swa_bytes_per_token
+        )
+
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         return self._npu_kv_row_bytes[compress_ratio]
 
@@ -53,8 +88,10 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
 
         padding_bytes = 0
         if self._is_v41 or self.swa_cap_tokens is None:
-            swa_layers = self.num_swa_layers + self._npu_dspark_draft_layers
-            padding_bytes = self.page_size * self.kv_bytes * swa_layers
+            padding_bytes = self.page_size * (
+                self.kv_bytes * self.num_swa_layers
+                + self._draft_paged_swa_bytes_per_token
+            )
 
         if self._is_v41:
             for ratio in (1, 2):
