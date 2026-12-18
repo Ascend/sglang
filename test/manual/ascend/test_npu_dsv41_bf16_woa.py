@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 import torch_npu
+
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.models.deepseek_v4 import _apply_wo_a_bf16_matmul
 
