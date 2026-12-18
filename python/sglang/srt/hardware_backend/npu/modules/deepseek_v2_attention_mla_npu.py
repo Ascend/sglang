@@ -407,6 +407,86 @@ def _apply_interleaved_rope_with_half_output(rotary_emb, positions, q_pe, k_pe):
     return q_pe, k_pe
 
 
+
+def _save_glm_cp_int8(m, batch, latent_cache, k_nope, k_pe):
+    # Only for this deployment's eager interleaved DSA prefill. The normal
+    # pool packer uses an independent scale per 128 values within one token.
+    from sglang.srt.layers.cp.interleave import (
+        attn_cp_interleave_gather,
+        is_interleave_extend,
+    )
+    from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
+
+    pool = get_token_to_kv_pool()
+    meta = batch.attn_cp_metadata
+    if (
+        not is_interleave_extend(batch)
+        or not getattr(pool, "dsa_kv_cache_store_c8", False)
+        or pool.dtype != torch.int8
+        or pool.kv_cache_dim != 656
+        or pool.quant_block_size != 128
+        or m.kv_lora_rank != 512 or m.qk_rope_head_dim != 64
+        or k_nope.dtype != latent_cache.dtype or k_pe.dtype != latent_cache.dtype
+        or getattr(pool, "layer_shard_enabled", False)
+        or getattr(pool, "full_kv_pool", None) is not None
+        or meta.graph_num_tokens is not None or meta.gather_index is not None
+        or runtime_context.get_parallel().attn_cp_size != 16
+        or get_disagg().disaggregation_mode != "prefill"
+        or m.is_nextn
+    ):
+        return False
+    loc, _, _ = unwrap_write_loc(batch.out_cache_loc)
+    n = int(meta.total_seq_lens)
+    if n < 4096 or n != loc.numel():
+        return False
+    cp = 16
+    rows = (n + cp - 1) // cp
+    lengths = meta.per_rank_logical_token or meta.per_rank_actual_token
+    if any(int(lengths[i]) != (n + cp - 1 - i) // cp for i in range(cp)):
+        return False
+    rank = runtime_context.get_parallel().attn_cp_rank
+    real = int(lengths[rank])
+    # Use the same pack routine as NPUMLATokenToKVPool._set_kv_buffer_npu.
+    # Only local rows are packed. Never change indexer or expert selection.
+    local = pool._pack_dsa_quant_kv_cache(
+        k_nope[:real].contiguous(), k_pe[:real].contiguous()
+    )
+    if real != rows:
+        padded = local.new_zeros((rows, pool.kv_cache_dim))
+        padded[:real].copy_(local)
+        local = padded
+    # Transport the record as opaque words, no numerical conversion.
+    gathered = attn_cp_interleave_gather(local.view(torch.int32)).view(torch.int8)
+    # Restore logical order. Cache this permutation on this forward batch
+    # only. Tail padding must never displace any real cache row.
+    idx = getattr(batch, "_glm_cp_row_order", None)
+    if idx is None:
+        idx = torch.arange(cp * rows, device=loc.device, dtype=torch.long)
+        idx = idx.view(cp, rows).t().contiguous().view(-1)[:n]
+        batch._glm_cp_row_order = idx
+    packed = gathered.index_select(0, idx)
+    # Validate once per shape class on every rank, before using these bytes.
+    # The decision depends only on identical host-side geometry on all ranks.
+    key = (n % cp == 0, n > 16396)
+    seen = getattr(pool, "_glm_cp_checked", set())
+    if key not in seen:
+        orig_k, orig_pe = m.rebuild_cp_kv_cache(latent_cache, batch, k_nope, k_pe)
+        expected = pool._pack_dsa_quant_kv_cache(
+            orig_k.contiguous(), orig_pe.contiguous()
+        )
+        if packed.shape != expected.shape or not torch.equal(packed, expected):
+            raise RuntimeError("INT8 CP packed cache byte comparison failed")
+        print(f"GLM_PACK_MATCH rank={rank} layer={m.layer_id} n={n} width={packed.shape[1]}", flush=True)
+        seen.add(key)
+        pool._glm_cp_checked = seen
+    pool._scatter_cache(
+        pool.k_buffer[pool._kv_local_offset(m.attn_mqa.layer_id)].view(-1, 1, pool.kv_cache_dim),
+        loc.view(-1, 1),
+        packed.view(-1, 1, pool.kv_cache_dim),
+    )
+    return True
+
+
 def forward_dsa_prepare_npu(
     m: "DeepseekV2AttentionMLA",
     positions: torch.Tensor,
@@ -416,6 +496,7 @@ def forward_dsa_prepare_npu(
     input_on_attn_tp_slices: bool,
     prev_topk_indices: torch.Tensor = None,
 ):
+    cache_written = False
     dynamic_scale = None
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
@@ -529,10 +610,13 @@ def forward_dsa_prepare_npu(
                 q_pe, k_pe = m.rotary_emb(positions, q_pe, k_pe)
 
         if dsa_use_prefill_cp(forward_batch):
-            # support allgather+rerrange
-            k_nope, k_pe = m.rebuild_cp_kv_cache(
-                latent_cache, forward_batch, k_nope, k_pe
+            cache_written = _save_glm_cp_int8(
+                m, forward_batch, latent_cache, k_nope, k_pe
             )
+            if not cache_written:
+                k_nope, k_pe = m.rebuild_cp_kv_cache(
+                    latent_cache, forward_batch, k_nope, k_pe
+                )
 
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
@@ -572,7 +656,7 @@ def forward_dsa_prepare_npu(
         forward_batch,
         zero_allocator,
         positions,
-        mla_preprocess_used,
+        mla_preprocess_used or cache_written,
     )
 
 
