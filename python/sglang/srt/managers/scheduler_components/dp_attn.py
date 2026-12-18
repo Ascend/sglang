@@ -619,6 +619,49 @@ def _fence_world_gather(model_runner: ModelRunner) -> None:
         current.wait_stream(forward_stream)
 
 
+@dataclass
+class DPRefillGate:
+    """Coordinate fresh admissions using the previous synchronized decode widths.
+
+    Every rank must derive defer from the same gathered rows and launch options.
+    Never use local queue length or rank-local resource limits here. Actual
+    admissions still go through the normal local KV and request budget checks.
+    """
+
+    capacity: int
+    interval: int
+    slots: int
+    age: int = 0
+    waiting: int = 0
+    defer: Optional[bool] = None
+
+    def observe(self, rows: list[int], is_extend: bool) -> None:
+        self.defer = None
+        if is_extend:
+            self.age = self.waiting = 0
+            return
+        # A prefill probe with no work is followed by the real decode gather.
+        # Idle ranks, startup and chunk continuation keep normal scheduling.
+        if not rows or min(rows) == 0:
+            return
+        self.age += 1
+        free = self.capacity - sum(rows)
+        self.waiting = self.waiting + 1 if free > 0 else 0
+        # Protect decode after a refill, but don't leave a large wave of
+        # completions unfilled. Bound any extra wait for a sparse queue.
+        if self.waiting >= self.interval:
+            self.defer = False
+            self.waiting = 0
+        elif self.age < self.interval:
+            # After a quarter of the interval, allow an early refill
+            # if at least a quarter of the global capacity has emptied.
+            self.defer = (
+                free * 4 < self.capacity or self.age < max(1, self.interval // 4)
+            )
+        else:
+            self.defer = free < self.slots * len(rows)
+
+
 def prepare_mlp_sync_batch_raw(
     local_batch: ScheduleBatch,
     model_runner: ModelRunner,
@@ -632,6 +675,7 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    refill_gate: Optional[DPRefillGate] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -763,6 +807,11 @@ def prepare_mlp_sync_batch_raw(
         )
 
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
+    if refill_gate is not None:
+        refill_gate.observe(
+            mlp_sync_info.global_num_tokens if metadata_ready else [],
+            mlp_sync_info.is_extend_in_batch,
+        )
     if shutdown_vote is not None and metadata_ready:
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
@@ -842,6 +891,7 @@ class SchedulerDPAttnAdapter:
     enable_overlap: bool
     spec_algorithm: SpeculativeAlgorithm
     get_require_mlp_sync: Callable[[], bool]
+    refill_gate: Optional[DPRefillGate] = None
     sync_wait_carry: DPSyncWaitCarry = field(default_factory=DPSyncWaitCarry)
     # Whether this rank honored a ShutdownReq, and what to do when a peer DP
     # rank did (see DPShutdownVote).
@@ -901,6 +951,7 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            refill_gate=self.refill_gate,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)

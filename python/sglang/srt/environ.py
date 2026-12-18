@@ -622,6 +622,8 @@ class Envs:
     )
     SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS = EnvInt(1)
     SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS = EnvInt(0)
+    # A5 DSpark static verify with one attention TP rank per DP replica.
+    SGLANG_NPU_DSV41_DP_FOLD_ACCEPT = EnvBool(False)
     # Static verify graphs stage the draft KV store; the next draft graph
     # writes it on a side stream forked at its head, joined at its first KV store.
     SGLANG_DSPARK_DEFER_CONTEXT_KV = EnvBool(
@@ -735,6 +737,8 @@ class Envs:
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
     # Opt-in batching for bursts of long prompts with shared prefixes.
     SGL_IDLE_COALESCE_MS = EnvInt(0)
+    # Minimum average free slots per DP rank before collectively refilling.
+    SGLANG_NPU_DSPARK_DP_REFILL = EnvInt(0)
     SGL_CHARGE_SHORT_CACHE_HITS = EnvBool(False)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
