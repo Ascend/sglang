@@ -265,6 +265,7 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
 from sglang.srt.managers.scheduler_components.dp_attn import (
     DRAIN_STATE_NO_LISTENER,
     MLP_SYNC_CARRIES_DRAIN_STATE,
+    DPRefillGate,
     SchedulerDPAttnAdapter,
     should_skip_scheduler_all_gather,
 )
@@ -521,6 +522,7 @@ class Scheduler(
 
     _a3_admission_feedback = None
     _a3_last_dispatch = 0.0
+    _dp_refill_gate: Optional[DPRefillGate] = None
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
@@ -2840,7 +2842,41 @@ class Scheduler(
             scheduler_stage_metrics=self.scheduler_stage_metrics,
         )
 
+    def _create_dp_refill_gate(self) -> Optional[DPRefillGate]:
+        slots = envs.SGLANG_NPU_DSPARK_DP_REFILL.get()
+        if slots <= 0 or not _is_npu:
+            return None
+
+        parallel = get_parallel()
+        capacity = get_schedule().max_running_requests
+        if (
+            self.spec_algorithm.is_dspark()
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and self.require_mlp_sync
+            and parallel.attn_dp_enabled
+            and parallel.attn_tp_size == parallel.attn_cp_size == parallel.pp_size == 1
+            and parallel.num_dp_ranks == parallel.tp_size
+            and get_exec().moe.elastic_ep_backend is None
+            and self.dllm_config is None
+            and not should_skip_scheduler_all_gather(parallel.num_dp_ranks)
+            and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+            and not get_schedule().enable_prefill_delayer
+            and self.prefill_decode_interval_min_bs == 1
+            and self.prefill_decode_interval > 0
+            and capacity is not None
+            and capacity > 0
+        ):
+            gate = DPRefillGate(
+                capacity=capacity,
+                interval=self.prefill_decode_interval,
+                slots=slots,
+            )
+            logger.info("DSpark synchronized DP admission enabled: %s", gate)
+            return gate
+        return None
+
     def init_dp_attn_adapter(self) -> None:
+        self._dp_refill_gate = self._create_dp_refill_gate()
         self.dp_attn_adapter = SchedulerDPAttnAdapter(
             model_runner=self.tp_worker.model_runner,
             req_to_token_pool=self.req_to_token_pool,
@@ -2851,6 +2887,7 @@ class Scheduler(
             enable_overlap=self.enable_overlap,
             spec_algorithm=self.spec_algorithm,
             get_require_mlp_sync=lambda: self.require_mlp_sync,
+            refill_gate=self._dp_refill_gate,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
             **self._dp_drain_column_callbacks(),
@@ -4582,11 +4619,18 @@ class Scheduler(
         if self._elastic_scale_down_in_transition():
             return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
+        # Only a shared decision can elide the empty prefill probe. The
+        # final decode gather still carries graph, drain and shutdown votes.
+        gate = self._dp_refill_gate
+        defer = gate.defer if gate is not None else None
+        if defer is not None:
+            # Do not leave a stale local countdown if a rank becomes idle.
+            self._prefill_decode_interval_remaining = 0
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_dp_idle_coalesce_wait(running_batch):
             new_batch = None
-        elif self._should_defer_prefill(running_batch):
+        elif defer or (defer is None and self._should_defer_prefill(running_batch)):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
         else:
@@ -4598,6 +4642,7 @@ class Scheduler(
         need_mlp_sync = self.require_mlp_sync
         if (
             need_mlp_sync
+            and not defer
             and not self.spec_algorithm.is_none()
             and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         ):
@@ -4849,6 +4894,7 @@ class Scheduler(
         # Skipped during a chunked prefill: that pass must proceed regardless.
         if (
             self.min_free_slots_delayer is not None
+            and (self._dp_refill_gate is None or self._dp_refill_gate.defer is None)
             and self.chunked_req is None
             and self.min_free_slots_delayer.should_delay(
                 running_bs=running_bs,
