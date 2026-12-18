@@ -914,8 +914,6 @@ class Envs:
     # this long, logging an error. A pause that never resumes means work the
     # resume depends on is stuck behind a parked chunk. 0 disables it.
     SGLANG_GATED_TRANSFER_WATCHDOG_MS = EnvInt(1000)
-    # Block-interleave CP stripe size (default 1 = token-interleave).
-    SGLANG_CP_INTERLEAVE_BLOCK_SIZE = EnvInt(1)
 
     # ===================================================================
     # Tool calling and native web search
@@ -1440,6 +1438,15 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
+    # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
+    # per-token activations). Any of o_proj and the fused input projection qkv_proj,
+    # f_a_proj, g_a_proj (together; b_proj rides along).
+    SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
+    # Experimental NPU interleave-CP optimization for GLM-5.3-Flash KDA layers:
+    # replace KDA RowParallelLinear o_proj + ReduceScatter with head-dim AllToAll
+    # and a replicated local o_proj.
+    SGLANG_OPT_GLM53_KDA_O_PROJ_ALLTOALL = EnvBool(False)
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI
