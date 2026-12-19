@@ -1370,6 +1370,15 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Ascend 950DT prefill. CP64 fast paths require block-interleave metadata.
+    SGLANG_NPU_GLM53_ZS = EnvBool(False)
+    SGLANG_NPU_GLM53_ZS_REPORT = EnvBool(False)
+    SGLANG_CP_INTERLEAVE_BLOCK_SIZE = EnvInt(1)
+    SGLANG_NPU_HYBRID_TAIL_TOKENS = EnvInt(0)
+    SGLANG_NPU_KPOOL_FAST_PLAN = EnvBool(False)
+    SGLANG_NPU_KPOOL_CP_SCRATCH = EnvStr("0")
+    SGLANG_ASCEND_FLASH_KDA = EnvBool(False)
+    SGLANG_ASCEND_FLASH_KDA_REUSE_SLOTS = EnvBool(False)
     # Skip redundant per-layer MegaMoE input sanitizing and capacity padding when
     # the vendored arch22 ascendc op and standard NPU TopK contract are active.
     # Opt-in for A/B; unsupported configurations fall back to the full prep path.
