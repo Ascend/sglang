@@ -372,11 +372,14 @@ class SendRecord:
     """A room's sends queued for the transfer worker and finished by it, so a
     page move can tell when the engine is done with one send's rows."""
 
-    __slots__ = ("queued", "finished")
+    __slots__ = ("queued", "finished", "tail_done")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
+        # Only a single, whole PP send can arm this cancellation fence.
+        # abort() drops the room's record but the queued chunk retains it.
+        self.tail_done: Optional[threading.Event] = None
 
 
 class CommonKVManager(BaseKVManager):

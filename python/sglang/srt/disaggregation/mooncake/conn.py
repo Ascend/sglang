@@ -3440,6 +3440,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(kv_chunk.room)
+                        record = kv_chunk.send_record
+                        if record is not None and record.tail_done is not None:
+                            record.tail_done.set()
                     continue
 
                 if (
@@ -3792,6 +3795,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.room in self._staging_outstanding:
                     self._staging_outstanding[kv_chunk.room] -= 1
                 self.note_send_finished(kv_chunk.room, kv_chunk.send_record)
+                record = kv_chunk.send_record
+                if record is not None and record.tail_done is not None:
+                    record.tail_done.set()
                 if self.enable_deferred_decode_kv_release:
                     # In-flight write finished; if aborted and nothing outstanding,
                     # the pages are idle -> release the held ack.
@@ -4049,6 +4055,46 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._worker_threads.append(t)
         t = self._start_heartbeat_checker_thread()
         self._worker_threads.append(t)
+
+    def has_full_dsa_decode_peer(self, room: int) -> bool:
+        """Only a full-model decode registration can share the tail's metadata.
+
+        With matching PP sizes, each decode stage has its own metadata slot.
+        Require the NPU MLA layout and a single registered peer with all target
+        layers plus draft KV. Unknown or partial registrations use normal relay.
+        """
+        args = self.kv_args
+        layers = getattr(args, "hidden_kv_layers", 0)
+        groups = getattr(args, "kv_buf_groups", 0)
+        peers = list(self.transfer_infos.get(room, {}).values())
+        if (
+            not self.is_mla_backend
+            or not layers
+            or groups not in (1, 2)
+            or len(peers) != 1
+        ):
+            return False
+        info = peers[0]
+        dst = self.decode_kv_args_table.get(info.mooncake_session_id)
+        return (
+            not info.is_dummy
+            and dst is not None
+            and dst.dst_attn_tp_size == 1
+            and dst.dst_dcp_size == 1
+            and not dst.requires_dcp_relayout
+            and (dst.num_draft_entries or 0) > 0
+            and dst.num_draft_entries % groups == 0
+            # The target spans all layers, followed by the disjoint NEXTN
+            # band. A partial PP peer cannot use the other stage's aux.
+            and dst.dst_kv_layer_ids == (
+                list(range(layers)) * groups
+                + list(range(layers, layers + dst.num_draft_entries // groups)) * groups
+            )
+            and args.num_draft_entries == (
+                dst.num_draft_entries if self.pp_rank == self.pp_size - 1 else 0
+            )
+            and len(dst.dst_kv_ptrs) == layers * groups + dst.num_draft_entries
+        )
 
     def decode_pulls_last_pp_stage(
         self, bootstrap_room: int, last_stage_layers: range

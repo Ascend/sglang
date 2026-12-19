@@ -211,6 +211,63 @@ class TestMooncakeAbortNotification(
                 self._dispatch_abort(manager)
                 self.assertEqual(manager._sent, [(ROOM, target)])
 
+    def test_pp_stage_waits_for_both_events_and_only_tail_sends_aux(self):
+        for data_only in (False, True):
+            with self.subTest(data_only=data_only):
+                manager = _manager()
+                self._prepare_worker(manager)
+                chunk = _last_chunk()
+                record = chunk.send_record = manager.send_record(ROOM)
+                if data_only:
+                    chunk.prefill_aux_index = None
+                record.tail_done = threading.Event()
+                manager.note_send_enqueued(ROOM)
+                order = []
+                chunk.wait_event = MagicMock()
+                chunk.indices_event = MagicMock()
+                for fn, name in [
+                    (chunk.wait_event.synchronize, "forward"),
+                    (chunk.indices_event.synchronize, "indices"),
+                    (manager.send_kvcache, "kv"),
+                    (manager.maybe_send_extra, "indexer"),
+                    (manager.send_aux, "aux"),
+                ]:
+                    fn.side_effect = lambda *a, key=name, **kw: order.append(key) or 0
+                queue = MagicMock()
+                queue.get.side_effect = [chunk, None]
+                manager.transfer_worker(queue, MagicMock())
+                expected = ["forward", "indices", "kv", "indexer"]
+                self.assertEqual(order, expected if data_only else expected + ["aux"])
+                manager.conclude_transfer.assert_called_once()
+                self.assertEqual(manager.request_status[ROOM], KVPoll.Success)
+                self.assertTrue(record.tail_done.is_set())
+                self.assertEqual(record.finished, 1)
+
+    def test_early_tail_drains_after_write_or_skip(self):
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                manager = self._make_abort_manager(KVPoll.WaitingForInput)
+                self._prepare_worker(manager)
+                chunk = _last_chunk()
+                record = chunk.send_record = manager.send_record(ROOM)
+                record.tail_done = threading.Event()
+                manager.note_send_enqueued(ROOM)
+                if skip:
+                    manager.update_status(ROOM, KVPoll.Failed)
+                    manager._forget_sends(ROOM)
+
+                def abort_in_write(*args, **kwargs):
+                    manager.update_status(ROOM, KVPoll.Failed)
+                    manager._forget_sends(ROOM)
+                    self.assertFalse(record.tail_done.is_set())
+                    return 0
+
+                manager.maybe_send_extra.side_effect = abort_in_write
+                self._run_worker(manager, chunk)
+                self.assertTrue(record.tail_done.is_set())
+                self.assertEqual(manager.send_kvcache.call_count, int(not skip))
+                self.assertEqual(manager.maybe_send_extra.call_count, int(not skip))
+
     def test_abort_during_failed_state_send_never_acks(self):
         """A state send that fails after an ABORT marked the room Failed must
         still withhold the drained ACK."""

@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import time
 from array import array
 from collections import deque
+from copy import copy
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import TYPE_CHECKING, List, Mapping, Optional
@@ -176,7 +178,7 @@ def _uses_write_through_cache(cache: object) -> bool:
     )
 
 
-def _sender_takes_host_indices(sender) -> bool:
+def _sender_takes_host_indices(sender, *, positional_cp=False) -> bool:
     """Whether sender takes host-tensor indices and waits on their copy's event
     itself. CP and shard filtering read the indices on the scheduler before that
     wait, so those paths need a completed host copy even with CP-TP group sharing."""
@@ -185,12 +187,13 @@ def _sender_takes_host_indices(sender) -> bool:
         and sender.kv_mgr.kv_shard_size <= 1
         and not (
             sender.kv_mgr.enable_all_cp_ranks_for_transfer
+            and not positional_cp
             and not get_parallel().enable_dsa_cache_layer_split
         )
     )
 
 
-def _may_send_last_chunk_early(req: Req) -> bool:
+def _may_send_last_chunk_early(req: Req, *, positional_cp=False) -> bool:
     """The part of early-send eligibility every PP stage and rank sees alike: what
     the request asks for and how its sender takes indices."""
     # No pending_bootstrap check: held frees are applied only on the inflight
@@ -202,7 +205,9 @@ def _may_send_last_chunk_early(req: Req) -> bool:
         and req.grammar is None
         and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
         # Without host indices the send would read them on this thread.
-        and _sender_takes_host_indices(req.disagg_kv_sender)
+        and _sender_takes_host_indices(
+            req.disagg_kv_sender, positional_cp=positional_cp
+        )
     )
 
 
@@ -267,6 +272,24 @@ def maybe_release_metadata_buffer(
     if req.metadata_buffer_index >= 0:
         allocator.free(req.metadata_buffer_index)
         req.metadata_buffer_index = -1
+
+
+def _drain_aborted_tail(req: Req) -> None:
+    # A failure verdict (or a local abort) can precede the end of a worker
+    # read. Retain the source pages and metadata until that exact send stops.
+    record = getattr(req, "_pd_tail_record", None)
+    if record is None or not record.queued:
+        return
+    mgr = req.disagg_kv_sender.kv_mgr
+    room = req.bootstrap_room
+    timeout = envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
+    deadline = time.monotonic() + timeout
+    while not record.tail_done.is_set():
+        if room in mgr._deferred_ack_poisoned_rooms or time.monotonic() >= deadline:
+            raise RuntimeError(f"Cannot safely retire early KV send: {req.rid}")
+        record.tail_done.wait(timeout=0.05)
+    if room in mgr._deferred_ack_poisoned_rooms:
+        raise RuntimeError(f"Unsettled early KV write: {req.rid}")
 
 
 def _send_peer(sender):
@@ -786,6 +809,7 @@ class SchedulerDisaggregationPrefillMixin:
                 # Transport notification is best effort; local ownership must
                 # still be released or the next idle invariant check will fail.
                 logger.exception("Failed to notify KV sender of abort for %s", req.rid)
+            _drain_aborted_tail(req)
             try:
                 req.disagg_kv_sender.clear()
             except Exception:
@@ -1356,8 +1380,10 @@ class SchedulerDisaggregationPrefillMixin:
                 self.batch_result_processor._maybe_collect_customized_info(
                     i, req, logits_output
                 )
-                if self.disagg_prefill_early_send_on and _may_send_last_chunk_early(
-                    req
+                if (
+                    self.disagg_prefill_early_send_on
+                    and not _is_npu  # Ascend early send requires radix cache off.
+                    and _may_send_last_chunk_early(req)
                 ):
                     self._checkpoint_holding_frees(req)
                 else:
@@ -1413,6 +1439,8 @@ class SchedulerDisaggregationPrefillMixin:
                         self.disagg_prefill_result_wait_event
                     )
                 if not req.pending_bootstrap:
+                    if _is_npu and req.rid in self.disagg_prefill_early_sent_rids:
+                        self._check_pp_kv_send(req, next_token_id)
                     self.send_kv_chunk(req, last_chunk=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
@@ -1542,7 +1570,10 @@ class SchedulerDisaggregationPrefillMixin:
                 if wait_event is not None:
                     protected_len = req.kv.cache_protected_len
                 if self.handle_pending_bootstrap(req, poll):
-                    if wait_event is not None and req.kv.cache_protected_len > protected_len:
+                    if (
+                        wait_event is not None
+                        and req.kv.cache_protected_len > protected_len
+                    ):
                         req.disagg_kv_sender._early_send_wait_event = wait_event
                     self.send_kv_chunk(req, last_chunk=True)
                 elif (
@@ -1653,6 +1684,7 @@ class SchedulerDisaggregationPrefillMixin:
 
     def handle_inflight_transfer_failure(self: Scheduler, req: Req) -> None:
         """Conclude an inflight request whose KV transfer failed."""
+        _drain_aborted_tail(req)
         error_message = (
             f"Prefill transfer failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
@@ -1844,6 +1876,48 @@ class SchedulerDisaggregationPrefillMixin:
             req.disagg_kv_sender._early_send_wait_event = ev
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
 
+    def _check_pp_kv_send(self: Scheduler, req: Req, next_token_id: int) -> None:
+        sender, room, token = req._pd_tail_send
+        # PP retirement has already waited on this microbatch's forward_done,
+        # including the private D2H copy of the published token.
+        if isinstance(token, torch.Tensor):
+            token = int(token.item())
+        if (
+            sender is not req.disagg_kv_sender
+            or room != req.bootstrap_room
+            or (token is not None and token != next_token_id)
+            or req.start_send_idx != len(req.origin_input_ids)
+        ):
+            raise RuntimeError(f"Early KV metadata disagrees with PP result: {req.rid}")
+        del req._pd_tail_send
+
+    def _prepare_pp_mtp_metadata(
+        self: Scheduler, req: Req, result: GenerationBatchResult
+    ):
+        """Publish the draft data and token on the stream that produced them."""
+        draft = result.next_draft_input
+        # Keep the original request unchanged until the normal PP result.
+        view = copy(req)
+        view.output_topk_p = draft.topk_p[0]
+        view.output_topk_index = draft.topk_index[0]
+        view.hidden_states_tensor = draft.hidden_states[0]
+        view.output_dsa_topk_indices = (
+            draft.dsa_topk_indices[0] if draft.dsa_topk_indices is not None else None
+        )
+        with self.forward_stream_ctx:
+            buffers = self.disagg_metadata_buffers
+            buffers.set_buf(view, device_token=result.next_token_ids)
+            token = async_d2h(buffers.output_ids[req.metadata_buffer_index, :1])
+            ready = self.device_module.Event()
+            ready.record(self.forward_stream)
+        return ready, token
+
+    def _arm_pp_kv_send(self: Scheduler, req: Req) -> None:
+        # The worker retains this record even if abort forgets the room.
+        record = req.disagg_kv_sender.kv_mgr.send_record(req.bootstrap_room)
+        record.tail_done = threading.Event()
+        req._pd_tail_record = record
+
     def _checkpoint_holding_frees(self: Scheduler, req: Req) -> None:
         """Checkpoint a result whose last chunk some PP stage may have sent at forward
         end. That transfer may still read pages the checkpoint's dedup frees, so the
@@ -1907,6 +1981,7 @@ class SchedulerDisaggregationPrefillMixin:
         *,
         first_output_id: Optional[int] = None,
         send_aux: bool = True,
+        npu_early: bool = False,
     ) -> None:
         """Send the request's KV from start_send_idx up to end_idx to decode. A
         send ending before the input does stops at the protected prefix and a
@@ -1948,7 +2023,9 @@ class SchedulerDisaggregationPrefillMixin:
         # host-tensor indices waits on their copy's event itself. CP and shard
         # filtering read the indices on the scheduler before that wait, so those
         # paths need a completed host copy even with CP-TP group sharing.
-        host_indices = _sender_takes_host_indices(sender)
+        # The NPU path admits only whole DSA sends. All-CP slicing here
+        # uses positions, never values, before the worker waits on the copy.
+        host_indices = _sender_takes_host_indices(sender, positional_cp=npu_early)
 
         def page_indices_of(kv_indices: torch.Tensor):
             """The pages a send takes, and the same pages for the page-move
@@ -1970,7 +2047,7 @@ class SchedulerDisaggregationPrefillMixin:
         state_types = ()
         if last_chunk:
             try:
-                if send_aux:
+                if send_aux and not npu_early:
                     if first_output_id is not None:
                         self.disagg_metadata_buffers.set_buf(req, first_output_id)
                     else:
@@ -2040,6 +2117,12 @@ class SchedulerDisaggregationPrefillMixin:
                 # (decode_prefix_len, page-aligned), and its rows for a prefix
                 # still being restored point at no page yet: send only the
                 # suffix, positionally matching decode's _dsa_pages_payload.
+                if npu_early and host_indices:
+                    return state_page_indices(
+                        self.req_to_token_pool.req_to_token[
+                            req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
+                        ]
+                    )
                 return suffix_page_indices(
                     self.req_to_token_pool.req_to_token,
                     req.kv.req_pool_idx,

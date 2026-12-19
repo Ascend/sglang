@@ -11,6 +11,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.checksum import is_health_check_req
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
@@ -300,6 +301,34 @@ class SchedulerPPMixin:
         ):
             return False
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        if _is_npu:
+            # Opt in only on Mooncake. Its layer-id pairing maps the DSA
+            # state and the tail stage's appended NEXTN entries separately.
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+            p = get_parallel()
+            return (
+                envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.is_set()
+                and get_disagg().disaggregation_transfer_backend == "mooncake"
+                and get_disagg().disaggregation_decode_allocation_policy
+                != "prefill_complete"
+                and p.pp_async_batch_depth == 0
+                and p.attn_tp_size == 1
+                and not p.enable_cp_tp_group_sharing
+                and not p.enable_dsa_cache_layer_split
+                and self.disable_radix_cache
+                and not self.enable_staging
+                and not self.enable_unified_cache_external_linker
+                and self.kv_checksum_computer is None
+                and self.spec_algorithm == SpeculativeAlgorithm.EAGLE
+                and kv_mgr.is_mla_backend
+                and not kv_mgr.is_hybrid_mla_backend
+                and kv_mgr.enable_deferred_decode_kv_release
+                and kv_mgr.deferred_bootstrap is None
+                and kv_mgr.kv_shard_size == 1
+                and (p.attn_cp_size == 1 or kv_mgr.enable_all_cp_ranks_for_transfer)
+                and set(kv_mgr.kv_args.state_types) == {StateType.DSA}
+            )
         return (
             get_disagg().disaggregation_transfer_backend == "mooncake"
             and isinstance(self.tree_cache, UnifiedRadixCache)
@@ -311,7 +340,6 @@ class SchedulerPPMixin:
             and not self.enable_staging
             and not self.enable_unified_cache_external_linker
             and not self.spec_algorithm.is_eagle()
-            and not _is_npu
         )
 
     def _pp_pd_early_send_eligible(self: Scheduler, batch: ScheduleBatch, req: Req):
@@ -324,12 +352,76 @@ class SchedulerPPMixin:
             and req.metadata_buffer_index >= 0
             and req.discard_output_reason is None
             and not is_aborted(req)
-            and _may_send_last_chunk_early(req)
+            and _may_send_last_chunk_early(req, positional_cp=_is_npu)
         )
+
+    def _pp_pd_npu_early_send(self: Scheduler, batch, result, launch_event):
+        """Enqueue a single complete extend and return its extra retirement fence."""
+        if (
+            launch_event is None
+            or len(batch.reqs) != 1
+            or batch.chunked_req is not None
+            or not batch.forward_mode.is_extend()
+            or result.side_stream_done is not None
+            or result.routed_experts_output is not None
+            or result.indexer_topk_output is not None
+            or result.forward_auxiliary_output is not None
+            or result.auxiliary_host_output is not None
+        ):
+            return
+        req = batch.reqs[0]
+        sender = req.disagg_kv_sender
+        mgr = sender.kv_mgr
+        logits = result.logits_output
+        if (
+            req.start_send_idx != 0
+            or req.extend_end != len(req.origin_input_ids)
+            or req.output_ids
+            or req.customized_info
+            or req.is_retracted
+            or req.return_routed_experts
+            or req.return_indexer_topk
+            or is_health_check_req(req)
+            or not req.bootstrap_room
+            or not req.bootstrap_host
+            or req.rid in self.disagg_prefill_early_sent_rids
+            or mgr.is_dummy_cp_rank
+            or mgr.request_status.get(req.bootstrap_room) != KVPoll.WaitingForInput
+            or sender.get_max_transfer_tokens() is not None
+            or sender._early_send_wait_event is not None
+            or mgr.send_counts(req.bootstrap_room) != (0, 0)
+            or not mgr.has_full_dsa_decode_peer(req.bootstrap_room)
+            or (
+                logits is not None
+                and (
+                    logits.auxiliary_device_output is not None
+                    or logits.sampling_mask_output is not None
+                    or logits.customized_info is not None
+                )
+            )
+        ):
+            return
+        if not self.pp_group.is_last_rank:
+            self._pp_pd_send_last_chunk_early(req, launch_event, None)
+            return
+
+        draft = result.next_draft_input
+        if (
+            result.next_token_ids is None
+            or result.next_token_ids.numel() != 1
+            or draft is None
+            or draft.topk_p is None
+            or draft.topk_index is None
+            or draft.hidden_states is None
+        ):
+            return
+        ready, token = self._prepare_pp_mtp_metadata(req, result)
+        self._pp_pd_send_last_chunk_early(req, ready, token)
+        return ready
 
     def _pp_pd_early_send_last_chunks(
         self: Scheduler, batch: ScheduleBatch, result, launch_event
-    ) -> None:
+    ) -> Optional[torch.Event]:
         """Send the last KV chunk of each request batch finishes when this stage's
         forward of it ends, not when its result returns pp_size - 1 micro-batches
         later. A non-last stage sends now, fenced on the forward, without aux; the
@@ -341,6 +433,8 @@ class SchedulerPPMixin:
         ]
         if not reqs:
             return
+        if _is_npu:
+            return self._pp_pd_npu_early_send(batch, result, launch_event)
         if not self.pp_group.is_last_rank:
             pp_size = get_parallel().pp_size
             last_stage_layers = range(
@@ -403,18 +497,31 @@ class SchedulerPPMixin:
                     self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
 
     def _pp_pd_send_last_chunk_early(
-        self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
+        self: Scheduler,
+        req: Req,
+        wait_event,
+        first_output_id: Optional[Union[int, torch.Tensor]],
     ) -> None:
+        sender = req.disagg_kv_sender
+        if _is_npu:
+            self._arm_pp_kv_send(req)
         if wait_event is not None:
-            # Consumed by the first transfer chunk; the worker waits before reading.
-            req.disagg_kv_sender._early_send_wait_event = wait_event
-        self._send_kv_chunk(
-            req,
-            last_chunk=True,
-            end_idx=len(req.origin_input_ids),
-            first_output_id=first_output_id,
-            send_aux=first_output_id is not None,
-        )
+            sender._early_send_wait_event = wait_event
+        try:
+            self._send_kv_chunk(
+                req,
+                last_chunk=True,
+                end_idx=len(req.origin_input_ids),
+                first_output_id=None if _is_npu else first_output_id,
+                send_aux=first_output_id is not None,
+                **({"npu_early": True} if _is_npu else {}),
+            )
+        finally:
+            if _is_npu:
+                # A concurrent abort may have prevented send() consuming it.
+                sender._early_send_wait_event = None
+        if _is_npu:
+            req._pd_tail_send = (sender, req.bootstrap_room, first_output_id)
         self.disagg_prefill_early_sent_rids.add(req.rid)
         stats = self.disagg_prefill_early_send_stats
         stats["early"] += 1
@@ -488,7 +595,11 @@ class SchedulerPPMixin:
 
                 # Checkpoints may rebind an older row to a previously launched
                 # forward's slots. Later launches have no slots in the tree yet.
-                self.disagg_prefill_result_wait_event = self.launch_event
+                # Disabled radix cannot rebind a row. Keep that result path
+                # independent of unrelated, more recent forwards.
+                self.disagg_prefill_result_wait_event = (
+                    None if self.disable_radix_cache else self.launch_event
+                )
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
@@ -537,9 +648,13 @@ class SchedulerPPMixin:
                         self.last_rank_comm_queue,
                     )
                     if early_send:
-                        self._pp_pd_early_send_last_chunks(
+                        ready = self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event
                         )
+                        if ready is not None:
+                            # Extend only local retirement through the metadata
+                            # copies. The original output relay retains its event.
+                            self.mb_metadata[mb_id].forward_done = ready
                 if early_send:
                     self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:

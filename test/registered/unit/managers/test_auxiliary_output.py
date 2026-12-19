@@ -459,6 +459,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
         prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
         checkpoint_disagg_prefill=Mock(),
         disagg_prefill_early_send_on=False,
+        disagg_prefill_result_wait_event=None,
         send_kv_chunk=Mock(),
         metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
         maybe_send_health_check_signal=Mock(),

@@ -174,6 +174,8 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         sched.disaggregation_mode = DisaggregationMode.PREFILL
         sched.req_to_metadata_buffer_idx_allocator = Mock()
         sched.init_pp_loop_state = Mock()
+        sched.launch_event = None
+        sched.disable_radix_cache = False
         sched.pp_loop_size = 1
         sched.pause_state = PauseState()
         sched.pp_group = SimpleNamespace(

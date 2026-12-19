@@ -1532,7 +1532,7 @@ SGLang supports various environment variables that can be used to configure its 
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Send each PP prefill stage's last KV chunk when its forward ends on verified Mooncake layouts with UnifiedRadixCache. Enabled by default; set to <code>0</code> as a kill switch. If any PP stage disables it or uses an unsupported layout, all stages keep the regular send path.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Send each PP prefill stage's last KV chunk when its forward ends on verified Mooncake layouts with UnifiedRadixCache. Enabled by default for those layouts. On Ascend, explicitly set <code>1</code> for synchronous PP with the Mooncake PD backend, NEXTN, DSA, all-CP transfer and radix cache disabled. Only complete single-request extends with a full-model decode peer qualify. Set <code>0</code> to disable. If any PP stage disables it or uses an unsupported layout, all stages keep the regular send path.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
     <tr>
