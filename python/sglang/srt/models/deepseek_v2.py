@@ -1670,7 +1670,17 @@ class DeepseekV2MoE(nn.Module):
         )
 
         fuse_npu_mega_moe_shared = False
-        if (
+        if _is_npu and getattr(self.experts, "_deepgemm_packed", False):
+            if sbo_enabled_flag or self.is_nextn:
+                raise ValueError("Unexpected shared overlap or draft layer")
+            if not hasattr(self.experts, "_deepgemm_shared"):
+                from sglang.srt.hardware_backend.npu.moe.deepgemm_moe import (
+                    pack_shared_weights,
+                )
+
+                pack_shared_weights(self)
+            fuse_npu_mega_moe_shared = True
+        elif (
             _is_npu
             and getattr(self.experts, "_dsv41_a3", False)
             and get_moe_a2a_backend().is_ascend_ops()
