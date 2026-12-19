@@ -76,7 +76,7 @@ jobs:
           provenance: false
           sbom: false
           build-args: |
-            SGLANG_KERNEL_NPU_TAG=2026.12.0.post7
+            SGLANG_KERNEL_NPU_TAG=2026.12.0.test2
             CANN_VERSION=9.2.0
             DEVICE_TYPE=${{ matrix.device_type }}
 
