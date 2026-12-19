@@ -22,7 +22,7 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
 import msgspec
@@ -914,6 +914,40 @@ def _compute_triplet(
     return coefficients
 
 
+_NPU_MHC_AI_CORES = 32
+_FLASH_MHC_MULT = 4
+_FLASH_MHC_HIDDEN = 5120
+
+
+@lru_cache(maxsize=1)
+def _has_npu_mega_mhc() -> bool:
+    """The Ascend kernel partitions each launch across a fixed number of AI cores."""
+    try:
+        import deep_gemm
+    except (ImportError, OSError):
+        return False
+    return (
+        callable(getattr(deep_gemm, "mega_mhc", None))
+        and callable(getattr(deep_gemm, "get_num_sms", None))
+        and deep_gemm.get_num_sms() == _NPU_MHC_AI_CORES
+    )
+
+
+def _can_use_npu_decode_mhc(cfg: HcConfig, y: torch.Tensor) -> bool:
+    return (
+        envs.SGLANG_NPU_DSV41_MEGA_MHC_DECODE.get()
+        and cfg.pre_from_prev
+        and not cfg.cp_prefill
+        and cfg.mult == _FLASH_MHC_MULT
+        and cfg.hidden == _FLASH_MHC_HIDDEN
+        and y.dtype == torch.bfloat16
+        and y.is_contiguous()
+        and is_npu_arch35()
+        and not is_batch_invariant_mode_enabled()
+        and _has_npu_mega_mhc()
+    )
+
+
 def _can_use_mega_mhc(cfg: HcConfig) -> bool:
     """Opt-in single-pass Mega-mHC prefill.
 
@@ -997,21 +1031,25 @@ def _post_fusion(
         next is not None
         and next.norm_fusable
         and next.hc is not None
-        and next.extend
-        and _can_use_mega_mhc(cfg)
         and y.shape[0] > 0
+        and (
+            (next.extend and _can_use_mega_mhc(cfg))
+            or (_is_npu and not next.extend and _can_use_npu_decode_mhc(cfg, y))
+        )
     ):
         if _is_hip:
             return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)
         next_hc = next.hc
         y_fp8 = y_sf = moe_input = None
-        if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
+        # Keep the existing NPU quantization policy. DeepGEMM-Ascend's FP8
+        # epilogue uses a different scale algorithm.
+        if not _is_npu and next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
             y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
                 *y.shape,
                 y.device,
                 flashinfer=deepgemm_pair_takes_flashinfer(),
             )
-        elif next.mega_moe_input is not None:
+        elif not _is_npu and next.mega_moe_input is not None:
             moe_input = next.mega_moe_input(y)
         updated, normalized, stats = mhc_mega_boundary(
             y,

@@ -236,7 +236,8 @@ from sglang.srt.utils.custom_op import register_custom_op
 if _is_npu:
     import torch_npu
 
-    from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3, is_npu_arch35
 
 
 class MhcOps(NamedTuple):
@@ -310,6 +311,12 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     )
 
 
+# Ascend 950, B062. Transpose BMM regresses at 320 rows, but Q/KV
+# overlap still helps through that verify bucket.
+_NPU_WO_A_BMM_MAX_ROWS = 256
+_NPU_QUERY_OVERLAP_MAX_ROWS = 320
+_FLASH_WO_A_SHAPE = (8, 1024, 4096)  # local groups, output rank, group width
+_NPU_DSPARK_BF16_WO_A = _is_npu and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get()
 _NPU_BF16_WO_A_GEMM = _is_npu and envs.SGLANG_OPT_NPU_BF16_WO_A_GEMM.get()
 _HC_PRENORM_DEEPGEMM_MIN_TOKENS = 1024
 
@@ -628,17 +635,27 @@ def _apply_wo_a_bf16_matmul(
     ):
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 
-        if is_npu_arch22():
-            if o.is_contiguous():
-                import torch_npu
+        small_verify = (
+            is_target_verify
+            and _NPU_DSPARK_BF16_WO_A
+            and is_npu_arch35()
+            and o.shape[0] <= _NPU_WO_A_BMM_MAX_ROWS
+            and wo_a.shape == _FLASH_WO_A_SHAPE
+            and o.shape[1:] == (wo_a.shape[0], wo_a.shape[2])
+            and not is_batch_invariant_mode_enabled()
+        )
+        arch22 = is_npu_arch22()
+        if (arch22 or small_verify) and o.is_contiguous():
+            import torch_npu
 
-                return torch_npu.npu_transpose_batchmatmul(
-                    o,
-                    wo_a,
-                    perm_x1=(1, 0, 2),
-                    perm_x2=(0, 2, 1),
-                    perm_y=(1, 0, 2),
-                )
+            return torch_npu.npu_transpose_batchmatmul(
+                o,
+                wo_a,
+                perm_x1=(1, 0, 2),
+                perm_x2=(0, 2, 1),
+                perm_y=(1, 0, 2),
+            )
+        if arch22:
             return torch.bmm(o.transpose(0, 1), wo_a.transpose(1, 2)).transpose(0, 1)
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
@@ -1062,6 +1079,13 @@ class MqaAttentionBase(nn.Module):
         self._dsv41_a3 = _is_npu and is_dsv41_a3(config)
         self.attn_tp_rank: int = get_parallel().attn_tp_rank
         self.attn_tp_size: int = get_parallel().attn_tp_size
+        self._overlap_verify_query = (
+            _is_npu
+            and self.is_dsv41
+            and envs.SGLANG_NPU_DSV41_VERIFY_OVERLAP.get()
+            and self.attn_tp_size == 1
+            and is_npu_arch35()
+        )
 
         self.layer_id = layer_id
         self.dim = config.hidden_size
@@ -1278,8 +1302,6 @@ class MqaAttentionBase(nn.Module):
             return self.n_local_heads
 
         if _is_npu and self.is_dsv41:
-            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
             # A3 BF16 SMLA accepts the per-rank width (e.g. TP16/DP8: 32).
             # The A5 mixed-quant kernel retains its existing 64-head padding.
             if not is_npu_arch35():
@@ -2332,6 +2354,17 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _project_npu_query(self, q_for_wqb, cos, sin):
+        """Project and rotate Q independently of the KV cache write."""
+        q, _ = self.wq_b(q_for_wqb)
+        q = q.view(-1, self.n_local_heads, self.head_dim)
+        if self.q_head_norm:
+            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            q, None, cos, sin, qk_nope_dim=self.qk_nope_head_dim
+        )
+        return q
+
     def _forward_prepare(
         self,
         x: torch.Tensor,
@@ -2355,6 +2388,7 @@ class MQALayer(MqaAttentionBase):
 
         use_cp = is_cp_active(forward_batch)
         kv: Optional[torch.Tensor]
+        query_stream = None
 
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_fp8,
@@ -2578,27 +2612,40 @@ class MQALayer(MqaAttentionBase):
                 q_lora = self.q_norm(q_lora)
                 q_for_wqb = q_lora
 
+            can_overlap = self.alt_streams and not use_cp and qkv_a is not None
             use_kv_overlap = (
                 self._dsv41_a3
-                and self.alt_streams is not None
-                and len(self.alt_streams) > 0
-                and not use_cp
-                and qkv_a is not None
+                and can_overlap
                 and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
             )
-            if use_kv_overlap:
-                cur_s = torch.npu.current_stream()
-                stream_kv = self.alt_streams[0]
+            use_query_overlap = (
+                self._overlap_verify_query
+                and can_overlap
+                and forward_batch.forward_mode.is_target_verify()
+                and q_out is None
+                and x.dtype == torch.bfloat16
+                and 0 < x.shape[0] <= _NPU_QUERY_OVERLAP_MAX_ROWS
+            )
+            if use_kv_overlap or use_query_overlap:
+                main_stream = torch.npu.current_stream()
+                side_stream = self.alt_streams[0]
                 cos4, sin4 = self._get_npu_rope_position_cache(
                     forward_batch, positions, x.dtype, inverse=False
                 )
-                stream_kv.wait_stream(cur_s)
-                kv_slice = qkv_a[..., self.q_lora_rank :]
-                qkv_a.record_stream(stream_kv)
-                cos4.record_stream(stream_kv)
-                sin4.record_stream(stream_kv)
-                with torch.npu.stream(stream_kv):
-                    kv = self.kv_norm(kv_slice)
+                side_stream.wait_stream(main_stream)
+                if use_query_overlap:
+                    # Keep KV, compressor and indexer ordered on the main stream.
+                    # Join Q only after the indexer, just before attention.
+                    query_stream = side_stream
+                    with torch.npu.stream(query_stream):
+                        q = self._project_npu_query(q_for_wqb, cos4, sin4)
+                else:
+                    qkv_a.record_stream(side_stream)
+                    cos4.record_stream(side_stream)
+                    sin4.record_stream(side_stream)
+
+                with torch.npu.stream(side_stream) if use_kv_overlap else nullcontext():
+                    kv = self.kv_norm(qkv_a[..., self.q_lora_rank :])
                     Dsv4NpuRoPE.apply_rotary_mul_inplace(
                         kv.unsqueeze(1),
                         None,
@@ -2607,22 +2654,11 @@ class MQALayer(MqaAttentionBase):
                         qk_nope_dim=self.qk_nope_head_dim,
                     )
                     attn_backend.store_cache(
-                        layer_id=self.layer_id,
-                        swa_k=kv,
-                        forward_batch=forward_batch,
+                        layer_id=self.layer_id, swa_k=kv, forward_batch=forward_batch
                     )
-                q, _ = self.wq_b(q_for_wqb)
-                q = q.view(-1, self.n_local_heads, self.head_dim)
-                if self.q_head_norm:
-                    q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-                Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                    q,
-                    None,
-                    cos4,
-                    sin4,
-                    qk_nope_dim=self.qk_nope_head_dim,
-                )
-                cur_s.wait_stream(stream_kv)
+                if use_kv_overlap:
+                    q = self._project_npu_query(q_for_wqb, cos4, sin4)
+                    main_stream.wait_stream(side_stream)
             else:
                 q, _ = self.wq_b(q_for_wqb)
                 q = q.view(-1, self.n_local_heads, self.head_dim)
@@ -2790,6 +2826,9 @@ class MQALayer(MqaAttentionBase):
                         self.compressor,
                     )
 
+        if query_stream is not None:
+            main_stream.wait_stream(query_stream)
+            q.record_stream(main_stream)
         return q, kv
 
     def _forward_real_rows(

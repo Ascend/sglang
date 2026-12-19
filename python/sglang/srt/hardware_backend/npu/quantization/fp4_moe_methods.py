@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
 )
@@ -164,6 +165,17 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
                 "not match w2_weight_scale_inv."
             )
 
+        if envs.SGLANG_NPU_DSV41_DEEPGEMM_MOE.get() and not getattr(
+            layer, "is_draft", False
+        ):
+            from sglang.srt.hardware_backend.npu.moe.deepgemm_moe import (
+                pack_routed_weights,
+            )
+
+            pack_routed_weights(
+                layer, up_first=getattr(self, "load_up_proj_weight_first", False)
+            )
+            return
         nz_format = NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
         process_npu_fp4_expert_weights(layer, npu_format=nz_format)
         layer.w13_weight_scale_inv = torch.nn.Parameter(

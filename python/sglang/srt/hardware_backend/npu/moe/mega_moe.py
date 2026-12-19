@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 a3_mhc_pre = ContextVar("a3_mhc_pre", default=None)
 _a3_verify_masks = ContextVar("a3_verify_masks", default=None)
 _BUFFER_NAME = "ascend_ops_mega_moe"
+_MXFP8_DISPATCH_QUANT_MODE = 4
 _MASK_CACHE_ATTR = "_npu_mega_moe_active_masks"
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
@@ -86,15 +87,20 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
         return buffer
 
     buffers = get_buffer(_BUFFER_NAME, dict)
-    geometry = dict(
+    shape = dict(
         num_experts=config.num_experts,
         num_topk=state.topk_ids.shape[1],
         hidden=config.hidden_size,
         intermediate_hidden=config.intermediate_size_per_partition,
-        dispatch_quant_mode=quant_mode,
-        dispatch_quant_out_dtype=quant_dtype,
     )
     capacity = state.buffer_capacity
+    use_deepgemm = getattr(layer, "_deepgemm_packed", False)
+    # A process group can only register one provider's symmetric buffer.
+    geometry = dict(
+        shape, dispatch_quant_mode=quant_mode, dispatch_quant_out_dtype=quant_dtype
+    )
+    if use_deepgemm:
+        geometry["provider"] = "deep_gemm"
     registered = buffers.get(state.group)
     if registered is None:
         # The CANN provider looks up an initialized HCCL communicator.
@@ -102,15 +108,25 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
         rank = torch.distributed.get_rank(state.group)
         if not backend.get_hccl_comm_name(rank, init_comm=True):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        _, create_buffer = _mega_moe_ops()
         if hasattr(torch, "npu"):
             torch.npu.empty_cache()
-        buffer = create_buffer(
-            state.group,
-            num_max_tokens_per_rank=capacity,
-            max_recv_token_num=0,
-            **geometry,
-        )
+        if use_deepgemm:
+            import deep_gemm
+
+            buffer = deep_gemm.SymmBuffer(
+                state.group,
+                num_max_tokens_per_rank=capacity,
+                num_shared_experts=1,
+                **shape,
+            )
+        else:
+            _, create_buffer = _mega_moe_ops()
+            buffer = create_buffer(
+                state.group,
+                num_max_tokens_per_rank=capacity,
+                max_recv_token_num=0,
+                **geometry,
+            )
         buffers[state.group] = _BufferRegistration(buffer, geometry, capacity)
     else:
         buffer = registered.handle
@@ -966,6 +982,20 @@ def run_mega_moe(
                 parts.append(out_c)
         return torch.cat(parts, dim=0) if parts else x.new_empty((0, x.shape[1]))
 
+    if getattr(config.layer, "_deepgemm_packed", False):
+        from sglang.srt.hardware_backend.npu.moe.deepgemm_moe import run_deepgemm_moe
+
+        buffer = _get_symm_buffer(
+            config.layer,
+            x,
+            config,
+            state,
+            _MXFP8_DISPATCH_QUANT_MODE,
+            torch.float8_e4m3fn,
+            is_arch35=True,
+        )
+        return run_deepgemm_moe(x, config, state, buffer)
+
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
@@ -988,7 +1018,7 @@ def run_mega_moe(
     quantized = False
     int4 = False
     if is_arch35 and isinstance(kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod)):
-        quant_mode, quant_dtype = 4, torch.float8_e4m3fn
+        quant_mode, quant_dtype = _MXFP8_DISPATCH_QUANT_MODE, torch.float8_e4m3fn
         w13, s13, b13 = _arch35_expert_args(layer, "w13")
         w2, s2, b2 = _arch35_expert_args(layer, "w2")
         if isinstance(kernel, NPUW4A8MXFP4MoEMethod):

@@ -1374,6 +1374,10 @@ class Envs:
     # the vendored arch22 ascendc op and standard NPU TopK contract are active.
     # Opt-in for A/B; unsupported configurations fall back to the full prep path.
     SGLANG_NPU_MEGA_MOE_FAST_PREP = EnvBool(False)
+    # Ascend 950 target verification and decode, using DeepGEMM-Ascend.
+    SGLANG_NPU_DSV41_MEGA_MHC_DECODE = EnvBool(False)
+    SGLANG_NPU_DSV41_DEEPGEMM_MOE = EnvBool(False)
+    SGLANG_NPU_DSV41_VERIFY_OVERLAP = EnvBool(False)
     # Optional A3 DeepSeek-V4.1 fusions.
     SGLANG_NPU_MEGA_MOE_FUSE_SHARED_EXPERT = EnvBool(False)
     SGLANG_NPU_A3_FUSED_ENGRAM_GATE = EnvBool(False)
