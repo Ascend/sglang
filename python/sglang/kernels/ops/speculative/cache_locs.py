@@ -699,15 +699,26 @@ def assign_extend_cache_locs_uniform_func(
         )
         return out_cache_loc
 
-    # NPU / CPU platforms: fall back to the end_offset-tensor path.
+    # NPU and CPU handle the optional outputs outside the cache lookup.
     assert full_v2p is None, "fused write translation requires a Triton device"
-    if positions_out is not None:
-        positions_out.copy_(
-            start_offset.to(torch.int64).view(-1, 1)
-            + torch.arange(draft_token_num, device=start_offset.device)
-        )
     if anchor_out is not None:
         anchor_out[:, 0].copy_(anchor_src.view(-1))
+
+    # Some Ascend cache_loc_update kernels copy only 16 slots per request.
+    use_index_select = _is_npu and draft_token_num > 16
+    if use_index_select or positions_out is not None:
+        positions = torch.add(
+            start_offset.long().view(-1, 1),
+            torch.arange(draft_token_num, device=start_offset.device),
+            out=positions_out,
+        )
+        if use_index_select:
+            # Cast before multiplying: the flat index can exceed int32 even
+            # when the slot IDs stored in the request table fit in int32.
+            row_offsets = req_pool_indices.long().view(-1, 1) * req_to_token.shape[1]
+            indices = (row_offsets + positions).flatten()
+            return req_to_token.flatten().index_select(0, indices)
+
     return assign_extend_cache_locs_func(
         req_pool_indices=req_pool_indices,
         req_to_token=req_to_token,
