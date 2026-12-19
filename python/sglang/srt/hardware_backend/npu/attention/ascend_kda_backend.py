@@ -15,6 +15,12 @@ from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.glm5next import (
+    glm5next_kda_gate_beta,
+    glm5next_qk_l2norm,
+    is_glm5next_a3_kda_gate_beta_fusion_enabled,
+    is_glm5next_a3_kda_glue_fusion_enabled,
+)
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
@@ -342,12 +348,14 @@ class _AscendKDAExtendKernel:
     ):
         chunk_size = 64
         if flash_plan is None:
-            q = l2norm_fwd(q.contiguous())
-            k = l2norm_fwd(k.contiguous())
+            if is_glm5next_a3_kda_glue_fusion_enabled():
+                q, k = glm5next_qk_l2norm(q, k)
+            else:
+                q = l2norm_fwd(q.contiguous())
+                k = l2norm_fwd(k.contiguous())
             v = v.contiguous()
             g = g.contiguous()
             beta = beta.contiguous()
-
         num_sequences = query_start_loc.shape[0] - 1
         if flash_plan is not None and flash_plan.reuse_slots:
             source_indices, gather_indices = self._flash_slots(
@@ -715,6 +723,17 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         """Activate raw gate and beta projections in FP32 for Ascend prefill."""
         if g.ndim == 3:
             g = g.unflatten(-1, (-1, layer.head_k_dim))
+        if is_glm5next_a3_kda_gate_beta_fusion_enabled():
+            fused = glm5next_kda_gate_beta(
+                g,
+                layer.A_log,
+                beta,
+                layer.head_k_dim,
+                gate_bias=layer.dt_bias,
+                lower_bound=layer.lower_bound,
+            )
+            if fused is not None:
+                return fused[0], fused[1], None, None
         preactivated_g = fused_kda_gate(
             g.flatten(-2),
             layer.A_log,
