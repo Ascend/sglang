@@ -130,7 +130,7 @@ RUN ${PIP_INSTALL} \
     evalscope \
     pytest \
     msgpack \
-    cannbot-dsl==0.8.0
+    cannbot-dsl==0.8.5
 
 ### Install PyTorch and PTA
 RUN set -eux; \
