@@ -135,6 +135,7 @@ def scatter_final_ssm_state(
         final_state.index_select(0, valid_positions).to(dtype=ssm_states.dtype),
     )
 
+
 @dataclass
 class _FlashKDAPrefillPlan:
     cu_seqlens: torch.Tensor
@@ -155,6 +156,7 @@ def _zs_target_prefill() -> bool:
     return getattr(backend, "is_draft_worker", True) is False and getattr(
         metadata, "zs_cp64", False
     )
+
 
 class _AscendKDAExtendKernel:
     """Ascend-only KDA prefill decomposition backed by sgl-kernel-npu."""

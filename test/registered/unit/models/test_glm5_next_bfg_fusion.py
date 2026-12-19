@@ -332,9 +332,6 @@ class TestNpuLayerRunwayThrottle(CustomTestCase):
             patch.object(
                 glm5_next, "is_moe_input_scattered_across_dp_ranks", return_value=False
             ),
-            patch.object(
-                glm5_next, "cp_moe_fp8_transport_supported", return_value=False
-            ),
         ):
             with patch.object(glm5_next, "is_npu", return_value=False):
                 model_cpu = glm5_next.Glm5NextModel(config=cfg)
@@ -394,11 +391,7 @@ class TestGlm5NextKdaCpTransport(CustomTestCase):
             patch.object(glm5_next, "is_npu", return_value=True),
             patch.object(glm5_next, "linear_attn_parallel_group", return_value="tp"),
             patch.object(glm5_next, "linear_attn_tp_size", return_value=16),
-            patch.object(
-                glm5_next,
-                "resolve_cp_transport_policy",
-                return_value=glm5_next.CpTransportPolicy.ATTN_CP_EQUAL,
-            ),
+            patch.object(glm5_next, "_cp_gathers_over_attn_cp", return_value=True),
             get_parallel().override(**base_parallel),
         ):
             self.assertFalse(glm5_next._kda_cp_o_proj_alltoall_supported())
@@ -406,11 +399,7 @@ class TestGlm5NextKdaCpTransport(CustomTestCase):
         # Flag on: CP16 supported; non-NPU and cp=1 gated out
         with (
             envs.SGLANG_OPT_GLM53_KDA_O_PROJ_ALLTOALL.override(True),
-            patch.object(
-                glm5_next,
-                "resolve_cp_transport_policy",
-                return_value=glm5_next.CpTransportPolicy.ATTN_CP_EQUAL,
-            ),
+            patch.object(glm5_next, "_cp_gathers_over_attn_cp", return_value=True),
         ):
             with (
                 patch.object(glm5_next, "is_npu", return_value=True),
@@ -1012,7 +1001,6 @@ class TestGlm5NextKdaNpuW8A8(CustomTestCase):
 
     @torch.no_grad()
     def test_npu_w8a8_padding_and_accuracy(self):
-        from sglang.srt.hardware_backend.npu.quantization import linear_method_npu as lm
         from sglang.srt.hardware_backend.npu.quantization import linear_utils as lu
         from sglang.srt.hardware_backend.npu.utils import _is_nz_aligned
 
@@ -1086,15 +1074,15 @@ class TestGlm5NextKdaNpuW8A8(CustomTestCase):
 
                 with (
                     patch.object(
-                        lm,
-                        "npu_quant_ops",
-                        SimpleNamespace(dynamic_quant=_fake_dynamic_quant),
+                        torch.ops.npu,
+                        "npu_dynamic_quant",
+                        side_effect=_fake_dynamic_quant,
                         create=True,
                     ),
                     patch.object(
-                        lm,
-                        "npu_matmul_ops",
-                        SimpleNamespace(quant_matmul=_fake_quant_matmul),
+                        torch.ops.npu,
+                        "npu_quant_matmul",
+                        side_effect=_fake_quant_matmul,
                         create=True,
                     ),
                 ):

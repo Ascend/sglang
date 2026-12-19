@@ -57,8 +57,7 @@ from sglang.srt.layers.layer_boundary import (
     is_dense_ffn_fully_dp,
 )
 from sglang.srt.layers.layer_boundary.layout import (
-    CpTransportPolicy,
-    resolve_cp_transport_policy,
+    _cp_gathers_over_attn_cp,
     token_axis_sizes,
 )
 from sglang.srt.layers.layer_boundary.residual import access as residual_access
@@ -169,6 +168,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import BumpAllocator, LazyValue
+from sglang.srt.utils.device import get_device_capability
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if _use_aiter_gfx95:
@@ -1242,7 +1242,7 @@ def _kda_cp_o_proj_alltoall_supported() -> bool:
         and not layernorm_sp.layernorm_sp_enabled()
         and linear_attn_parallel_group() == "tp"
         and linear_attn_tp_size() == p.attn_cp_size
-        and resolve_cp_transport_policy() is CpTransportPolicy.ATTN_CP_EQUAL
+        and _cp_gathers_over_attn_cp()
     )
 
 

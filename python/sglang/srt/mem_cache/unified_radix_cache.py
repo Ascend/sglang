@@ -2806,7 +2806,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def _prefetch_coalesce_sig(
         self, last_host_node_id: NodeId, prefetch_key: RadixKey
     ) -> Optional[tuple]:
-        media_identity = prefetch_key.media_identity
+        media_identity = getattr(prefetch_key, "media_identity", None)
         if (
             getattr(media_identity, "boundaries", None)
             or len(prefetch_key.token_ids) < self.page_size
@@ -2816,7 +2816,7 @@ class UnifiedRadixCache(BasePrefixCache):
             last_host_node_id,
             prefetch_key.extra_key,
             prefetch_key.cache_salt,
-            prefetch_key.request_cache_salt,
+            getattr(prefetch_key, "request_cache_salt", None),
             tuple(prefetch_key.token_ids[: self.page_size]),
         )
 

@@ -67,6 +67,14 @@ def _make_dsa_backend(
     def _base_init(self, runner, speculative_step_id=0):
         self.page_size = 128
         self.use_dsa = True
+        self.dsa_dcp_target = False
+        self.is_hybrid_swa = False
+        self.use_sliding_window_kv_pool = False
+        self.use_flash_mla = False
+        self.use_paged_mtp = False
+        self.use_fias_v2_bsnd = False
+        self.use_quant_flash_attn = False
+        self.is_draft_worker = False
 
     with patch.object(AscendAttnBackend, "__init__", _base_init):
         backend = AscendDSAAttnBackend(model_runner)
