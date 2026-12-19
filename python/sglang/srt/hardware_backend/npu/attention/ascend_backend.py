@@ -4485,19 +4485,36 @@ class AscendAttnBackend(AttentionBackend):
 
                     pre_tokens = layer.sliding_window_size
                     # A model window getter may already exclude the query token.
-                    if sinks is None and (
-                        pre_tokens != self.sliding_window_size
-                        or pre_tokens + 1 != self.configured_sliding_window_size
-                    ):
-                        pre_tokens -= 1
+                    if sinks is None:
+                        if (
+                            pre_tokens != self.sliding_window_size
+                            or pre_tokens + 1 != self.configured_sliding_window_size
+                        ):
+                            pre_tokens -= 1
 
-                    attn_out, _ = torch_npu.npu_fused_infer_attention_score_v2(
-                        q.view(
+                        use_swa_mask = (
+                            block_tables.shape[1] * block_size > pre_tokens + 1
+                        )
+                        use_tnd = use_swa_mask
+                    else:
+                        use_swa_mask = pre_tokens != -1
+                        use_tnd = False
+
+                    batch_size = len(self.forward_metadata.seq_lens)
+                    if use_tnd:
+                        query = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                        q_lens = list(range(1, batch_size + 1))
+                    else:
+                        query = q.view(
                             forward_batch.batch_size,
                             -1,
                             layer.tp_q_head_num,
                             layer.qk_head_dim,
-                        ),
+                        )
+                        q_lens = [1] * batch_size
+
+                    attn_out, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                        query,
                         k_cache.view(
                             -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
                         ),
@@ -4506,15 +4523,13 @@ class AscendAttnBackend(AttentionBackend):
                         ),
                         num_query_heads=layer.tp_q_head_num,
                         num_key_value_heads=layer.tp_k_head_num,
-                        input_layout="BSND",
+                        input_layout="TND" if use_tnd else "BSND",
                         block_size=block_size,
-                        atten_mask=(
-                            self.fia_mask if layer.sliding_window_size != -1 else None
-                        ),
-                        sparse_mode=4 if layer.sliding_window_size != -1 else 0,
+                        atten_mask=self.fia_mask if use_swa_mask else None,
+                        sparse_mode=4 if use_swa_mask else 0,
                         softmax_scale=layer.scaling,
                         block_table=block_tables,
-                        actual_seq_qlen=[1] * len(self.forward_metadata.seq_lens),
+                        actual_seq_qlen=q_lens,
                         actual_seq_kvlen=actual_seq_len_kv,
                         pre_tokens=pre_tokens,
                         next_tokens=0,
