@@ -734,6 +734,7 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_sent_rids: frozenset = frozenset()
     # Whether every PP stage runs early send; the PP prefill loop sets it.
     disagg_prefill_early_send_on: bool = False
+    disagg_prefill_result_wait_event: Optional[object] = None
     # Counters are created only when the PP prefill loop enables early send.
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
@@ -1402,6 +1403,15 @@ class SchedulerDisaggregationPrefillMixin:
                     == "prefill_complete"
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
+                # A deduplicating checkpoint can rebind this send's indices to
+                # the slots of a newer in-flight forward. Fence the reader,
+                # including when this request has to park until bootstrap.
+                if self.disagg_prefill_result_wait_event is not None and (
+                    req.rid not in self.disagg_prefill_early_sent_rids
+                ):
+                    req.disagg_kv_sender._early_send_wait_event = (
+                        self.disagg_prefill_result_wait_event
+                    )
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -1528,7 +1538,12 @@ class SchedulerDisaggregationPrefillMixin:
         for req, poll in zip(transfer_queue, polls):
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
+                wait_event = self.disagg_prefill_result_wait_event
+                if wait_event is not None:
+                    protected_len = req.kv.cache_protected_len
                 if self.handle_pending_bootstrap(req, poll):
+                    if wait_event is not None and req.kv.cache_protected_len > protected_len:
+                        req.disagg_kv_sender._early_send_wait_event = wait_event
                     self.send_kv_chunk(req, last_chunk=True)
                 elif (
                     poll == KVPoll.Bootstrapping

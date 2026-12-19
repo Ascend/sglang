@@ -1698,7 +1698,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
             )
         )
 
-        def enabled(is_mla=False, state_types=(), tree_cache=None):
+        def enabled(is_mla=False, state_types=(), tree_cache=None, hybrid=False):
             stage = _PPEarlySendScheduler(is_last_rank=False)
             stage.tree_cache = (
                 UnifiedRadixCache.__new__(UnifiedRadixCache)
@@ -1708,6 +1708,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
             stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
                 kv_manager=SimpleNamespace(
                     is_mla_backend=is_mla,
+                    is_hybrid_mla_backend=hybrid,
                     kv_args=SimpleNamespace(state_types=list(state_types)),
                 )
             )
@@ -1732,8 +1733,8 @@ class TestPPPrefillEarlySend(CustomTestCase):
         ):
             with self.subTest(cache_type=type(cache).__name__):
                 self.assertFalse(enabled(tree_cache=cache))
-        # Layouts no token-exact check covered keep the result path.
-        self.assertFalse(enabled(is_mla=True))
+        self.assertTrue(enabled(is_mla=True))
+        self.assertFalse(enabled(is_mla=True, hybrid=True))
         for state_type in (StateType.SWA, StateType.DSA, StateType.MAMBA):
             with self.subTest(state_type=state_type):
                 self.assertEqual(

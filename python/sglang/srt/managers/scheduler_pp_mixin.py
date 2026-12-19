@@ -76,7 +76,7 @@ if TYPE_CHECKING:
 
 
 # Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
-# on: no MLA, and no transferred state but these. Others keep the result path.
+# on: plain MHA or MLA without additional state. Hybrid layouts fall back.
 _PP_PD_EARLY_SEND_STATE_TYPES: frozenset[StateType] = frozenset()
 
 
@@ -303,7 +303,7 @@ class SchedulerPPMixin:
         return (
             get_disagg().disaggregation_transfer_backend == "mooncake"
             and isinstance(self.tree_cache, UnifiedRadixCache)
-            and not kv_mgr.is_mla_backend
+            and not kv_mgr.is_hybrid_mla_backend
             and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
             and get_disagg().disaggregation_decode_allocation_policy
             != "prefill_complete"
@@ -486,6 +486,9 @@ class SchedulerPPMixin:
                 d2h_event = None
                 next_batch_result = None
 
+                # Checkpoints may rebind an older row to a previously launched
+                # forward's slots. Later launches have no slots in the tree yet.
+                self.disagg_prefill_result_wait_event = self.launch_event
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
