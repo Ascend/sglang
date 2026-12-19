@@ -1415,6 +1415,15 @@ class Envs:
     SGLANG_OPT_DSV41_A3_PAGE8_INDEXER = EnvBool(False)
     SGLANG_OPT_DSV41_A3_PAGED_VERIFY_INDEXER = EnvBool(False)
     SGLANG_OPT_DSV41_A3_PAGED_EXTEND_INDEXER = EnvBool(False)
+    # GLM-5.3-Flash (GLM5Next) Ascend 910 A3 (arch22) fused KDA Q/K L2Norm glue.
+    SGLANG_OPT_GLM5NEXT_A3_KDA_GLUE_FUSION = EnvBool(False)
+    # GLM-5.3-Flash (GLM5Next) Ascend 910 A3 (arch22) pre-AllGather dynamic INT8
+    # quantization for KDA fused_qkvbfg_a_proj (2x smaller AG, 16x smaller DynamicQuant).
+    SGLANG_OPT_GLM5NEXT_A3_KDA_INT8_ALLGATHER = EnvBool(False)
+    # GLM-5.3-Flash (GLM5Next) Ascend 910 A3 (arch22) persistent fused KDA gate + beta.
+    SGLANG_OPT_GLM5NEXT_A3_KDA_GATE_BETA_FUSION = EnvBool(False)
+    # GLM-5.3-Flash (GLM5Next) Ascend 910 A3 (arch22) persistent gated RMSNorm (o_norm).
+    SGLANG_OPT_GLM5NEXT_A3_O_NORM_FUSION = EnvBool(False)
 
     # ===================================================================
     # MUSA
@@ -1438,6 +1447,16 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash:
+    # quantize the checkpoint's BF16 KDA projections on load (per-channel weights,
+    # per-token dynamic activations): FP8 on Hopper SM90 (_KdaFp8Config), or
+    # NZ-aligned W8A8 INT8 on Ascend NPU (_KdaNpuW8A8Config). Any of o_proj and the
+    # fused input projection qkv_proj, f_a_proj, g_a_proj (together; b_proj rides along).
+    SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
+    # Experimental NPU interleave-CP optimization for GLM-5.3-Flash KDA layers:
+    # replace KDA RowParallelLinear o_proj + ReduceScatter with head-dim AllToAll
+    # and a replicated local o_proj.
+    SGLANG_OPT_GLM53_KDA_O_PROJ_ALLTOALL = EnvBool(False)
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI

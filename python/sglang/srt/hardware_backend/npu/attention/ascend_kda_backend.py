@@ -4,6 +4,8 @@ from itertools import accumulate
 from typing import Optional
 
 import torch
+import triton
+import triton.language as tl
 from sgl_kernel_npu.operators.attention.kda import (
     chunk_kda_fwd,
     fused_kda_gate,
@@ -13,6 +15,12 @@ from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.glm5next import (
+    glm5next_kda_gate_beta,
+    glm5next_qk_l2norm,
+    is_glm5next_a3_kda_gate_beta_fusion_enabled,
+    is_glm5next_a3_kda_glue_fusion_enabled,
+)
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
@@ -23,10 +31,110 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
 
+_SCATTER_FINAL_BLOCK_V = 32
 
-def scatter_final_ssm_state(ssm_states, final_state, source_indices):
+
+@triton.jit
+def _scatter_final_ssm_state_kernel(
+    dst_ptr,
+    src_ptr,
+    source_indices_ptr,
+    dst_slot_stride,
+    dst_h_stride,
+    dst_v_stride,
+    dst_k_stride,
+    src_seq_stride,
+    src_h_stride,
+    src_v_stride,
+    src_k_stride,
+    dim_v,
+    dim_k,
+    BLOCK_V: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    seq_id = tl.program_id(0)
+    head_id = tl.program_id(1)
+
+    slot_idx = tl.cast(tl.load(source_indices_ptr + seq_id), tl.int64)
+    if slot_idx < 0:
+        return
+
+    src_base = (
+        src_ptr
+        + tl.cast(seq_id, tl.int64) * tl.cast(src_seq_stride, tl.int64)
+        + tl.cast(head_id, tl.int64) * tl.cast(src_h_stride, tl.int64)
+    )
+    dst_base = (
+        dst_ptr
+        + slot_idx * tl.cast(dst_slot_stride, tl.int64)
+        + tl.cast(head_id, tl.int64) * tl.cast(dst_h_stride, tl.int64)
+    )
+
+    k_offsets = tl.arange(0, BLOCK_K)
+    k_mask = k_offsets < dim_k
+    s_v = tl.cast(src_v_stride, tl.int64)
+    s_k = tl.cast(src_k_stride, tl.int64)
+    d_v = tl.cast(dst_v_stride, tl.int64)
+    d_k = tl.cast(dst_k_stride, tl.int64)
+    dst_dtype = dst_ptr.dtype.element_ty
+
+    for v_start in range(0, dim_v, BLOCK_V):
+        v_offsets = v_start + tl.arange(0, BLOCK_V)
+        v_mask = v_offsets < dim_v
+        mask = v_mask[:, None] & k_mask[None, :]
+        src_tile = tl.load(
+            src_base + v_offsets[:, None] * s_v + k_offsets[None, :] * s_k,
+            mask=mask,
+            other=0,
+        )
+        tl.store(
+            dst_base + v_offsets[:, None] * d_v + k_offsets[None, :] * d_k,
+            src_tile.to(dst_dtype),
+            mask=mask,
+        )
+
+
+def scatter_final_ssm_state(
+    ssm_states: torch.Tensor,
+    final_state: torch.Tensor,
+    source_indices: torch.Tensor,
+) -> None:
+    """Scatter [N, H, V, K] final recurrent states into ssm_states[source_indices].
+
+    Skips padded (-1) slots on device via Triton on NPU/CUDA so prefill does not
+    emit ``valid_state_mask.nonzero()`` D2H stream synchronizations per layer.
+    """
+    num_sequences = source_indices.shape[0]
+    if num_sequences == 0 or final_state.numel() == 0:
+        return
+
+    if ssm_states.device.type in ("npu", "cuda"):
+        _, num_heads, dim_v, dim_k = final_state.shape
+        dst_strides = ssm_states.stride()
+        src_strides = final_state.stride()
+        _scatter_final_ssm_state_kernel[(num_sequences, num_heads)](
+            ssm_states,
+            final_state,
+            source_indices.contiguous(),
+            int(dst_strides[0]),
+            int(dst_strides[1]),
+            int(dst_strides[2]),
+            int(dst_strides[3]),
+            int(src_strides[0]),
+            int(src_strides[1]),
+            int(src_strides[2]),
+            int(src_strides[3]),
+            dim_v,
+            dim_k,
+            BLOCK_V=_SCATTER_FINAL_BLOCK_V,
+            BLOCK_K=triton.next_power_of_2(dim_k),
+        )
+        return
+
     # A -1 padded row can read slot 0 but must never write back.
     valid_positions = (source_indices >= 0).nonzero(as_tuple=False).flatten()
+    if valid_positions.numel() == 0:
+        return
     ssm_states.index_copy_(
         0,
         source_indices.index_select(0, valid_positions),
@@ -234,16 +342,20 @@ class _AscendKDAExtendKernel:
         A_log: Optional[torch.Tensor] = None,
         dt_bias: Optional[torch.Tensor] = None,
         lower_bound: Optional[float] = None,
+        prefill_plan=None,
+        track_ssm_h_src: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         chunk_size = 64
         if flash_plan is None:
-            q = l2norm_fwd(q.contiguous())
-            k = l2norm_fwd(k.contiguous())
+            if is_glm5next_a3_kda_glue_fusion_enabled():
+                q, k = glm5next_qk_l2norm(q, k)
+            else:
+                q = l2norm_fwd(q.contiguous())
+                k = l2norm_fwd(k.contiguous())
             v = v.contiguous()
             g = g.contiguous()
             beta = beta.contiguous()
-
         num_sequences = query_start_loc.shape[0] - 1
         if flash_plan is not None and flash_plan.reuse_slots:
             source_indices, gather_indices = self._flash_slots(
@@ -251,7 +363,10 @@ class _AscendKDAExtendKernel:
             )
         else:
             source_indices = cache_indices[:num_sequences].to(torch.long)
-            # A -1 padded row can read slot 0 but must never write back.
+            # Forward metadata may use -1 for a padded request.  index_select would
+            # otherwise read the last cache slot and scatter would overwrite it.
+            # Slot 0 is a gather placeholder for that padded row; its computed result
+            # is irrelevant because padded rows are skipped during state writeback.
             gather_indices = source_indices.clamp_min(0)
         initial_state = (
             ssm_states.index_select(0, gather_indices)
@@ -259,6 +374,9 @@ class _AscendKDAExtendKernel:
             .contiguous()
         )
         scale = k.shape[-1] ** -0.5
+        output_h = return_intermediate_states and (
+            track_ssm_h_src is None or track_ssm_h_src.numel() > 0
+        )
         if flash_plan is not None:
             out, final_state, chunk_states = self._flash_forward(
                 q,
@@ -271,7 +389,7 @@ class _AscendKDAExtendKernel:
                 lower_bound=lower_bound,
                 initial_state=initial_state,
                 plan=flash_plan,
-                output_h=return_intermediate_states,
+                output_h=output_h,
             )
             if not self._logged_flash:
                 logger.info(
@@ -280,8 +398,25 @@ class _AscendKDAExtendKernel:
                     num_sequences,
                 )
                 self._logged_flash = True
+        elif prefill_plan is not None:
+            out, final_state, chunk_states = torch.ops.npu.chunk_kda_fwd_prepared(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state,
+                prefill_plan,
+                scale,
+                output_h,
+            )
         else:
-            query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
+            # Single-sequence extend avoids cu_seqlens->cpu() D2H syncs inside chunk_kda_fwd.
+            cu_seqlens = (
+                None
+                if num_sequences == 1 and q.ndim == 4 and q.shape[0] == 1
+                else query_start_loc.to(dtype=torch.int64).contiguous()
+            )
 
             outputs = chunk_kda_fwd(
                 q,
@@ -292,13 +427,13 @@ class _AscendKDAExtendKernel:
                 scale=scale,
                 initial_state=initial_state,
                 output_final_state=True,
-                cu_seqlens=query_start_loc,
+                cu_seqlens=cu_seqlens,
                 chunk_size=chunk_size,
                 layout="BSND",
                 safe_gate=False,
                 use_gate_in_kernel=False,
                 state_v_first=True,
-                output_h=return_intermediate_states,
+                output_h=output_h,
             )
             out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
         scatter_final_ssm_state(ssm_states, final_state, source_indices)
@@ -354,6 +489,23 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         metadata = self.forward_metadata
         if envs.SGLANG_ASCEND_FLASH_KDA.get():
             metadata.ascend_flash_kda_plans = {}
+        metadata.kda_prefill_plan = None
+        if not forward_batch.forward_mode.is_extend_without_speculative():
+            return
+
+        # Match the packed CPU lengths used to construct query_start_loc.
+        # A split TBO batch may still carry its parent's lengths.
+        lengths = forward_batch.extend_seq_lens_cpu
+        if (
+            lengths is not None
+            and len(lengths) > 1
+            and len(lengths) + 1 == metadata.query_start_loc.numel()
+            and forward_batch.tbo_parent_token_range is None
+            and hasattr(torch.ops.npu, "chunk_kda_fwd_prepared")
+        ):
+            metadata.kda_prefill_plan = torch.classes.npu.KdaPrefillPlan(
+                metadata.query_start_loc, lengths
+            )
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
@@ -522,6 +674,10 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             # FlashKDA applies the gate, beta sigmoid and Q/K normalization itself.
             g, beta, extend_A_log, extend_dt_bias = a, b, layer.A_log, layer.dt_bias
         track_ssm = self.forward_metadata.has_mamba_track_mask
+        track_ssm_h_src = self.forward_metadata.track_ssm_h_src if track_ssm else None
+        need_intermediate_states = track_ssm and (
+            track_ssm_h_src is None or track_ssm_h_src.numel() > 0
+        )
 
         core_attn_out = self.kernel_dispatcher.extend(
             q=q,
@@ -537,15 +693,17 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             lower_bound=layer.lower_bound,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
-            return_intermediate_states=track_ssm,
+            return_intermediate_states=need_intermediate_states,
             flash_plan=flash_plan,
-            track_ssm_h_src=(
-                self.forward_metadata.track_ssm_h_src if track_ssm else None
-            ),
+            prefill_plan=getattr(self.forward_metadata, "kda_prefill_plan", None),
+            track_ssm_h_src=track_ssm_h_src,
         )
 
         if track_ssm:
-            core_attn_out, h = core_attn_out
+            if need_intermediate_states:
+                core_attn_out, h = core_attn_out
+            else:
+                h = None
             self._track_mamba_state_extend(
                 forward_batch, h, ssm_states, self.forward_metadata
             )
@@ -565,6 +723,17 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         """Activate raw gate and beta projections in FP32 for Ascend prefill."""
         if g.ndim == 3:
             g = g.unflatten(-1, (-1, layer.head_k_dim))
+        if is_glm5next_a3_kda_gate_beta_fusion_enabled():
+            fused = glm5next_kda_gate_beta(
+                g,
+                layer.A_log,
+                beta,
+                layer.head_k_dim,
+                gate_bias=layer.dt_bias,
+                lower_bound=layer.lower_bound,
+            )
+            if fused is not None:
+                return fused[0], fused[1], None, None
         preactivated_g = fused_kda_gate(
             g.flatten(-2),
             layer.A_log,
@@ -583,6 +752,9 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         b: torch.Tensor,
     ) -> torch.Tensor:
         """Run fixed-width DSpark verify with Ascend-native state snapshots."""
+        if mixed_qkv.shape[0] == 0:
+            return mixed_qkv.new_empty((1, 0, layer.num_v_heads, layer.head_v_dim))
+
         metadata = self.forward_metadata
         seq_len = mixed_qkv.shape[0]
         query_start_loc = metadata.query_start_loc
