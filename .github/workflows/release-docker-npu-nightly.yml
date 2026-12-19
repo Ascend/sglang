@@ -125,7 +125,7 @@ jobs:
       image: quay.io/ascend/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       dockerfile: docker/npu_cann9.2.0.Dockerfile
       build_args: |
-        SGLANG_KERNEL_NPU_TAG=2026.12.0.post7
+        SGLANG_KERNEL_NPU_TAG=2026.12.0.test2
         CANN_VERSION=9.2.0
         DEVICE_TYPE=${{ matrix.device_type }}
       artifact_name: image-manifest-cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
