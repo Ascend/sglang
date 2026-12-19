@@ -174,6 +174,7 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
+_zs_requested = envs.SGLANG_NPU_GLM53_ZS.get()
 
 
 def get_batch_return_hidden_states_mode(reqs: List[Req]) -> CaptureHiddenMode:
@@ -2776,9 +2777,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_seqlen = _force_track_h(mamba_track_seqlen_aligned)
 
             # Track the branching point instead, if it lies within this extend.
+            hint = req.mamba_branching_seqlen
+            if _zs_requested and hint is None and get_platform().is_npu:
+                from sglang.srt.hardware_backend.npu.glm53_zs import tail_checkpoint
+
+                hint = tail_checkpoint(self, req, checkpoint_grid)
             branch = branch_checkpoint(
                 req.prefix_len,
-                req.mamba_branching_seqlen,
+                hint,
                 mamba_track_seqlen,
                 cache_chunk_size,
             )

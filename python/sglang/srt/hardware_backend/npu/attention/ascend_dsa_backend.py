@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.configs.model_config import get_dsa_index_kpool
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMultiStepDraftBackend,
@@ -76,6 +77,8 @@ class AscendDSAForwardMetadata(ForwardMetadata):
     # Inputs for compress_write_npu
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+    zs_cp64: bool = False
+    zs_full_cp8: bool = False
     # None outside PCP; padding is excluded from pooled-indexer queries.
     cp_query_num_tokens: Optional[int] = None
     cp_read_metadata: Optional[AscendDSACPReadMetadata] = None
@@ -115,6 +118,8 @@ class AscendDSAIndexerMetadata(BaseIndexerMetadata):
 class AscendDSAAttnBackend(AscendAttnBackend):
     """Add the KPool metadata required by Ascend attention for DSA models."""
 
+    _zs_enabled = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__(model_runner, speculative_step_id=speculative_step_id)
         if self.dsa_dcp_target or self.is_hybrid_swa or self.use_sliding_window_kv_pool:
@@ -129,6 +134,14 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             raise NotImplementedError("Ascend DSA KPool does not support GQA MXFP8 QFA")
         hf_config = model_runner.model_config.hf_config
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
+        if (
+            envs.SGLANG_NPU_GLM53_ZS.get()
+            and not self.is_draft_worker
+            and self.dsa_index_kpool == 4
+        ):
+            from sglang.srt.hardware_backend.npu.glm53_zs import enable_zs_backend
+
+            self._zs_enabled = enable_zs_backend(model_runner.model_config)
 
         if self.dsa_index_kpool > 1:
             assert self.page_size % self.dsa_index_kpool == 0, (
@@ -151,6 +164,16 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         metadata = self._create_forward_metadata()
         self.forward_metadata = metadata
         self.graph_mode = False
+        if self._zs_enabled and is_interleave_extend(forward_batch):
+            from sglang.srt.hardware_backend.npu.attention.glm53_kpool import (
+                eligible_cp64_batch,
+            )
+
+            metadata.zs_cp64 = eligible_cp64_batch(forward_batch)
+            metadata.zs_full_cp8 = (
+                metadata.zs_cp64
+                and forward_batch.attn_cp_metadata.total_seq_lens == 40960
+            )
         self._update_dsa_metadata(forward_batch, metadata, in_capture=False)
 
         if is_interleave_extend(forward_batch):
@@ -340,6 +363,21 @@ class AscendDSAAttnBackend(AscendAttnBackend):
 
         # --- Prefill / mixed KPool write plan ---
         if is_prefill:
+            if metadata.zs_cp64 and envs.SGLANG_NPU_KPOOL_FAST_PLAN.get():
+                from sglang.srt.hardware_backend.npu.attention.glm53_kpool import (
+                    try_aligned_extend_plan,
+                )
+
+                fast = try_aligned_extend_plan(
+                    forward_batch,
+                    seq_lens_cpu,
+                    metadata.real_page_table,
+                    ratio,
+                    self.token_to_kv_pool.index_page_size,
+                )
+                if fast is not None:
+                    metadata.kpool_extend_plan = fast
+                    return
             plan = init_kpool_extend_metadata(
                 metadata,
                 forward_batch,
@@ -739,6 +777,23 @@ def _compress_write_extend_npu(
 
     # Tail rings stay BF16 in quantized mode
     writes, tails = plan.writes, plan.tails
+    if metadata.attn_metadata.zs_full_cp8:
+        from sglang.srt.hardware_backend.npu.attention.glm53_kpool import try_cp_scratch
+
+        if try_cp_scratch(
+            envs.SGLANG_NPU_KPOOL_CP_SCRATCH.get(),
+            pool,
+            layer_id,
+            key,
+            gate_score,
+            tail_k_buf,
+            tail_score_buf,
+            compress_ape,
+            plan,
+            kpool_assemble_softmax_rotate_write_cache,
+            balanced_cp8=metadata.attn_metadata.zs_full_cp8,
+        ):
+            return
     if not writes.is_empty:
         kpool_assemble_softmax_rotate_write_cache(
             index_k_cache=pool.get_index_k_buffer(layer_id),
