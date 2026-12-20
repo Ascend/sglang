@@ -129,10 +129,15 @@ class AscendKVManager(MooncakeKVManager):
         self._validate_envelope_kv_layout(
             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
         )
-        # Hybrid MLA prefill stages expose PP-local entries, while a PP=1
-        # decode peer registers all model layers. Pair only this layout by
-        # global layer id; every other Ascend layout keeps the legacy path.
-        if self.is_hybrid_mla_backend and self.pp_size > 1:
+        # A SWA-only stage has no main KV transfer. Its state is sent separately.
+        if not self.kv_args.kv_data_ptrs:
+            return 0
+        # DSV4.1 publishes global layer IDs for ratio-grouped main KV.
+        low_ratio_layer_ids = bool(self.kv_args.kv_layer_ids) and any(
+            ratio in (1, 2)
+            for ratio in (getattr(self.kv_args, "mla_compression_ratios", None) or ())
+        )
+        if (self.is_hybrid_mla_backend and self.pp_size > 1) or low_ratio_layer_ids:
             return self._send_kvcache_generic(
                 mooncake_session_id=mooncake_session_id,
                 item_lens=self.kv_args.kv_item_lens,

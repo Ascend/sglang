@@ -71,6 +71,11 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 
 
+# A stage with no token-scaled KV cannot bound the PP token capacity; report a
+# sentinel that the PP MIN reduce ignores rather than capping the pipeline.
+_NO_LOCAL_TOKEN_LIMIT = 1 << 62
+
+
 @dataclass
 class MemoryPoolConfig:
     """Resolved memory pool config, shared between target and draft workers."""
@@ -1286,10 +1291,7 @@ class _DSV4PoolSizes:
 
 
 class DSV4PoolConfigurator(MemoryPoolConfigurator):
-    """DSV4 compressed attention budgets, including speculative draft storage.
-
-    The bias covers request-scoped pools that do not scale with full tokens.
-    """
+    """DSV4 compressed attention budgets, including speculative draft storage."""
 
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
@@ -1538,21 +1540,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             if self.encoder_replay and not self.paged_draft_layers
             else self._resolve_swa_cap_tokens()
         )
-        if (
-            self._npu_low_ratio_bf16
-            and kvc.spec_algorithm.is_dspark()
-            and not self.encoder_replay
-        ):
-            # A3 DSpark allocates a BF16 paged SWA pool for every draft stage,
-            # but no compressed KV/indexer pools. Reserve that exact footprint.
-            aux = kvc.spec_aux_config
-            self._npu_dspark_draft_layers = int(
-                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
-            )
-            assert self._npu_dspark_draft_layers > 0, (
-                "DSpark draft layer count is required"
-            )
-            self._draft_kv_priced_exactly = True
         self.bytes_per_swa_token = self._get_bytes_per_swa_token()
         self.bytes_per_full_token = self._get_bytes_per_full_token()
         if (
@@ -1786,7 +1773,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         return self.swa_cap_tokens
 
     def _compute_dsv4_sizes(self, full_token: int, page_size: int) -> _DSV4PoolSizes:
-        full_token = full_token // page_size * page_size
+        if full_token != _NO_LOCAL_TOKEN_LIMIT:
+            full_token = full_token // page_size * page_size
         swa_tokens = self._get_swa_tokens(full_token, page_size)
         if self.swa_cap_tokens is None:
             # Only ratio sizing can under-size a request: cap mode sizes from the
@@ -1900,6 +1888,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # a larger fixed bias yields a smaller full_token.
         if self.requested_max_running_requests_per_worker is not None:
             return self.requested_max_running_requests_per_worker
+        if self.bytes_per_full_token <= 0:
+            # No local token budget can estimate concurrency. Reserve the
+            # largest default request count until the PP token limit is known.
+            return 4096
 
         full_token = int(available_bytes / self.bytes_per_full_token)
         estimated = int(full_token / self.context_len * 512)
@@ -1998,6 +1990,16 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             + c4_state_fixed_bytes
         )
         available_bytes_for_tokens = max(available_bytes - fixed_bytes, 0)
+        if self.bytes_per_full_token <= 0:
+            required_bytes = fixed_bytes + self._get_low_ratio_kv_padding_bytes(0)
+            if required_bytes > available_bytes:
+                raise RuntimeError(
+                    f"DSV4 fixed pools require {required_bytes} bytes, "
+                    f"but only {available_bytes} bytes are available on this stage. "
+                    "Reduce --max-running-requests or increase --mem-fraction-static."
+                )
+            full_token = get_schedule().max_total_tokens or _NO_LOCAL_TOKEN_LIMIT
+            return self._to_config(self._compute_dsv4_sizes(full_token, page_size))
         full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
         full_token = full_token // page_size * page_size
         # The coefficient excludes reserved pages. Remove the few full pages

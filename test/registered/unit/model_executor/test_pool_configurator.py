@@ -174,6 +174,7 @@ def _make_model_runner(
     spec.is_standalone.return_value = False
     spec.is_dflash.return_value = False
     spec.is_dflash_family.return_value = False
+    spec.is_dspark.return_value = False
     spec.is_none.return_value = True
     mr.spec_algorithm = spec
 
@@ -2270,6 +2271,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         stage=None,
         *,
         npu=False,
+        dspark=False,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor import pool_configurator
@@ -2288,8 +2290,8 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             enable_encoder_swa_bounded_replay=False,
             page_size=page_size,
             max_running_requests=2,
-            speculative_algorithm=None,
-            speculative_num_draft_tokens=None,
+            speculative_algorithm="DSPARK" if dspark else None,
+            speculative_num_draft_tokens=7 if dspark else None,
             disaggregation_mode="null",
             disaggregation_decode_extra_slots=0,
             chunked_prefill_size=None,
@@ -2305,9 +2307,12 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         mr.model_config.window_size = 128
         mr.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
         mr.model_config.hf_config.kv_source_layer_ids = sources
+        mr.spec_algorithm.is_dspark.return_value = dspark
+        mr.spec_aux_config.dspark_num_stages = 2 if dspark else None
         if stage is not None:
             mr.layer_info.start_layer, mr.layer_info.end_layer = stage
             mr.pp_size = 2
+            mr.pp_group.is_last_rank = stage[1] == len(ratios)
         module = "sglang.srt.mem_cache.deepseek_v4_memory_pool"
         with (
             patch.object(pool_configurator, "_is_npu", npu),
@@ -2413,6 +2418,93 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             self.assertEqual(
                 planner.calculate_pool_sizes(budget, 256).max_total_num_tokens, 512
             )
+
+    def test_npu_v41_swa_only_stage_checks_fixed_budget(self):
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        with (
+            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
+            self._planner(
+                "v41", None, 128, 128, [0, 1], [1], stage=(0, 1), npu=True
+            ) as planner,
+        ):
+            planner.swa_cap_tokens = 256
+            planner.bytes_per_full_token = planner._get_bytes_per_full_token()
+            self.assertEqual(planner.bytes_per_full_token, 0)
+            budget = (256 + 128) * 1024  # SWA rows plus the physical padding page.
+            config = planner.calculate_pool_sizes(budget, 128)
+            self.assertEqual(config.swa_max_total_num_tokens, 256)
+            self.assertGreater(config.max_total_num_tokens, 256)
+            # With no explicit concurrency, fixed-only stages must still
+            # reserve request state without dividing by a zero coefficient.
+            planner.requested_max_running_requests_per_worker = None
+            self.assertEqual(
+                planner._resolve_max_running_requests_per_worker(budget), 4096
+            )
+            with self.assertRaisesRegex(RuntimeError, "DSV4 fixed pools"):
+                planner.calculate_pool_sizes(budget - 1, 128)
+
+    def test_npu_draft_budget_uses_only_the_last_runner_stage(self):
+        quant_ops = SimpleNamespace(
+            get_npu_kv_quant_path=lambda: SimpleNamespace(packed_dim=lambda *_: 584)
+        )
+        for arch35, target_row, draft_row in ((False, 1024, 1024), (True, 544, 584)):
+            for stage, draft_layers in (((0, 1), 0), ((1, 2), 2)):
+                with (
+                    self.subTest(arch35=arch35, stage=stage),
+                    get_parallel().override(pp_size=1),
+                    patch.dict(
+                        "sys.modules", {"sgl_kernel_npu.operators.mem_cache": quant_ops}
+                    ),
+                    patch(
+                        "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                        return_value=arch35,
+                    ),
+                    self._planner(
+                        "v41",
+                        None,
+                        128,
+                        128,
+                        [0, 1],
+                        [1],
+                        stage=stage,
+                        npu=True,
+                        dspark=True,
+                    ) as planner,
+                ):
+                    self.assertEqual(
+                        planner.bytes_per_swa_token,
+                        target_row + draft_layers * draft_row,
+                    )
+
+    def test_fixed_only_pp_capacity_must_be_bounded_after_reduction(self):
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.model_executor.pool_configurator import _NO_LOCAL_TOKEN_LIMIT
+
+        kvc = object.__new__(KVCacheConfigurator)
+        _publish_config(self, max_total_tokens=None)
+        for peer_capacity in (_NO_LOCAL_TOKEN_LIMIT, 1024):
+            with (
+                self.subTest(peer_capacity=peer_capacity),
+                get_parallel().override(
+                    pp_size=2, world_group=SimpleNamespace(cpu_group=None)
+                ),
+                patch(
+                    "torch.distributed.all_reduce",
+                    side_effect=lambda tensor, **kw: tensor.fill_(peer_capacity),
+                ),
+            ):
+                if peer_capacity == _NO_LOCAL_TOKEN_LIMIT:
+                    with self.assertRaisesRegex(RuntimeError, "Set --max-total-tokens"):
+                        kvc._apply_token_constraints(_NO_LOCAL_TOKEN_LIMIT)
+                else:
+                    self.assertEqual(
+                        kvc._apply_token_constraints(_NO_LOCAL_TOKEN_LIMIT), 1024
+                    )
+        with (
+            get_schedule().override(max_total_tokens=512),
+            get_parallel().override(pp_size=1),
+        ):
+            self.assertEqual(kvc._apply_token_constraints(_NO_LOCAL_TOKEN_LIMIT), 512)
 
     def test_npu_v4_budget_uses_bf16_kv_rows(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"
