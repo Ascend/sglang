@@ -1,10 +1,10 @@
-ARG CANN_VERSION=9.3.0
+ARG CANN_VERSION=9.3.0.P250
 ARG DEVICE_TYPE=950
 ARG OS=ubuntu22.04
 ARG PYTHON_VERSION=py3.12
 ARG SGLANG_TAG=main
 
-FROM quay.io/ascend/cann:$CANN_VERSION-beta.2-$DEVICE_TYPE-$OS-$PYTHON_VERSION AS sgl-router-builder
+FROM quay.io/huangxiaojun/cann:$CANN_VERSION-$DEVICE_TYPE-$OS-$PYTHON_VERSION AS sgl-router-builder
 
 ARG SGLANG_TAG
 
@@ -39,7 +39,7 @@ RUN git clone --depth 1 --single-branch \
     && install -Dm755 target/release/sgl-router /out/sgl-router \
     && /out/sgl-router --help >/dev/null
 
-FROM quay.io/ascend/cann:$CANN_VERSION-beta.2-$DEVICE_TYPE-$OS-$PYTHON_VERSION
+FROM quay.io/huangxiaojun/cann:$CANN_VERSION-beta.2-$DEVICE_TYPE-$OS-$PYTHON_VERSION
 
 ARG CANN_VERSION
 ARG DEVICE_TYPE
