@@ -1,10 +1,10 @@
-ARG CANN_VERSION=9.3.0.P250
+ARG CANN_VERSION=9.2.0
 ARG DEVICE_TYPE=950
 ARG OS=ubuntu22.04
 ARG PYTHON_VERSION=py3.12
 ARG SGLANG_TAG=main
 
-FROM quay.io/huangxiaojun/cann::$CANN_VERSION-$DEVICE_TYPE-20261218 AS sgl-router-builder
+FROM quay.io/ascend/cann:$CANN_VERSION-$DEVICE_TYPE-$OS-$PYTHON_VERSION AS sgl-router-builder
 
 ARG SGLANG_TAG
 
@@ -39,19 +39,20 @@ RUN git clone --depth 1 --single-branch \
     && install -Dm755 target/release/sgl-router /out/sgl-router \
     && /out/sgl-router --help >/dev/null
 
-FROM FROM quay.io/huangxiaojun/cann:$CANN_VERSION-$DEVICE_TYPE-20261218
+FROM quay.io/ascend/cann:$CANN_VERSION-$DEVICE_TYPE-$OS-$PYTHON_VERSION
+
 ARG CANN_VERSION
 ARG DEVICE_TYPE
 
-ARG PYTORCH_VERSION="2.15.0"
-ARG TORCHVISION_VERSION="0.29.2"
-ARG TORCHAUDIO_VERSION="2.11.1"
-ARG TORCH_NPU_VERSION="2.15.0"
-ARG TORCH_NPU_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/"
+ARG PYTORCH_VERSION="2.13.0"
+ARG TORCHVISION_VERSION="0.28.0"
+ARG TORCHAUDIO_VERSION="2.11.0"
+ARG TORCH_NPU_VERSION="2.13.0"
+ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
-ARG SGLANG_TAG=main
+ARG SGLANG_TAG=release/20261215
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post8
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.test3
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -137,8 +138,8 @@ RUN set -eux; \
         torchvision==${TORCHVISION_VERSION} \
         torchaudio==${TORCHAUDIO_VERSION} \
         --index-url https://download.pytorch.org/whl/cpu; \
-        --extra-index-url https://pypi.org/simple/; \
-    ${PIP_INSTALL} https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/torch-npu/torch_npu-2.15.0.dev20261120-cp312-cp312-manylinux_2_28_$(arch).whl
+    ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
+        --index-url "${TORCH_NPU_INDEX_URL}"
 
 ### Install MemFabric
 RUN set -eux; \
@@ -149,7 +150,7 @@ RUN set -eux; \
            exit 1 ;; \
     esac; \
     ${PIP_INSTALL} \
-        "memfabric-hybrid==1.5.0.dev20261220" \
+        "memfabric-hybrid==1.5.0.dev20261217" \
         -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
     command -v mfcli; \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
@@ -160,13 +161,16 @@ RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
 
 #Install SGLang
-RUN git clone https://github.com/sgl-project/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
+RUN git clone https://github.com/Ascend/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
     cd /sgl-workspace/sglang/python && rm -rf pyproject.toml && mv pyproject_npu.toml pyproject.toml && \
+    export SETUPTOOLS_SCM_PRETEND_VERSION=0.5.21 && \
     ${PIP_INSTALL} -v -e .[all_npu]
 
 ENV ASCEND_HOME_PATH=/usr/local/Ascend/cann-${CANN_VERSION}
 
 ENV LD_LIBRARY_PATH=/usr/local/Ascend/cann-${CANN_VERSION}/lib64:/usr/local/Ascend/cann-${CANN_VERSION}/lib:/usr/local/Ascend/cann-${CANN_VERSION}/x86_64-linux/devlib/device:/usr/local/Ascend/driver/lib64:/usr/local/lib:${LD_LIBRARY_PATH}
+
+RUN sed -Ei -e '/^[[:space:]]*"torch\.npu\.random\.manual_seed(_all)?",[[:space:]]*$/d' -e 's/^([[:space:]]*)"torch\.npu\.set_device",/\1"torch.npu.random.manual_seed_all",\n\1"torch.npu.random.manual_seed",\n\1"torch.npu.set_device",/' /usr/local/python3.12.15/lib/python3.12/site-packages/torch_npu/dynamo/trace_rule.py
 
 RUN set -eux; \
     case "${TARGETARCH}" in \
@@ -193,7 +197,7 @@ RUN set -eux; \
     mkdir /tmp/sgl-kernel-npu; \
     cd /tmp/sgl-kernel-npu; \
     wget \
-      "https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/sgl-kernel-npu-${SGLANG_KERNEL_NPU_TAG}-torch${PYTORCH_VERSION}-py312-cann9.3.0-${DEVICE_TYPE}-$(arch).zip"; \
+      "https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/sgl-kernel-npu-${SGLANG_KERNEL_NPU_TAG}-torch${PYTORCH_VERSION}-py312-cann${CANN_VERSION}-${DEVICE_TYPE}-$(arch).zip"; \
     unzip ./*.zip; \
     ${PIP_INSTALL} \
         ./sgl_kernel_npu*.whl \
