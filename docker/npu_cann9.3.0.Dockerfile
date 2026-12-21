@@ -52,7 +52,7 @@ ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post6
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post8
 
 ARG CANN_SHMEM_VERSION=1.7.0
 
@@ -164,7 +164,7 @@ RUN ${PIP_INSTALL} \
     evalscope \
     pytest \
     msgpack \
-    cannbot-dsl==0.8.0 \
+    cannbot-dsl==0.8.5 \
     tilelang==0.1.15
 
 ### Install PyTorch and PTA
@@ -233,5 +233,20 @@ RUN set -eux; \
         "${LIBDIR}/libmmpa.so"; \
     ldconfig; \
     ldconfig -p | grep libmmpa.so
+
+RUN set -eux; \
+    mkdir /tmp/sgl-kernel-npu; \
+    cd /tmp/sgl-kernel-npu; \
+    wget \
+      "https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/sgl-kernel-npu-${SGLANG_KERNEL_NPU_TAG}-torch${PYTORCH_VERSION}-py312-cann${CANN_VERSION}-${DEVICE_TYPE}-$(arch).zip"; \
+    unzip ./*.zip; \
+    ${PIP_INSTALL} \
+        ./sgl_kernel_npu*.whl \
+        ./deep_ep*.whl \
+        ./torch_memory_saver*.whl; \
+    cd "$(python3 -m pip show deep-ep | awk '/^Location:/ {print $2}')"; \
+    ln -sf deep_ep/deep_ep_cpp.so; \
+    cd /; \
+    rm -rf /tmp/sgl-kernel-npu
 
 CMD ["/bin/bash"]
