@@ -61,7 +61,6 @@ def _run_and_check_memory_leak_npu(
         "debug",
         "--attention-backend",
         "ascend",
-        
     ]
     if disable_radix_cache:
         other_args += ["--disable-radix-cache"]
@@ -222,6 +221,7 @@ class TestAbortWithApiKey(CustomTestCase):
 
 class TestSchedulerControl(AbortAllMixin, PauseResumeInPlaceMixin, CustomTestCase):
     abort_request_headers = ADMIN_HEADERS_FOR_TEST
+
     @classmethod
     def setUpClass(cls):
         cls.model = LLAMA_3_1_8B_INSTRUCT_WEIGHTS_PATH
@@ -236,7 +236,6 @@ class TestSchedulerControl(AbortAllMixin, PauseResumeInPlaceMixin, CustomTestCas
                 "--attention-backend",
                 "ascend",
                 *ADMIN_LAUNCH_ARGS_FOR_TEST,
-                
             ],
         )
 
@@ -349,7 +348,6 @@ class TestAbortAllWithRetraction(CustomTestCase):
                     "random",
                     "--attention-backend",
                     "ascend",
-                    
                 ],
             )
 
@@ -440,7 +438,6 @@ class TestAbortWithWaitingTimeout(WaitingTimeoutMixin, CustomTestCase):
                     "--max-running-requests=1",
                     "--attention-backend",
                     "ascend",
-                    
                 ],
             )
 
@@ -466,7 +463,6 @@ class TestAbortWithRunningTimeout(CustomTestCase):
                     "--skip-server-warmup",
                     "--attention-backend",
                     "ascend",
-                    
                 ],
             )
 

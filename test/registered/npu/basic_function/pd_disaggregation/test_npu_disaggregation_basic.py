@@ -279,7 +279,7 @@ class TestDisaggregationAccuracy(DisaggregationTestBase, PauseResumeInPlaceMixin
             model="dummy",
             prompt=prompt,
             logit_bias={stop_token_id: 42},
-            stop=[" hello"]
+            stop=[" hello"],
         ).model_dump()
 
         assert res["usage"]["completion_tokens"] == 1, (
@@ -647,7 +647,7 @@ class TestDisaggregationPauseResumePrefillLeak(DisaggregationTestBase):
                     pass
                 seq += 1
 
-        async def _post(session, url, json_data, admin=False):
+        async def _post(session,url,json_data,admin=False):
             headers = dict(ADMIN_HEADERS_FOR_TEST) if admin else None
             async with session.post(
                 url,
@@ -683,10 +683,16 @@ class TestDisaggregationPauseResumePrefillLeak(DisaggregationTestBase):
             # Stop workers and abort all in-flight requests
             cancel_event.set()
             await _post(
-                session, self.prefill_url + "/abort_request", {"abort_all": True}, admin=True
+                session,
+                self.prefill_url + "/abort_request",
+                {"abort_all": True},
+                admin=True,
             )
             await _post(
-                session, self.decode_url + "/abort_request", {"abort_all": True}, admin=True
+                session,
+                self.decode_url + "/abort_request",
+                {"abort_all": True},
+                admin=True,
             )
             await asyncio.gather(*workers, return_exceptions=True)
 
