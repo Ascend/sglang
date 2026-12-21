@@ -184,8 +184,7 @@ RUN set -eux; \
       *)   echo "Unsupported DEVICE_TYPE for mfcli kernel install: $DEVICE_TYPE" >&2; \
            exit 1 ;; \
     esac; \
-    ${PIP_INSTALL} \
-        memfabric-hybrid==1.3.1; \
+    ${PIP_INSTALL} "memfabric-hybrid==1.5.0.dev20261220" -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
     command -v mfcli; \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
 
