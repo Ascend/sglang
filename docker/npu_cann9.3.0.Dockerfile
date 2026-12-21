@@ -4,7 +4,7 @@ ARG OS=ubuntu22.04
 ARG PYTHON_VERSION=py3.12
 ARG SGLANG_TAG=main
 
-FROM quay.io/huangxiaojun/cann::$CANN_VERSION-$DEVICE_TYPE-20261218 AS sgl-router-builder
+FROM quay.io/huangxiaojun/cann:$CANN_VERSION-$DEVICE_TYPE-20261218 AS sgl-router-builder
 
 ARG SGLANG_TAG
 
@@ -39,8 +39,7 @@ RUN git clone --depth 1 --single-branch \
     && install -Dm755 target/release/sgl-router /out/sgl-router \
     && /out/sgl-router --help >/dev/null
 
-FROM quay.io/huangxiaojun/cann::$CANN_VERSION-$DEVICE_TYPE-20261218
-
+FROM FROM quay.io/huangxiaojun/cann:$CANN_VERSION-$DEVICE_TYPE-20261218
 ARG CANN_VERSION
 ARG DEVICE_TYPE
 
@@ -53,8 +52,6 @@ ARG TORCH_NPU_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi/night
 ARG SGLANG_TAG=main
 
 ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post8
-
-ARG CANN_SHMEM_VERSION=1.9.0
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -71,17 +68,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN pip config set global.index-url $PIP_INDEX_URL
 
-# Ubuntu 22.04 does not ship GCC 13 by default.
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-        ca-certificates \
-        gnupg \
-        software-properties-common; \
-    add-apt-repository -y ppa:ubuntu-toolchain-r/test; \
-    rm -rf /var/lib/apt/lists/*
-
-# Install development tools, utilities, and GCC/G++ 13.4.0.
+# Install development tools and utilities
 RUN apt-get update -y && apt upgrade -y && apt-get install -y \
     unzip \
     build-essential \
@@ -123,32 +110,10 @@ RUN apt-get update -y && apt upgrade -y && apt-get install -y \
     libcli11-dev \
     libibverbs-dev \
     git-lfs \
-    cpp-13=13.4.0-6ubuntu1~22~ppa2 \
-    gcc-13=13.4.0-6ubuntu1~22~ppa2 \
-    g++-13=13.4.0-6ubuntu1~22~ppa2 \
     && rm -rf /var/cache/apt/* \
     && rm -rf /var/lib/apt/lists/* \
     && update-ca-certificates \
-    && locale-gen en_US.UTF-8 \
-    && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 130 \
-    && update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 130 \
-    && update-alternatives --install /usr/bin/cpp cpp /usr/bin/cpp-13 130 \
-    && update-alternatives --set gcc /usr/bin/gcc-13 \
-    && update-alternatives --set g++ /usr/bin/g++-13 \
-    && update-alternatives --set cpp /usr/bin/cpp-13
-
-ENV CC=/usr/bin/gcc-13 \
-    CXX=/usr/bin/g++-13 \
-    HOST_CC=/usr/bin/gcc-13 \
-    HOST_CXX=/usr/bin/g++-13
-
-RUN set -eux; \
-    gcc --version | head -n 1; \
-    g++ --version | head -n 1; \
-    test "$(gcc-13 -dumpfullversion)" = "13.4.0"; \
-    test "$(g++-13 -dumpfullversion)" = "13.4.0"; \
-    test "$(gcc -dumpfullversion)" = "13.4.0"; \
-    test "$(g++ -dumpfullversion)" = "13.4.0"
+    && locale-gen en_US.UTF-8
 
 ENV LANG=en_US.UTF-8
 ENV LANGUAGE=en_US:en
@@ -164,8 +129,7 @@ RUN ${PIP_INSTALL} \
     evalscope \
     pytest \
     msgpack \
-    cannbot-dsl==0.8.5 \
-    tilelang==0.1.15
+    cannbot-dsl==0.8.5
 
 ### Install PyTorch and PTA
 RUN set -eux; \
@@ -185,33 +149,24 @@ RUN set -eux; \
            exit 1 ;; \
     esac; \
     ${PIP_INSTALL} \
-        memfabric-hybrid==1.3.1; \
+        "memfabric-hybrid==1.5.0.dev20261220" \
+        -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
     command -v mfcli; \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
 
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
 
-RUN ${PIP_INSTALL} "cann-shmem==${CANN_SHMEM_VERSION}" --index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple/
-
 ## Install triton-ascend
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
 
-# Install SGLang
+#Install SGLang
 RUN git clone https://github.com/sgl-project/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
     cd /sgl-workspace/sglang/python && rm -rf pyproject.toml && mv pyproject_npu.toml pyproject.toml && \
     ${PIP_INSTALL} -v -e .[all_npu]
 
-# Preserve the base image's ASCEND_HOME_PATH, which is already architecture- and
-# CANN-version-specific, e.g. /usr/local/Ascend/cann-9.3.0-beta.2.
-ENV LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/lib64:${ASCEND_HOME_PATH}/lib:${ASCEND_HOME_PATH}/aarch64-linux/devlib/device:${ASCEND_HOME_PATH}/x86_64-linux/devlib/device:/usr/local/Ascend/driver/lib64:/usr/local/lib:${LD_LIBRARY_PATH}
+ENV ASCEND_HOME_PATH=/usr/local/Ascend/cann-${CANN_VERSION}
 
-RUN set -eux; \
-    TRACE_RULE="$(python3 -c 'import importlib.util, pathlib; spec = importlib.util.find_spec("torch_npu"); print(pathlib.Path(spec.origin).resolve().parent / "dynamo" / "trace_rule.py")')"; \
-    test -f "$TRACE_RULE"; \
-    sed -Ei \
-      -e '/^[[:space:]]*"torch\.npu\.random\.manual_seed(_all)?",[[:space:]]*$/d' \
-      -e 's/^([[:space:]]*)"torch\.npu\.set_device",/\1"torch.npu.random.manual_seed_all",\n\1"torch.npu.random.manual_seed",\n\1"torch.npu.set_device",/' \
-      "$TRACE_RULE"
+ENV LD_LIBRARY_PATH=/usr/local/Ascend/cann-${CANN_VERSION}/lib64:/usr/local/Ascend/cann-${CANN_VERSION}/lib:/usr/local/Ascend/cann-${CANN_VERSION}/x86_64-linux/devlib/device:/usr/local/Ascend/driver/lib64:/usr/local/lib:${LD_LIBRARY_PATH}
 
 RUN set -eux; \
     case "${TARGETARCH}" in \
@@ -229,7 +184,7 @@ RUN set -eux; \
             ;; \
     esac; \
     install -Dm755 \
-        "${ASCEND_HOME_PATH}/${ASCEND_ARCH}-linux/lib64/libmmpa.so" \
+        "/usr/local/Ascend/cann-${CANN_VERSION}/${ASCEND_ARCH}-linux/lib64/libmmpa.so" \
         "${LIBDIR}/libmmpa.so"; \
     ldconfig; \
     ldconfig -p | grep libmmpa.so
