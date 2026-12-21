@@ -136,7 +136,7 @@ RUN set -eux; \
     ${PIP_INSTALL} torch==${PYTORCH_VERSION} \
         torchvision==${TORCHVISION_VERSION} \
         torchaudio==${TORCHAUDIO_VERSION} \
-        --index-url https://download.pytorch.org/whl/cpu; \
+        --index-url https://download.pytorch.org/whl/cpu \
         --extra-index-url https://pypi.org/simple/; \
     ${PIP_INSTALL} https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/torch-npu/torch_npu-2.15.0.dev20261120-cp312-cp312-manylinux_2_28_$(arch).whl
 
