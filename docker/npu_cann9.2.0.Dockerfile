@@ -208,4 +208,5 @@ RUN set -eux; \
     cd /; \
     rm -rf /tmp/sgl-kernel-npu
 
+RUN ${PIP_INSTALL} https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepgemm/sgl_deepgemm_ascend-0.1.6%2Bsgl.ep8-cp312-cp312-linux_$(arch)%281%29.whl
 CMD ["/bin/bash"]
