@@ -39,7 +39,7 @@ RUN git clone --depth 1 --single-branch \
     && install -Dm755 target/release/sgl-router /out/sgl-router \
     && /out/sgl-router --help >/dev/null
 
-FROM quay.io/huangxiaojun/cann:$CANN_VERSION-beta.2-$DEVICE_TYPE-$OS-$PYTHON_VERSION
+FROM quay.io/huangxiaojun/cann:$CANN_VERSION-$DEVICE_TYPE-$OS-$PYTHON_VERSION
 
 ARG CANN_VERSION
 ARG DEVICE_TYPE
