@@ -4,7 +4,7 @@ ARG OS=ubuntu22.04
 ARG PYTHON_VERSION=py3.12
 ARG SGLANG_TAG=main
 
-FROM swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:$CANN_VERSION-$DEVICE_TYPE-$OS-$PYTHON_VERSION AS sgl-router-builder
+FROM quay.io/huangxiaojun/cann::$CANN_VERSION-$DEVICE_TYPE-20261218 AS sgl-router-builder
 
 ARG SGLANG_TAG
 
@@ -39,8 +39,7 @@ RUN git clone --depth 1 --single-branch \
     && install -Dm755 target/release/sgl-router /out/sgl-router \
     && /out/sgl-router --help >/dev/null
 
-FROM swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:$CANN_VERSION-$DEVICE_TYPE-$OS-$PYTHON_VERSION
-
+FROM FROM quay.io/huangxiaojun/cann::$CANN_VERSION-$DEVICE_TYPE-20261218
 ARG CANN_VERSION
 ARG DEVICE_TYPE
 
