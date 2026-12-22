@@ -53,7 +53,7 @@ ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post7
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post9
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -131,7 +131,7 @@ RUN ${PIP_INSTALL} \
     evalscope \
     pytest \
     msgpack \
-    cannbot-dsl==0.8.0
+    cannbot-dsl==0.8.5
 
 ### Install PyTorch and PTA
 RUN set -eux; \
@@ -151,7 +151,7 @@ RUN set -eux; \
            exit 1 ;; \
     esac; \
     ${PIP_INSTALL} \
-        "memfabric-hybrid==1.5.0.dev20261214" \
+        "memfabric-hybrid==1.5.0.dev20261220" \
         -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
     command -v mfcli; \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
@@ -204,7 +204,6 @@ RUN set -eux; \
     ${PIP_INSTALL} \
         ./sgl_kernel_npu*.whl \
         ./deep_ep*.whl \
-        ./attentions*.whl \
         ./torch_memory_saver*.whl; \
     cd "$(python3 -m pip show deep-ep | awk '/^Location:/ {print $2}')"; \
     ln -sf deep_ep/deep_ep_cpp*.so; \
