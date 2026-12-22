@@ -124,6 +124,7 @@ RUN apt-get update -y && apt upgrade -y && apt-get install -y \
     libxxhash-dev \
     libcli11-dev \
     libibverbs-dev \
+    libdw-dev \
     git-lfs \
     cpp-13=13.4.0-6ubuntu1~22~ppa2 \
     gcc-13=13.4.0-6ubuntu1~22~ppa2 \
@@ -241,7 +242,22 @@ RUN set -eux; \
     cd /; \
     rm -rf /tmp/sgl-kernel-npu
 
+
 RUN set -eux; \
+    case "${TARGETARCH}" in \
+        amd64) \
+            ASCEND_ARCH="x86_64"; \
+            ;; \
+        arm64) \
+            ASCEND_ARCH="aarch64"; \
+            ;; \
+        *) \
+            echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; \
+            exit 1; \
+            ;; \
+    esac; \
+    DEEPGEMM_DEV_LIB="${ASCEND_HOME_PATH}/${ASCEND_ARCH}-linux/devlib"; \
+    export LD_LIBRARY_PATH="${DEEPGEMM_DEV_LIB}:${DEEPGEMM_DEV_LIB}/device:${DEEPGEMM_DEV_LIB}/linux/${ASCEND_ARCH}:${LD_LIBRARY_PATH}"; \
     ${PIP_INSTALL} \
         tree-sitter \
         tree-sitter-cpp; \
