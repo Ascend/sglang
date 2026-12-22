@@ -60,6 +60,8 @@ ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
 ARG TARGETARCH
 
+ARG DEEPGEMM_ASCEND_REPO=https://github.com/baimangmang3/DeepGEMM-Ascend-public.git
+ARG DEEPGEMM_ASCEND_REF=develop/main
 COPY --from=sgl-router-builder /out/sgl-router /usr/local/bin/sgl-router
 
 RUN sgl-router --help >/dev/null
@@ -238,5 +240,43 @@ RUN set -eux; \
     ln -sf deep_ep/deep_ep_cpp.so; \
     cd /; \
     rm -rf /tmp/sgl-kernel-npu
+
+RUN set -eux; \
+    ${PIP_INSTALL} \
+        tree-sitter \
+        tree-sitter-cpp; \
+    \
+    DEEPGEMM_SRC=/tmp/DeepGEMM-Ascend-public; \
+    DEEPGEMM_DIST=/tmp/deepgemm-pod-dist; \
+    rm -rf "${DEEPGEMM_SRC}" "${DEEPGEMM_DIST}"; \
+    \
+    git clone \
+        --depth 1 \
+        --single-branch \
+        --branch "${DEEPGEMM_ASCEND_REF}" \
+        "${DEEPGEMM_ASCEND_REPO}" \
+        "${DEEPGEMM_SRC}"; \
+    cd "${DEEPGEMM_SRC}"; \
+    git rev-parse HEAD; \
+    \
+    git submodule update --init --recursive -- \
+        third-party/deep-jit \
+        third-party/magic_enum; \
+    \
+    mkdir -p "${DEEPGEMM_DIST}"; \
+    DG_USE_LOCAL_VERSION=0 python3 setup.py bdist_wheel \
+        --dist-dir "${DEEPGEMM_DIST}"; \
+    \
+    ${PIP_INSTALL} \
+        --no-deps \
+        --force-reinstall \
+        "${DEEPGEMM_DIST}"/deep_gemm_pod-*.whl; \
+    sha256sum "${DEEPGEMM_DIST}"/deep_gemm_pod-*.whl; \
+    \
+    cd /; \
+    python3 -c \
+        'import deep_gemm_pod; print(deep_gemm_pod.__version__, deep_gemm_pod.__file__)'; \
+    \
+    rm -rf "${DEEPGEMM_SRC}" "${DEEPGEMM_DIST}"
 
 CMD ["/bin/bash"]
