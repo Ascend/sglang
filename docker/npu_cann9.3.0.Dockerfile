@@ -242,7 +242,6 @@ RUN set -eux; \
     cd /; \
     rm -rf /tmp/sgl-kernel-npu
 
-
 RUN set -eux; \
     case "${TARGETARCH}" in \
         amd64) \
@@ -257,6 +256,8 @@ RUN set -eux; \
             ;; \
     esac; \
     DEEPGEMM_DEV_LIB="${ASCEND_HOME_PATH}/${ASCEND_ARCH}-linux/devlib"; \
+    LD_LIBRARY_PATH="${LD_LIBRARY_PATH%:}"; \
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${DEEPGEMM_DEV_LIB}:${DEEPGEMM_DEV_LIB}/device:${DEEPGEMM_DEV_LIB}/linux/${ASCEND_ARCH}"; \
     ${PIP_INSTALL} \
         tree-sitter \
         tree-sitter-cpp; \
@@ -293,6 +294,5 @@ RUN set -eux; \
         'import deep_gemm_pod; print(deep_gemm_pod.__version__, deep_gemm_pod.__file__)'; \
     \
     rm -rf "${DEEPGEMM_SRC}" "${DEEPGEMM_DIST}"
-    LD_LIBRARY_PATH="${LD_LIBRARY_PATH%:}";
-    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${DEEPGEMM_DEV_LIB}:${DEEPGEMM_DEV_LIB}/device:${DEEPGEMM_DEV_LIB}/linux/${ASCEND_ARCH}";
+
 CMD ["/bin/bash"]
