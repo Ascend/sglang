@@ -2,6 +2,55 @@
   "manifests": [
     {
       "schema_version": 1,
+      "image": "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.3.0.P250-a3-20261222.post1",
+      "dockerfile": "docker/npu_cann9.3.0.Dockerfile",
+      "generated_at": "2026-12-22T15:34:29.664063+00:00",
+      "build_args": {
+        "CANN_VERSION": "9.3.0.P250",
+        "DEVICE_TYPE": "a3",
+        "OS": "ubuntu22.04",
+        "PYTHON_VERSION": "py3.12",
+        "SGLANG_TAG": "main",
+        "PYTORCH_VERSION": "2.13.0",
+        "TORCHVISION_VERSION": "0.28.0",
+        "TORCHAUDIO_VERSION": "2.11.0",
+        "TORCH_NPU_VERSION": "2.13.0",
+        "TORCH_NPU_INDEX_URL": "https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/",
+        "SGLANG_KERNEL_NPU_TAG": "2026.12.0.test8",
+        "PIP_INDEX_URL": "https://pypi.org/simple/",
+        "PIP_INSTALL": "python3 -m pip install --no-cache-dir"
+      },
+      "git_clones": [
+        {
+          "remote": "https://github.com/sgl-project/sglang",
+          "branch": "main",
+          "dir": "/sgl-workspace/sglang"
+        }
+      ],
+      "declared_pip_pins": [
+        "torch==2.13.0",
+        "triton-ascend==3.6.0.post3"
+      ],
+      "sglang": {
+        "dir": "/sgl-workspace/sglang",
+        "remote": "https://github.com/sgl-project/sglang",
+        "branch": "main",
+        "commit": "edefd0033bdd875ef2fd323084f435936147baee",
+        "describe": "router-v0.1.0-2995-gedefd0033b",
+        "commit_date": "2026-12-22T07:01:59-08:00"
+      },
+      "os": {
+        "distro": "Ubuntu 22.04.5 LTS",
+        "kernel": "6.8.0-1077-azure",
+        "arch": "aarch64"
+      },
+      "cann": {
+        "toolkit": "latest set_env.sh",
+        "version_files": ""
+      }
+    },
+    {
+      "schema_version": 1,
       "image": "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.3.0.P250-950-20261222",
       "dockerfile": "docker/npu_cann9.3.0.Dockerfile",
       "generated_at": "2026-12-22T12:37:12.760314+00:00",
