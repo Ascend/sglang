@@ -48,11 +48,12 @@ ARG PYTORCH_VERSION="2.13.0"
 ARG TORCHVISION_VERSION="0.28.0"
 ARG TORCHAUDIO_VERSION="2.11.0"
 ARG TORCH_NPU_VERSION="2.13.0"
+ARG MINDIESD_VERSION="3.3.4"
 ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
-ARG SGLANG_TAG=release/20261215
+ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.test6
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post7
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -130,7 +131,7 @@ RUN ${PIP_INSTALL} \
     evalscope \
     pytest \
     msgpack \
-    cannbot-dsl==0.8.5
+    cannbot-dsl==0.8.0
 
 ### Install PyTorch and PTA
 RUN set -eux; \
@@ -150,20 +151,21 @@ RUN set -eux; \
            exit 1 ;; \
     esac; \
     ${PIP_INSTALL} \
-        "memfabric-hybrid==1.5.0.dev20261217" \
+        "memfabric-hybrid==1.5.0.dev20261214" \
         -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
     command -v mfcli; \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
 
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
 
+### Install MindIE-SD without replacing the pinned Torch/TorchNPU stack.
+RUN ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}"
 ## Install triton-ascend
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
 
 #Install SGLang
-RUN git clone https://github.com/Ascend/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
+RUN git clone https://github.com/sgl-project/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
     cd /sgl-workspace/sglang/python && rm -rf pyproject.toml && mv pyproject_npu.toml pyproject.toml && \
-    export SETUPTOOLS_SCM_PRETEND_VERSION=0.5.21 && \
     ${PIP_INSTALL} -v -e .[all_npu]
 
 ENV ASCEND_HOME_PATH=/usr/local/Ascend/cann-${CANN_VERSION}
@@ -202,11 +204,11 @@ RUN set -eux; \
     ${PIP_INSTALL} \
         ./sgl_kernel_npu*.whl \
         ./deep_ep*.whl \
+        ./attentions*.whl \
         ./torch_memory_saver*.whl; \
     cd "$(python3 -m pip show deep-ep | awk '/^Location:/ {print $2}')"; \
     ln -sf deep_ep/deep_ep_cpp*.so; \
     cd /; \
     rm -rf /tmp/sgl-kernel-npu
 
-RUN ${PIP_INSTALL} https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepgemm/sgl_deepgemm_ascend-0.1.6%2Bsgl.ep8-cp312-cp312-linux_$(arch).whl
 CMD ["/bin/bash"]
