@@ -52,7 +52,7 @@ ARG TORCH_NPU_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi/night
 
 ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post9
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.test8
 
 ARG CANN_SHMEM_VERSION=1.9.0
 
