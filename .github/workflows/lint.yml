@@ -2,8 +2,9 @@ name: Lint
 
 on:
   push:
-    branches: [main]
+    branches: [main, testcases-261230]
   pull_request:
+    branches: [main, testcases-261230]
 
 jobs:
   lint:
