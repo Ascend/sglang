@@ -47,7 +47,7 @@ QWEN3_5_122B_4P_OTHER_ARGS = [
     "--disable-radix-cache",
     "--trust-remote-code",
     "--mem-fraction-static",
-    0.878,
+    0.83,
     "--max-running-requests",
     128,
     "--cuda-graph-bs-decode",
