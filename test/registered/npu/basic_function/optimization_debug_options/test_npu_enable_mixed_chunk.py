@@ -14,7 +14,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=600, suite="full-1-npu-a3", nightly=True)
+register_npu_ci(est_time=600, suite="full-1-npu-a3-ver", nightly=True)
 
 
 class TestEnableMixedChunk(CustomTestCase):
@@ -28,7 +28,7 @@ class TestEnableMixedChunk(CustomTestCase):
     base_url = DEFAULT_URL_FOR_TEST
 
     # Very long prompt (~16k tokens), short prompt (32 tokens)
-    LONG_PROMPT = "Hello " * 3000
+    LONG_PROMPT = "Hello " * 1000 * 16
     SHORT_PROMPT = "The capital of France is"
 
     @classmethod
@@ -46,6 +46,7 @@ class TestEnableMixedChunk(CustomTestCase):
             "ascend",
             "--chunked-prefill-size",
             "4096",
+            "--disable-radix-cache"
         ]
         if enable_mixed_chunk:
             other_args.append("--enable-mixed-chunk")
