@@ -63,7 +63,7 @@ def destroy_global_indexer_capturer():
 
 
 def maybe_capture_indexer_topk(
-    layer_id: int, topk_indices: Optional[torch.Tensor]
+    layer_id: int, topk_indices: Optional[torch.Tensor], *, forward_batch=None
 ) -> Optional[torch.Tensor]:
     """Capture topk for layer_id if a capturer is set; pass through unchanged.
 
@@ -73,7 +73,15 @@ def maybe_capture_indexer_topk(
     if topk_indices is None:
         return None
     if (cap := get_global_indexer_capturer()) is not None:
-        cap.capture(layer_id=layer_id, topk_indices=topk_indices)
+        # Only the diagnostic copy is indexed by global KV write locations.
+        # SFA and layers sharing the indexer still consume the local rows.
+        strategy = getattr(forward_batch, "npu_zigzag_cp", None)
+        captured = (
+            strategy.gather_hidden_states(topk_indices, forward_batch)
+            if strategy is not None
+            else topk_indices
+        )
+        cap.capture(layer_id=layer_id, topk_indices=captured)
     return topk_indices
 
 

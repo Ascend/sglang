@@ -35,7 +35,8 @@ for _ in (
     sys.modules.setdefault(_, MagicMock())
 
 from sglang.srt import runtime_context as rc
-from sglang.srt.hardware_backend.npu.attention import ascend_dsa_backend
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.attention import ascend_backend, ascend_dsa_backend
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMaskBuilder,
@@ -47,11 +48,16 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
 )
 from sglang.srt.layers.cp import base as cp_base
+from sglang.srt.layers.cp import zigzag
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
+from sglang.srt.layers.cp.utils import prepare_cp_forward
+from sglang.srt.layers.moe.utils import AscendOpsConfig, DeepEPMode, MoeA2ABackend
+from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor import forward_context as fc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.state_capturer import indexer_topk, routed_experts
 from sglang.test.test_utils import CustomTestCase
 
 with (
@@ -61,6 +67,7 @@ with (
     from sglang.srt.hardware_backend.npu.modules import (
         deepseek_v2_attention_mla_npu as mla_npu,
     )
+    from sglang.srt.layers.attention.dsa import dsa_npu_indexer
 
 
 class TestExpandDsaSparseIndices(unittest.TestCase):
@@ -1162,6 +1169,596 @@ class TestDcpExtendMetadata(unittest.TestCase):
             )
             actual[piece.out_start : piece.out_end] = scratch[piece.index]
         self.assertTrue(torch.equal(actual, torch.arange(603)))
+
+
+class TestAscendGLMZigzagPrefillCP(CustomTestCase):
+    def setUp(self):
+        self.strategy = zigzag.ZigzagCPStrategy(cp_size=16)
+        self.strategy._prefill_backend_supported = True
+        self.enterContext(patch.object(cp_base, "_STRATEGY", self.strategy))
+        self.enterContext(
+            get_parallel().override(
+                tp_size=16,
+                moe_ep_size=16,
+                attn_tp_size=1,
+                attn_cp_size=16,
+                attn_cp_rank=0,
+                dcp_enabled=False,
+            )
+        )
+        self.enterContext(
+            rc.get_flags().moe.override(a2a_backend=MoeA2ABackend.NONE)
+        )
+        self.enterContext(
+            patch.object(
+                zigzag, "get_device", return_value=SimpleNamespace(device="cpu")
+            )
+        )
+        self.backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        self.backend.use_dsa = True
+        self.backend.attn_cp_size = 16
+        self.backend.dcp_size = 1
+        self.backend.is_draft_worker = False
+        self.backend.kv_cache_dtype = torch.int8
+        self.backend.qk_rope_head_dim = 64
+        self.pool = SimpleNamespace(index_k_store_dtype=torch.int8)
+        self.backend.token_to_kv_pool = self.pool
+        self.config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+        self.backend.glm_zigzag_cp = self.backend._init_glm_zigzag_cp(self.config)
+
+    def _batch(self, lengths, prefixes):
+        totals = [p + n for p, n in zip(prefixes, lengths, strict=True)]
+        meta = self.strategy.build_metadata(sum(lengths), totals, lengths)
+        pad_logical_token_to_physical(meta)
+        self.backend.forward_metadata = ForwardMetadata(
+            block_tables=torch.arange(len(lengths), dtype=torch.int32).view(-1, 1),
+            seq_lens_cpu_int=torch.tensor(totals, dtype=torch.int32),
+        )
+        return SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=lengths,
+            attn_cp_metadata=meta,
+            positions=torch.cat(
+                [torch.arange(p, end) for p, end in zip(prefixes, totals)]
+            ),
+            out_cache_loc=torch.arange(sum(lengths)) + 100,
+            num_token_non_padded=torch.tensor(sum(lengths), dtype=torch.int32),
+        )
+
+    def test_nextn_prefill_uses_segments_and_one_fused_moe_chunk(self):
+        from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
+            AscendOpsDispatcher,
+        )
+
+        self.backend.is_draft_worker = True
+        self.assertIsNone(self.backend._init_glm_zigzag_cp(self.config))
+        self.config.architectures = ["GlmMoeDsaForCausalLMNextN"]
+        with get_parallel().override(dcp_enabled=True):
+            self.assertIsNone(self.backend._init_glm_zigzag_cp(self.config))
+        self.backend.glm_zigzag_cp = self.backend._init_glm_zigzag_cp(self.config)
+        self.assertIs(self.backend.glm_zigzag_cp, self.strategy)
+        batch = self._batch([16512], [128])
+        config = AscendOpsConfig(prefill="fused_op", fused_op_max_tokens_per_rank=1040)
+        with (
+            rc.get_flags().moe.override(
+                a2a_backend=MoeA2ABackend.ASCEND_OPS,
+                speculative_context=True,
+                speculative_ascend_ops_config=config,
+                moe_ascend_ops_config=AscendOpsConfig(prefill="allgather"),
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.moe.zigzag.is_npu_arch35",
+                return_value=False,
+            ),
+        ):
+            self.backend.prepare_dsa_cp_metadata(batch)
+        fm = self.backend.forward_metadata
+        self.assertEqual(fm.block_tables.flatten().tolist(), [0, 0])
+        self.assertEqual(fm.actual_seq_lengths_q.tolist(), [516, 1032])
+        self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [644, 16640])
+        rows = batch.npu_zigzag_moe_rows
+        self.assertEqual((rows.physical, rows.routed, rows.maximum), (1056, 1032, 1032))
+        self.assertIsNone(rows.num_token_non_padded)
+        dispatcher = AscendOpsDispatcher.__new__(AscendOpsDispatcher)
+        dispatcher.ep_group = object()
+        dispatcher.ep_size = 16
+        dispatcher._fused_prefill_capacity = config.fused_op_max_tokens_per_rank
+        dispatcher._fused_buffer_capacity = dispatcher._fused_prefill_capacity
+        with (
+            rc.get_forward().scoped(forward_batch=batch, npu_moe_valid_topk_ids=False),
+            rc.get_flags().dp.override(enabled=False),
+        ):
+            dispatched = dispatcher._dispatch_fused_op(
+                torch.empty(rows.routed, 1),
+                torch.empty(rows.routed, 8),
+                torch.empty(rows.routed, 8, dtype=torch.int32),
+                is_prefill=True,
+            )
+        self.assertEqual(dispatched.forward_state.chunk_count, 1)
+
+        for mode in (
+            ForwardMode.DRAFT_EXTEND_V2,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DECODE,
+        ):
+            batch = self._batch([32, 1], [0, 0])
+            batch.forward_mode = mode
+            self.backend.prepare_dsa_cp_metadata(batch)
+            self.assertIsNone(self.backend.forward_metadata.cp_query_num_tokens)
+            self.assertFalse(hasattr(batch, "npu_zigzag_moe_rows"))
+
+    def test_untrimmed_local_moe_masks_only_the_physical_tail(self):
+        # A global bound of 33 would leave the entire 32-row CP shard active.
+        for prefill, mode, zbal in (
+            ("allgather", None, 0),
+            ("alltoallv", None, 0),
+            (None, DeepEPMode.LOW_LATENCY, 0),
+            (None, DeepEPMode.NORMAL, 1),
+        ):
+            backend = MoeA2ABackend.ASCEND_OPS if prefill else MoeA2ABackend.DEEPEP
+            for rank, live in ((0, 3), (1, 2)):
+                with (
+                    self.subTest(prefill=prefill, mode=mode, zbal=zbal, rank=rank),
+                    get_parallel().override(attn_cp_rank=rank),
+                    rc.get_forward().scoped(is_extend_in_batch=True),
+                    rc.get_flags().moe.override(
+                        a2a_backend=backend,
+                        deepep_mode=mode,
+                        moe_ascend_ops_config=AscendOpsConfig(prefill=prefill)
+                        if prefill
+                        else None,
+                    ),
+                    envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.override(zbal),
+                    patch.object(forward_batch_info, "_is_npu", True),
+                ):
+                    batch = self._batch([32, 1], [0, 0])
+                    self.backend.prepare_dsa_cp_metadata(batch)
+                    self.assertIsNone(batch.npu_zigzag_moe_rows)
+                    bound = forward_batch_info.ForwardBatch.moe_num_token_non_padded(
+                        batch
+                    )
+                    self.assertEqual(bound.item(), live)
+                    self.assertEqual(bound.dtype, torch.int32)
+                    physical = batch.attn_cp_metadata.per_rank_actual_token
+                    self.assertEqual(physical[rank], 32)
+
+    def test_short_request_opt_in(self):
+        self.assertIs(self.backend.glm_zigzag_cp, self.strategy)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, extend_seq_lens_cpu=[32, 1]
+        )
+        self.assertTrue(self.strategy.can_apply(33, batch))
+        batch.forward_mode = ForwardMode.MIXED
+        self.assertFalse(self.strategy.can_apply(33, batch))
+        batch.forward_mode = ForwardMode.EXTEND
+        batch.extend_seq_lens_cpu = [31, 31]
+        self.assertFalse(self.strategy.can_apply(62, batch))
+
+        other = zigzag.ZigzagCPStrategy(cp_size=16)
+        with patch.object(cp_base, "_STRATEGY", other):
+            self.pool.index_k_store_dtype = torch.float16
+            self.assertIsNone(self.backend._init_glm_zigzag_cp(self.config))
+            batch.extend_seq_lens_cpu = [32, 1]
+            self.assertFalse(other.can_apply(33, batch))
+
+    def test_segment_order_and_prefix(self):
+        for rank, rows, q, kv in (
+            (0, [0, 1, 0], [256, 257, 513], [4352, 129, 12288]),
+            (1, [0, 0], [256, 512], [4608, 12032]),
+        ):
+            with self.subTest(rank=rank), get_parallel().override(attn_cp_rank=rank):
+                batch = self._batch([8192, 1], [4096, 128])
+                positions = batch.positions
+                self.backend.prepare_dsa_cp_metadata(batch)
+                fm = self.backend.forward_metadata
+                self.assertEqual(fm.block_tables.flatten().tolist(), rows)
+                self.assertEqual(fm.actual_seq_lengths_q.tolist(), q)
+                self.assertEqual(fm.actual_seq_lengths_kv.tolist(), kv)
+                self.assertEqual(fm.cp_query_num_tokens, q[-1])
+                physical = batch.attn_cp_metadata.per_rank_actual_token[rank]
+                self.assertEqual(physical, 544)
+                self.assertIs(batch.positions, positions)
+                table = fm.block_tables
+                self.backend.prepare_dsa_cp_metadata(batch)
+                self.assertIs(fm.block_tables, table)
+
+    def test_prefix_without_total_length_cpu_mirror(self):
+        batch = self._batch([32, 1], [12, 4])
+        batch.attn_cp_metadata = None
+        batch.input_ids = torch.arange(33)
+        batch.seq_lens_cpu = None
+        batch.extend_prefix_lens_cpu = [12, 4]
+        with get_parallel().override(enable_cp_tp_group_sharing=False):
+            prepare_cp_forward(batch)
+        self.backend.prepare_dsa_cp_metadata(batch)
+        fm = self.backend.forward_metadata
+        self.assertEqual(fm.actual_seq_lengths_q.tolist(), [1, 2, 3])
+        self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [13, 5, 44])
+
+    def test_causal_boundary_for_each_local_query(self):
+        for lengths in (
+            [8192],
+            [8192, 8192],
+            [8198, 8198],
+            [16000, 1],
+            [8193] + [1] * 63,
+            [256] * 64,
+        ):
+            for rank in (0, 1, 7, 15):
+                with self.subTest(rank=rank, lengths=lengths), get_parallel().override(
+                    attn_cp_rank=rank
+                ):
+                    batch = self._batch(lengths, list(range(len(lengths))))
+                    self.backend.prepare_dsa_cp_metadata(batch)
+                    fm = self.backend.forward_metadata
+                    indices = self.strategy.local_q_indices(sum(lengths), batch)
+                    expected = batch.positions[indices] + 1
+                    self.assertLessEqual(fm.block_tables.size(0), 2 * len(lengths))
+                    begin = 0
+                    for end, kv in zip(
+                        fm.actual_seq_lengths_q.tolist(),
+                        fm.actual_seq_lengths_kv.tolist(),
+                        strict=True,
+                    ):
+                        self.assertGreater(end, begin)
+                        visible = torch.arange(kv - (end - begin) + 1, kv + 1)
+                        torch.testing.assert_close(visible, expected[begin:end])
+                        begin = end
+                    self.assertEqual(begin, indices.numel())
+
+    def test_indexer_and_sfa_keep_physical_rows_and_share_segments(self):
+        for main in (torch.int8, torch.bfloat16):
+            for index in (torch.int8, torch.bfloat16):
+                with self.subTest(main=main, index=index):
+                    self._check_indexer_and_sfa(main, index)
+
+    def _check_indexer_and_sfa(self, main, index):
+        self.backend.kv_cache_dtype = main
+        self.pool.index_k_store_dtype = index
+        self.backend.glm_zigzag_cp = self.backend._init_glm_zigzag_cp(self.config)
+        self.assertIs(self.backend.glm_zigzag_cp, self.strategy)
+        quant_index = index == torch.int8
+        packed_kv = main == torch.int8
+        batch = self._batch([65, 1], [10, 3])
+        rows = batch.attn_cp_metadata.per_rank_actual_token[0]
+        # Rank 0 owns A[0:3], B[0:1], A[63:65]. Poison the operator tails.
+        live = 6
+        indices = torch.full((rows, 1, 4), 7, dtype=torch.int32)
+        li = MagicMock(return_value=(indices, None))
+        qli = MagicMock(return_value=indices)
+        q = torch.ones(rows, 2, 512, dtype=torch.bfloat16)
+        rope = torch.ones(rows, 2, 64, dtype=q.dtype)
+        weights = torch.ones(rows, 2, dtype=q.dtype)
+
+        class Indexer(dsa_npu_indexer.DSANPUIndexerMixin, SimpleNamespace):
+            pass
+
+        indexer = Indexer(
+            dsa_enable_prefill_cp=True,
+            rotary_emb=None,
+            n_heads=2,
+            head_dim=128,
+            hidden_size=8,
+            index_topk=4,
+            num_init_tokens=0,
+            num_local_tokens=0,
+            weights_proj=MagicMock(weight=weights, return_value=(weights,)),
+            wq_b=lambda x: (x.new_zeros((rows, 256)),),
+            wk=lambda x: (x.new_zeros((rows, 128)),),
+            k_norm=lambda k: k,
+        )
+        self.pool.index_k_scale_buffer = object() if quant_index else None
+        self.pool.indexer_hadamard_128 = None
+        self.pool.index_k_scale_dtype = torch.float16
+        self.pool.set_index_k_scale_buffer = MagicMock()
+        self.pool.set_index_k_buffer = MagicMock()
+        self.pool.get_index_k_buffer = MagicMock()
+        self.pool.get_index_k_scale_buffer = MagicMock()
+        self.pool.dsa_kv_cache_store_fp8 = packed_kv
+        key = torch.empty(1, 1, 1, 656 if packed_kv else 512, dtype=main)
+        key_rope = None if packed_kv else torch.empty(1, 1, 1, 64, dtype=main)
+        self.pool.get_kv_buffer = lambda layer: (key, key_rope)
+
+        def quantize(x, hadamard, dtype, scale_dtype):
+            return x.to(dtype), torch.ones(x.shape[:-1], dtype=scale_dtype)
+
+        with (
+            patch.object(
+                dsa_npu_indexer, "get_attn_backend", return_value=self.backend
+            ),
+            patch.object(
+                dsa_npu_indexer, "get_token_to_kv_pool", return_value=self.pool
+            ),
+            patch.object(dsa_npu_indexer, "_quantize_npu_indexer_activation", quantize),
+            patch.object(
+                dsa_npu_indexer,
+                "cp_gather_full_sequence_states",
+                return_value=q.new_zeros((66, 128)),
+            ),
+            patch.object(
+                dsa_npu_indexer.envs.SGLANG_NPU_USE_MULTI_STREAM,
+                "get",
+                return_value=False,
+            ),
+            patch.object(torch, "npu", create=True),
+            patch.object(
+                dsa_npu_indexer,
+                "torch_npu",
+                SimpleNamespace(npu_lightning_indexer=li),
+                create=True,
+            ),
+            patch.object(
+                torch.ops, "npu", SimpleNamespace(npu_quant_lightning_indexer=qli)
+            ),
+        ):
+            topk = indexer.forward_npu(
+                x=q.new_zeros((rows, 8)),
+                q_lora=q.new_zeros((rows, 16)),
+                positions=self.strategy.shard_position_ids(batch.positions, batch),
+                forward_batch=batch,
+                layer_id=0,
+            )
+        selected, unused = (qli, li) if quant_index else (li, qli)
+        selected.assert_called_once()
+        unused.assert_not_called()
+        read = selected.call_args.kwargs
+        self.assertEqual(read["query"].dtype, index)
+        self.assertEqual(read["sparse_mode"], 3)
+        self.assertEqual(read["layout_query"], "TND")
+        self.assertEqual(read["layout_key"], "PA_BSND")
+        if quant_index:
+            self.assertEqual(read["query_dequant_scale"].shape[0], rows)
+        for name in ("query", "weights"):
+            self.assertEqual(read[name].shape[0], rows)
+        self.assertEqual(read["block_table"].flatten().tolist(), [0, 1, 0])
+        self.assertEqual(read["actual_seq_lengths_query"].tolist(), [3, 4, 6])
+        self.assertEqual(read["actual_seq_lengths_key"].tolist(), [13, 4, 75])
+        self.assertEqual(topk.shape, (rows, 4))
+        self.assertTrue((topk[:live] == 7).all())
+        self.assertTrue((topk[live:] == -1).all())
+
+        for new_stage in (False, True):
+            if new_stage:
+                # The first layer on this stage reuses the incoming TopK.
+                batch = self._batch([65, 1], [10, 3])
+            result = q.clone()
+            result[live:] = torch.nan
+            op = (
+                "npu_kv_quant_sparse_flash_attention"
+                if packed_kv
+                else "npu_sparse_flash_attention"
+            )
+            with (
+                patch.object(ascend_backend, "is_npu_arch35", return_value=False),
+                patch.object(
+                    ascend_backend, "get_dsa_token_shard_plan", return_value=None
+                ),
+                patch.object(
+                    ascend_backend, "is_dsa_enable_prefill_cp", return_value=True
+                ),
+                patch.object(
+                    ascend_backend.torch_npu,
+                    op,
+                    return_value=result if packed_kv else (result, None, None),
+                ) as sfa,
+            ):
+                output = self.backend.forward_sparse(
+                    q,
+                    None,
+                    None,
+                    SimpleNamespace(layer_id=0, scaling=0.5),
+                    batch,
+                    save_kv_cache=False,
+                    q_rope=rope,
+                    topk_indices=topk,
+                )
+            sfa.assert_called_once()
+            inputs = sfa.call_args.kwargs
+            self.assertEqual(inputs["sparse_mode"], 3)
+            self.assertEqual(inputs["layout_query"], "TND")
+            self.assertEqual(inputs["layout_kv"], "PA_BSND")
+            self.assertEqual(inputs["query"].shape[0], rows)
+            torch.testing.assert_close(inputs["sparse_indices"].squeeze(1), topk)
+            for name in ("block_table", "actual_seq_lengths_query"):
+                torch.testing.assert_close(inputs[name], read[name])
+                if not new_stage:
+                    self.assertIs(inputs[name], read[name])
+            torch.testing.assert_close(
+                inputs["actual_seq_lengths_kv"], read["actual_seq_lengths_key"]
+            )
+            self.assertEqual(output.shape, q.shape)
+            torch.testing.assert_close(output[:live], q[:live])
+            self.assertTrue((output[live:] == 0).all())
+
+    def test_capture_restores_cp_rows_without_replacing_shared_topk(self):
+        batch = self._batch([32, 1], [12, 4])
+        self.backend.prepare_dsa_cp_metadata(batch)
+        meta = batch.attn_cp_metadata
+        order = meta.gather_index
+        meta.prepare_gather_index(batch.positions.device)
+        self.assertIs(meta.gather_index, order)
+        expected = torch.arange(33, dtype=torch.int32).view(-1, 1)
+        physical = torch.full((16, 32, 1), -1, dtype=torch.int32)
+        physical[0, :3] = expected[[0, 32, 31]]
+        for rank in range(1, 16):
+            physical[rank, :2] = expected[[rank, 31 - rank]]
+
+        def gather(output, shard):
+            torch.testing.assert_close(shard, physical[0, :3])
+            output.copy_(physical[:, :3].flatten(0, 1))
+
+        group = SimpleNamespace(all_gather_into_tensor=MagicMock(side_effect=gather))
+        cap = MagicMock()
+        experts = routed_experts.RoutedExpertsCapturer.__new__(
+            routed_experts.RoutedExpertsCapturer
+        )
+        experts.device_topk_size = 2
+        experts.num_fused_shared_experts = 1
+        experts.device_cache = MagicMock()
+        with (
+            get_parallel().override(attn_cp_group=group),
+            rc.get_forward().scoped(forward_batch=batch),
+            patch.object(routed_experts, "_is_npu", True),
+            patch.object(indexer_topk, "get_global_indexer_capturer") as get_cap,
+        ):
+            local = physical[0]
+            get_cap.return_value = None
+            indexer_topk.maybe_capture_indexer_topk(0, local, forward_batch=batch)
+            group.all_gather_into_tensor.assert_not_called()
+            get_cap.return_value = cap
+            shared = indexer_topk.maybe_capture_indexer_topk(
+                0, local, forward_batch=batch
+            )
+            self.assertIs(shared, local)
+            torch.testing.assert_close(
+                cap.capture.call_args.kwargs["topk_indices"], expected
+            )
+            # A non-A2A layer has already gathered the wider physical shards.
+            with patch.object(
+                routed_experts,
+                "is_moe_input_scattered_across_dp_ranks",
+                return_value=False,
+            ):
+                experts.capture(0, physical.flatten(0, 1))
+            self.assertEqual(group.all_gather_into_tensor.call_count, 1)
+            with rc.get_flags().moe.override(a2a_backend=MoeA2ABackend.ASCEND_FUSEEP):
+                experts.capture(1, local[:3])
+                cache = experts.device_cache
+                experts.device_cache = None
+                experts.capture(2, local[:3])
+            self.assertEqual(group.all_gather_into_tensor.call_count, 3)
+            self.assertEqual(cache.capture.call_count, 2)
+            for call in cache.capture.call_args_list:
+                ids = call.args[1]
+                torch.testing.assert_close(ids[:, :1], expected)
+                self.assertTrue((ids[:, 1] == -1).all())
+
+    def test_int8_gather_uses_logical_rows_and_restores_cache_order(self):
+        # The single-token second request is between rank 0's two A blocks.
+        # Other ranks send two live rows and one row of collective padding.
+        for rank in (0, 1):
+            with self.subTest(rank=rank), get_parallel().override(attn_cp_rank=rank):
+                self._check_int8_gather(rank)
+
+    def test_interleave_int8_packs_once_and_skips_collective_padding(self):
+        strategy = InterleaveCPStrategy(cp_size=16)
+        n = 4097
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=strategy.build_metadata(n, [n]),
+            out_cache_loc=torch.arange(n),
+        )
+        layer = SimpleNamespace(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            is_nextn=False,
+            attn_mqa=SimpleNamespace(layer_id=0),
+            rebuild_cp_kv_cache=MagicMock(),
+        )
+        # Carry each token's unique index through the opaque INT8 record.
+        records = torch.zeros(16 * 257, 164, dtype=torch.int32)
+        records[:, 0] = torch.arange(16 * 257)
+        gathered = records.view(257, 16, 164).transpose(0, 1).contiguous()
+        pool = SimpleNamespace(
+            dtype=torch.int8,
+            dsa_kv_cache_store_c8=True,
+            kv_cache_dim=656,
+            quant_block_size=128,
+            k_buffer=[torch.empty(n, 656, dtype=torch.int8)],
+            _kv_local_offset=lambda layer_id: 0,
+            _pack_dsa_quant_kv_cache=MagicMock(
+                return_value=gathered[1, :256].view(torch.int8)
+            ),
+            _scatter_cache=MagicMock(),
+        )
+        local = torch.zeros(272, 1, 1, dtype=torch.bfloat16)
+        with (
+            get_parallel().override(attn_cp_rank=1),
+            patch.object(mla_npu, "get_token_to_kv_pool", return_value=pool),
+            patch.object(
+                mla_npu,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="prefill"),
+            ),
+            patch(
+                "sglang.srt.layers.cp.interleave.attn_cp_interleave_gather",
+                return_value=gathered.flatten(0, 1),
+            ) as gather,
+        ):
+            self.assertTrue(
+                mla_npu._save_glm_cp_int8(layer, batch, local, local, local)
+            )
+        pool._pack_dsa_quant_kv_cache.assert_called_once()
+        self.assertEqual(pool._pack_dsa_quant_kv_cache.call_args.args[0].size(0), 256)
+        self.assertEqual(gather.call_args.args[0].shape, (257, 164))
+        layer.rebuild_cp_kv_cache.assert_not_called()
+        _, loc, written = pool._scatter_cache.call_args.args
+        torch.testing.assert_close(loc.flatten(), batch.out_cache_loc)
+        torch.testing.assert_close(written.squeeze(1).view(torch.int32), records[:n])
+
+    def _check_int8_gather(self, rank):
+        batch = self._batch([32, 1], [12, 4])
+        self.backend.prepare_dsa_cp_metadata(batch)
+        records = torch.arange(33 * 656).view(33, 656).to(torch.int8)
+        full = torch.arange(33, dtype=torch.bfloat16).view(-1, 1, 1)
+        local = self.strategy.shard_hidden_states(full, batch)
+        live = 3 if rank == 0 else 2
+        layer = SimpleNamespace(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            is_nextn=False,
+            attn_mqa=SimpleNamespace(layer_id=0),
+            rebuild_cp_kv_cache=MagicMock(),
+        )
+        pool = SimpleNamespace(
+            dtype=torch.int8,
+            dsa_kv_cache_store_c8=True,
+            kv_cache_dim=656,
+            quant_block_size=128,
+            k_buffer=[torch.empty(133, 656, dtype=torch.int8)],
+            _kv_local_offset=lambda layer_id: 0,
+            _pack_dsa_quant_kv_cache=MagicMock(
+                side_effect=lambda k, pe: records[k.flatten().long()]
+            ),
+            _scatter_cache=MagicMock(),
+        )
+
+        def all_gather(output, shard):
+            self.assertEqual(shard.dtype, torch.int32)
+            gathered = output.view(torch.int8).view(16, 3, 656)
+            gathered.fill_(-1)
+            gathered[0].copy_(records[[0, 32, 31]])
+            for peer in range(1, 16):
+                gathered[peer, :2].copy_(records[[peer, 31 - peer]])
+            sent = shard.view(torch.int8)
+            torch.testing.assert_close(sent[:live], gathered[rank, :live])
+            gathered[rank].copy_(sent)
+
+        group = SimpleNamespace(world_size=16, all_gather_into_tensor=all_gather)
+        with (
+            get_parallel().override(attn_cp_group=group),
+            patch.object(mla_npu, "get_token_to_kv_pool", return_value=pool),
+        ):
+            layer.is_nextn = True
+            self.assertFalse(
+                mla_npu._save_glm_cp_int8(
+                    layer, batch, local, local, local, zigzag_strategy=self.strategy
+                )
+            )
+            layer.is_nextn = False
+            for _ in range(2):
+                self.assertTrue(
+                    mla_npu._save_glm_cp_int8(
+                        layer, batch, local, local, local, zigzag_strategy=self.strategy
+                    )
+                )
+        self.assertEqual(pool._scatter_cache.call_count, 2)
+        _, loc, written = pool._scatter_cache.call_args.args
+        torch.testing.assert_close(loc.flatten(), batch.out_cache_loc)
+        torch.testing.assert_close(written.squeeze(1), records)
+        layer.rebuild_cp_kv_cache.assert_not_called()
+        packed = pool._pack_dsa_quant_kv_cache.call_args_list
+        self.assertEqual([call.args[0].shape[0] for call in packed], [live, live])
 
 
 class TestAscendKPoolPrefillCP(CustomTestCase):

@@ -35,9 +35,11 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
 from sglang.srt.layers.attention.dsa.utils import (
     dsa_use_prefill_cp,
 )
+from sglang.srt.layers.cp.zigzag import ZigzagContextParallelMetadata
 from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
@@ -407,80 +409,91 @@ def _apply_interleaved_rope_with_half_output(rotary_emb, positions, q_pe, k_pe):
     return q_pe, k_pe
 
 
+def _gather_glm_interleave_int8(local, batch, n, cp):
+    from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 
-def _save_glm_cp_int8(m, batch, latent_cache, k_nope, k_pe):
-    # Only for this deployment's eager interleaved DSA prefill. The normal
-    # pool packer uses an independent scale per 128 values within one token.
-    from sglang.srt.layers.cp.interleave import (
-        attn_cp_interleave_gather,
-        is_interleave_extend,
-    )
+    rows = (n + cp - 1) // cp
+    if local.shape[0] != rows:
+        padded = local.new_zeros((rows, local.shape[1]))
+        padded[: local.shape[0]].copy_(local)
+        local = padded
+    gathered = attn_cp_interleave_gather(local.view(torch.int32)).view(torch.int8)
+    # Cache the inverse round-robin permutation for this batch only.
+    idx = getattr(batch, "_glm_cp_row_order", None)
+    if idx is None:
+        idx = torch.arange(cp * rows, device=local.device, dtype=torch.long)
+        idx = idx.view(cp, rows).t().contiguous().view(-1)[:n]
+        batch._glm_cp_row_order = idx
+    return gathered.index_select(0, idx)
+
+
+def _save_glm_cp_int8(m, batch, latent_cache, k_nope, k_pe, *, zigzag_strategy=None):
+    from sglang.srt.layers.cp.interleave import is_interleave_extend
     from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
 
     pool = get_token_to_kv_pool()
     meta = batch.attn_cp_metadata
+    zigzag = (
+        zigzag_strategy is not None
+        and batch.forward_mode == ForwardMode.EXTEND
+        and isinstance(meta, ZigzagContextParallelMetadata)
+    )
     if (
-        not is_interleave_extend(batch)
+        not (zigzag or is_interleave_extend(batch))
         or not getattr(pool, "dsa_kv_cache_store_c8", False)
         or pool.dtype != torch.int8
         or pool.kv_cache_dim != 656
         or pool.quant_block_size != 128
-        or m.kv_lora_rank != 512 or m.qk_rope_head_dim != 64
-        or k_nope.dtype != latent_cache.dtype or k_pe.dtype != latent_cache.dtype
+        or m.kv_lora_rank != 512
+        or m.qk_rope_head_dim != 64
+        or k_nope.dtype != latent_cache.dtype
+        or k_pe.dtype != latent_cache.dtype
         or getattr(pool, "layer_shard_enabled", False)
         or getattr(pool, "full_kv_pool", None) is not None
-        or meta.graph_num_tokens is not None or meta.gather_index is not None
-        or runtime_context.get_parallel().attn_cp_size != 16
-        or get_disagg().disaggregation_mode != "prefill"
         or m.is_nextn
+    ):
+        return False
+    parallel = runtime_context.get_parallel()
+    cp = parallel.attn_cp_size
+    if not zigzag and (
+        meta.graph_num_tokens is not None
+        or meta.gather_index is not None
+        or cp != 16
+        or get_disagg().disaggregation_mode != "prefill"
     ):
         return False
     loc, _, _ = unwrap_write_loc(batch.out_cache_loc)
     n = int(meta.total_seq_lens)
-    if n < 4096 or n != loc.numel():
-        return False
-    cp = 16
-    rows = (n + cp - 1) // cp
     lengths = meta.per_rank_logical_token or meta.per_rank_actual_token
-    if any(int(lengths[i]) != (n + cp - 1 - i) // cp for i in range(cp)):
+    if n != loc.numel() or len(lengths) != cp:
         return False
-    rank = runtime_context.get_parallel().attn_cp_rank
-    real = int(lengths[rank])
-    # Use the same pack routine as NPUMLATokenToKVPool._set_kv_buffer_npu.
-    # Only local rows are packed. Never change indexer or expert selection.
+    if zigzag:
+        if min(lengths) <= 0 or sum(lengths) != n:
+            return False
+    elif n < 4096 or any(
+        int(lengths[i]) != (n + cp - 1 - i) // cp for i in range(cp)
+    ):
+        return False
+
+    real = int(lengths[parallel.attn_cp_rank])
+    # Scales are per token and per 128-value tile. Pack only logical rows,
+    # then transport each record as opaque words without a numerical cast.
     local = pool._pack_dsa_quant_kv_cache(
         k_nope[:real].contiguous(), k_pe[:real].contiguous()
     )
-    if real != rows:
-        padded = local.new_zeros((rows, pool.kv_cache_dim))
-        padded[:real].copy_(local)
-        local = padded
-    # Transport the record as opaque words, no numerical conversion.
-    gathered = attn_cp_interleave_gather(local.view(torch.int32)).view(torch.int8)
-    # Restore logical order. Cache this permutation on this forward batch
-    # only. Tail padding must never displace any real cache row.
-    idx = getattr(batch, "_glm_cp_row_order", None)
-    if idx is None:
-        idx = torch.arange(cp * rows, device=loc.device, dtype=torch.long)
-        idx = idx.view(cp, rows).t().contiguous().view(-1)[:n]
-        batch._glm_cp_row_order = idx
-    packed = gathered.index_select(0, idx)
-    # Validate once per shape class on every rank, before using these bytes.
-    # The decision depends only on identical host-side geometry on all ranks.
-    key = (n % cp == 0, n > 16396)
-    seen = getattr(pool, "_glm_cp_checked", set())
-    if key not in seen:
-        orig_k, orig_pe = m.rebuild_cp_kv_cache(latent_cache, batch, k_nope, k_pe)
-        expected = pool._pack_dsa_quant_kv_cache(
-            orig_k.contiguous(), orig_pe.contiguous()
+    if zigzag:
+        # The inverse permutation needs the full split list, including empty
+        # blocks. It also removes collective padding before the cache scatter.
+        packed = zigzag_strategy.gather_kv_cache(local.view(torch.int32), batch).view(
+            torch.int8
         )
-        if packed.shape != expected.shape or not torch.equal(packed, expected):
-            raise RuntimeError("INT8 CP packed cache byte comparison failed")
-        print(f"GLM_PACK_MATCH rank={rank} layer={m.layer_id} n={n} width={packed.shape[1]}", flush=True)
-        seen.add(key)
-        pool._glm_cp_checked = seen
+    else:
+        packed = _gather_glm_interleave_int8(local, batch, n, cp)
+
     pool._scatter_cache(
-        pool.k_buffer[pool._kv_local_offset(m.attn_mqa.layer_id)].view(-1, 1, pool.kv_cache_dim),
+        pool.k_buffer[pool._kv_local_offset(m.attn_mqa.layer_id)].view(
+            -1, 1, pool.kv_cache_dim
+        ),
         loc.view(-1, 1),
         packed.view(-1, 1, pool.kv_cache_dim),
     )
@@ -498,6 +511,7 @@ def forward_dsa_prepare_npu(
 ):
     cache_written = False
     dynamic_scale = None
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
     mla_preprocess_used = (
@@ -610,15 +624,27 @@ def forward_dsa_prepare_npu(
                 q_pe, k_pe = m.rotary_emb(positions, q_pe, k_pe)
 
         if dsa_use_prefill_cp(forward_batch):
+            zigzag_strategy = getattr(backend, "glm_zigzag_cp", None)
+            if (
+                zigzag_strategy is not None
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+            ):
+                # The first KV gather precedes the indexer, which a stage
+                # receiving shared TopK from its predecessor may skip entirely.
+                backend.prepare_dsa_cp_metadata(forward_batch)
             cache_written = _save_glm_cp_int8(
-                m, forward_batch, latent_cache, k_nope, k_pe
+                m,
+                forward_batch,
+                latent_cache,
+                k_nope,
+                k_pe,
+                zigzag_strategy=zigzag_strategy,
             )
             if not cache_written:
                 k_nope, k_pe = m.rebuild_cp_kv_cache(
                     latent_cache, forward_batch, k_nope, k_pe
                 )
 
-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
         topk_indices = m.indexer(
             hidden_states,
@@ -645,7 +671,10 @@ def forward_dsa_prepare_npu(
     if backend.uses_dcp_partial_attention(forward_batch):
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
 
-    topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
+    if not backend.is_draft_worker:
+        maybe_capture_indexer_topk(
+            m.layer_id, topk_indices, forward_batch=forward_batch
+        )
 
     return (
         q_pe,

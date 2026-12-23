@@ -7,7 +7,11 @@ import torch
 import torch_npu
 from sgl_kernel_npu.operators.attention import attention_sinks, attention_sinks_prefill
 
-from sglang.srt.configs.model_config import AttentionArch, is_deepseek_dsa
+from sglang.srt.configs.model_config import (
+    AttentionArch,
+    is_deepseek_dsa,
+    is_glm_moe_dsa,
+)
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
@@ -48,6 +52,11 @@ from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
+from sglang.srt.layers.cp.zigzag import (
+    ZigzagContextParallelMetadata,
+    ZigzagCPStrategy,
+    _lists_to_device,
+)
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
@@ -125,6 +134,8 @@ class ForwardMetadata:
     # CPU mirror of actual_seq_lengths_q_pa for host-side padding trims.
     actual_seq_lengths_q_pa_cpu: Optional[torch.Tensor] = None
     actual_seq_lengths_kv: Optional[torch.Tensor] = None
+    # Valid local Q rows when the physical PCP shard has trailing padding.
+    cp_query_num_tokens: Optional[int] = None
     seqused_q: Optional[torch.Tensor] = None  # Valid query counts; padding is 0.
     flash_mla_metadata: Optional[torch.Tensor] = None
     dcp_mtp_attn_mask: Optional[torch.Tensor] = None
@@ -385,8 +396,7 @@ class AscendAttnBackend(AttentionBackend):
                 model_runner.token_to_kv_pool,
                 modelslim_cache_layout,
             )
-        # Only DSA models (GLM-5.2, DeepSeek-V3-DSA, ...) consume the per-token DSA
-        # CP metadata built by prepare_dsa_cp_metadata; V4 keeps its own variant.
+        # DSA uses prepare_dsa_cp_metadata. V4 keeps its own variant.
         self.use_dsa = is_deepseek_dsa(model_runner.model_config.hf_config)
         parallel = get_parallel()
         # Draft KV remains replicated even when the target uses DCP.
@@ -564,6 +574,34 @@ class AscendAttnBackend(AttentionBackend):
             self.dllm_block_size = self.dllm_config.block_size
 
         self.attn_cp_size = get_parallel().attn_cp_size
+        self.glm_zigzag_cp = self._init_glm_zigzag_cp(
+            model_runner.model_config.hf_config
+        )
+
+    def _init_glm_zigzag_cp(self, hf_config) -> Optional[ZigzagCPStrategy]:
+        # The runner checks can_apply before it asks us for forward metadata.
+        # The native NextN head also runs ordinary EXTEND. Check the group's
+        # DCP setting since draft KV itself is always replicated.
+        cache_dtypes = (torch.int8, torch.bfloat16)
+        index_dtype = getattr(self.token_to_kv_pool, "index_k_store_dtype", None)
+        if (
+            self.attn_cp_size <= 1
+            or not self.use_dsa
+            or get_parallel().dcp_enabled
+            or not is_glm_moe_dsa(hf_config)
+            or (
+                self.is_draft_worker
+                and hf_config.architectures[0] != "GlmMoeDsaForCausalLMNextN"
+            )
+            or self.kv_cache_dtype not in cache_dtypes
+            or index_dtype not in cache_dtypes
+        ):
+            return None
+        strategy = get_cp_strategy()
+        if not isinstance(strategy, ZigzagCPStrategy) or strategy.cp_kv_sharded:
+            return None
+        strategy.allow_short_requests()
+        return strategy
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (
@@ -1850,6 +1888,36 @@ class AscendAttnBackend(AttentionBackend):
         attn_output = attn_output.view(-1, num_heads * head_size)
         return attn_output
 
+    def _prepare_glm_zigzag_metadata(self, meta: ZigzagContextParallelMetadata) -> None:
+        """One paged-attention row per nonempty contiguous local Q segment."""
+        fm = self.forward_metadata
+        meta.prepare_gather_index(fm.block_tables.device)
+        row_ids, q_ends, kv_lens = [], [], []
+        total_q = 0
+        # Match shard_hidden_states: all prev blocks, then all next blocks.
+        # The strategy's KV endpoints already include each request's prefix.
+        for lengths, ends in (
+            (meta.actual_seq_q_prev_list, meta.kv_len_prev_list),
+            (meta.actual_seq_q_next_list, meta.kv_len_next_list),
+        ):
+            for req, (length, end) in enumerate(zip(lengths, ends, strict=True)):
+                if length == 0:
+                    continue
+                total_q += length
+                row_ids.append(req)
+                q_ends.append(total_q)
+                kv_lens.append(end)
+
+        assert total_q == meta.total_q_prev_tokens + meta.total_q_next_tokens > 0
+        inputs = _lists_to_device(
+            {"row_ids": row_ids, "q_ends": q_ends, "kv_lens": kv_lens},
+            fm.block_tables.device,
+        )
+        fm.block_tables = fm.block_tables.index_select(0, inputs["row_ids"])
+        fm.actual_seq_lengths_q = inputs["q_ends"]
+        fm.actual_seq_lengths_kv = inputs["kv_lens"]
+        fm.cp_query_num_tokens = total_q
+
     def prepare_dsa_cp_metadata(self, forward_batch: ForwardBatch) -> None:
         if getattr(forward_batch, "dsa_cp_metadata_prepared", False):
             return
@@ -1858,6 +1926,31 @@ class AscendAttnBackend(AttentionBackend):
         if getattr(forward_batch, "attn_cp_metadata", None) is None:
             return
         if not forward_batch.forward_mode.is_context_parallel_extend():
+            return
+
+        if (
+            isinstance(forward_batch.attn_cp_metadata, ZigzagContextParallelMetadata)
+            and self.glm_zigzag_cp is not None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+        ):
+            from sglang.srt.hardware_backend.npu.moe.zigzag import ZigzagMoERows
+
+            # The eager runner has already sharded positions for RoPE. Leave
+            # the batch's global positions and the KV write order untouched.
+            meta = forward_batch.attn_cp_metadata
+            self._prepare_glm_zigzag_metadata(meta)
+            # Capturers need to restore the original token order. Only one
+            # attention-TP rank per CP shard is supported for this readback.
+            if get_parallel().attn_tp_size == 1:
+                forward_batch.npu_zigzag_cp = self.glm_zigzag_cp
+            query_ends = self.forward_metadata.actual_seq_lengths_q
+            rows = ZigzagMoERows.for_batch(meta, query_ends)
+            forward_batch.npu_zigzag_moe_rows = rows
+            if rows is None and get_parallel().attn_tp_size == 1:
+                # Dispatchers retaining the padded CP shard still need the
+                # local prefix for TopK. An attention-TP slice has its own bound.
+                forward_batch.npu_zigzag_moe_bound = query_ends[-1]
+            forward_batch.dsa_cp_metadata_prepared = True
             return
 
         strategy = get_cp_strategy()
@@ -1887,9 +1980,8 @@ class AscendAttnBackend(AttentionBackend):
             local_positions, forward_batch.attn_cp_metadata, dim=0
         )
 
-        # Per-token request ids for the local rows: the Ascend paged-attention
-        # operators consume per-token block-table rows under CP (same
-        # convention as prepare_dsv4_cp_metadata).
+        # Interleaved queries have gaps. Keep the per-token representation
+        # for them and for backends that have not opted into segmented reads.
         extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
         if extend_lens is None:
             seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
@@ -2304,7 +2396,7 @@ class AscendAttnBackend(AttentionBackend):
                 actual_seq_lengths_kv,
             )
             logical_rows = getattr(self.forward_metadata, "cp_query_num_tokens", None)
-            if logical_rows is not None:
+            if logical_rows is not None and logical_rows < attn_out.shape[0]:
                 # All-masked physical PCP rows can produce NaNs. They must
                 # not reach the output projection or subsequent reductions.
                 attn_out[logical_rows:].zero_()

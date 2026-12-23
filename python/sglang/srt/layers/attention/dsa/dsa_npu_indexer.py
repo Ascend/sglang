@@ -235,6 +235,15 @@ def _get_indexer_query_shard(
     return shard
 
 
+def _mask_cp_topk_padding(topk_indices, metadata):
+    # Both LI and QLI describe only the live TND rows. Clear the physical
+    # tail before sharing TopK with another layer or pipeline stage.
+    live = getattr(metadata, "cp_query_num_tokens", None)
+    if live is not None and live < topk_indices.shape[0]:
+        topk_indices[live:].fill_(-1)
+    return topk_indices
+
+
 class DSANPUIndexerMixin:
     def _forward_npu_lsa_indexer(
         self,
@@ -290,9 +299,7 @@ class DSANPUIndexerMixin:
         input_on_attn_tp_slices: bool = False,
         dynamic_scale: torch.Tensor = None,
     ) -> torch.Tensor:
-        # DSA prefill CP metadata is Ascend-local and is first consumed by this
-        # indexer (before the attention backend's forward_extend), so prepare it
-        # here rather than in the shared eager runner.
+        # Prepare Ascend-local metadata unless the main KV gather already did.
         attn_backend = get_attn_backend()
         # Hybrid models (Kimi K2/K3) wrap a full-attn and a linear backend;
         # unwrap before preparing CP metadata as well as reading it.
@@ -626,16 +633,7 @@ class DSANPUIndexerMixin:
                 if is_prefill
                 else block_table,
             )
-        if (
-            is_prefill
-            and self.dsa_enable_prefill_cp
-            and forward_batch.attn_cp_metadata is not None
-            and not use_quant_indexer
-        ):
-            if use_quant_indexer:
-                raise RuntimeError(
-                    "DSANPUIndexerMixin.do_npu_cp_balance_indexer is not implemented for quantized indexer cache"
-                )
+        if is_prefill and uses_prefill_cp and not use_quant_indexer:
             topk_indices = self.do_npu_cp_balance_indexer(
                 q.view(-1, self.n_heads, self.head_dim),
                 past_key_states,
@@ -644,7 +642,7 @@ class DSANPUIndexerMixin:
                 actual_seq_lengths_kv,
                 block_table,
             )
-            return topk_indices
+            return _mask_cp_topk_padding(topk_indices, attn_backend.forward_metadata)
         else:
             if is_prefill and uses_prefill_cp:
                 weights = weights.contiguous().view(-1, weights.shape[-1])
@@ -720,6 +718,10 @@ class DSANPUIndexerMixin:
             else:
                 forward_batch.npu_indexer_topk_is_local = False
             # Keep DSA top-k as [T, K]; NPU attention expands it when needed.
+            if is_prefill and uses_prefill_cp:
+                return _mask_cp_topk_padding(
+                    topk_indices, attn_backend.forward_metadata
+                )
             return topk_indices
 
     def do_npu_cp_balance_indexer(

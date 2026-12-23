@@ -13,7 +13,10 @@ from sglang.srt.layers.dp_attention import (
     get_dp_local_slice_cpu,
     is_dp_attention_enabled,
 )
-from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.moe import (
+    get_moe_a2a_backend,
+    is_moe_input_scattered_across_dp_ranks,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -21,13 +24,16 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_resources,
     get_schedule,
     is_scheduler_io_rank,
 )
 from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
-from sglang.srt.utils.device import async_d2h
+from sglang.srt.utils.device import async_d2h, is_npu
+
+_is_npu = is_npu()
 
 # Key of the routed-expert rows in the tensor dicts pipeline stages exchange.
 PP_ROUTED_EXPERTS_KEY = "routed_experts"
@@ -135,7 +141,19 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             )
 
     def capture(self, layer_id: int, topk_indices: torch.Tensor):
-        if self.device_cache is None and not _is_scattered_a2a_backend():
+        batch = get_forward().forward_batch if _is_npu else None
+        strategy = getattr(batch, "npu_zigzag_cp", None)
+        gather_tp = strategy is None and _is_scattered_a2a_backend()
+        if strategy is not None:
+            if is_moe_input_scattered_across_dp_ranks():
+                # All CP peers must join, even those without a device cache.
+                topk_indices = strategy.gather_hidden_states(topk_indices, batch)
+            elif self.device_cache is not None:
+                # The FFN already gathered full physical shards in rank order.
+                topk_indices = batch.attn_cp_metadata.restore_gathered_rows(
+                    topk_indices
+                )
+        if self.device_cache is None and not gather_tp:
             return
         device_width = self.device_topk_size
         if topk_indices.shape[1] != device_width:
@@ -149,7 +167,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             topk_indices = F.pad(
                 topk_indices, (0, self.num_fused_shared_experts), value=-1
             )
-        if _is_scattered_a2a_backend():
+        if gather_tp:
             local_topk = topk_indices
             topk_indices = self.gather_buffer[
                 : local_topk.size(0) * get_parallel().attn_tp_size
@@ -196,7 +214,11 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         cuda_graph_batch: Optional[int],
     ) -> torch.Tensor:
         # Gathered rows start at buffer offset zero on every DP rank.
-        if is_dp_attention_enabled() and not _is_scattered_a2a_backend():
+        if (
+            is_dp_attention_enabled()
+            and getattr(forward_batch, "npu_zigzag_cp", None) is None
+            and not _is_scattered_a2a_backend()
+        ):
             # GPU->CPU sync would break overlap; operate on CPU directly.
             local_start_pos, local_num_tokens = get_dp_local_slice_cpu(
                 forward_batch, can_run_graph, cuda_graph_batch

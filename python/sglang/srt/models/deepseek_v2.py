@@ -1233,6 +1233,15 @@ class DeepseekV2MoE(nn.Module):
                     leave_output_sum=leave_output_sum,
                 )
         else:
+            if _is_npu:
+                rows = getattr(forward_batch, "npu_zigzag_moe_rows", None)
+                if rows is not None:
+                    return rows.run(
+                        self.forward_deepep,
+                        hidden_states,
+                        forward_batch,
+                        input_ids_global,
+                    )
             return self.forward_deepep(
                 hidden_states, forward_batch, input_ids_global=input_ids_global
             )

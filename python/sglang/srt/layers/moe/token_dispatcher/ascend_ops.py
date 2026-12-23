@@ -153,6 +153,9 @@ class _MegaMoEState:
     valid_topk_ids: bool = False
     ep_size: int = 0
     chunk_count: int = 1
+    # The prefill limit may be smaller than the shared prefill/decode buffer.
+    chunk_size: int = 0
+    chunk_offset: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -313,6 +316,14 @@ class AscendOpsDispatcher(BaseDispatcher):
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        forward = get_forward()
+        if is_prefill:
+            cp_rows = getattr(forward.forward_batch, "npu_zigzag_moe_rows", None)
+            if cp_rows is not None:
+                # All EP ranks must enter the same number of collectives even
+                # when only one local shard exceeds the capacity.
+                assert num_tokens == cp_rows.routed
+                max_rows = cp_rows.maximum
         chunk_count = 1
         if max_rows > capacity:
             if is_prefill and capacity > 0:
@@ -323,7 +334,6 @@ class AscendOpsDispatcher(BaseDispatcher):
                     f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
                     f"per rank, exceeding the MegaMoE capacity of {capacity}"
                 )
-        forward = get_forward()
         valid_topk_ids = bool(forward.npu_moe_valid_topk_ids)
         if valid_topk_ids:
             forward.set("npu_moe_valid_topk_ids", False)
@@ -343,6 +353,7 @@ class AscendOpsDispatcher(BaseDispatcher):
                 valid_topk_ids=valid_topk_ids,
                 ep_size=self.ep_size,
                 chunk_count=chunk_count,
+                chunk_size=capacity if chunk_count > 1 else 0,
             ),
         )
 

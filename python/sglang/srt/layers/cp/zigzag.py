@@ -131,6 +131,42 @@ class ZigzagContextParallelMetadata(BaseContextParallelMetadata):
     actual_seq_q_prev_list: Optional[List[int]] = None
     actual_seq_q_next_list: Optional[List[int]] = None
 
+    # Optional inverse permutation for equal-width, rank-major collectives.
+    # Only eager backends that request it pay for the per-token index.
+    gather_index: Optional[torch.Tensor] = None
+
+    def prepare_gather_index(self, device: torch.device) -> None:
+        if self.gather_index is not None:
+            return
+        lengths = self.per_rank_logical_token or self.per_rank_actual_token
+        width = max(lengths)
+        # Empty blocks still occupy a slot in cp_reverse_index. Each rank
+        # starts at a multiple of width, including any collective padding.
+        starts = []
+        blocks_per_rank = 2 * self.bs
+        for rank in range(len(lengths)):
+            offset = rank * width
+            first = rank * blocks_per_rank
+            for length in self.reverse_split_len[first : first + blocks_per_rank]:
+                starts.append(offset)
+                offset += length
+        order = []
+        for block in self.cp_reverse_index:
+            start = starts[block]
+            order.extend(range(start, start + self.reverse_split_len[block]))
+        self.gather_index = async_h2d(order, dtype=torch.long, device=device)
+
+    def restore_gathered_rows(self, gathered: torch.Tensor) -> torch.Tensor:
+        """Restore logical order from rank-major rows with either padding width."""
+        lengths = self.per_rank_logical_token or self.per_rank_actual_token
+        width = max(lengths)
+        if gathered.shape[0] != len(lengths) * width:
+            # A non-A2A FFN gathers physical shards, wider than KV shards.
+            assert gathered.shape[0] == sum(self.per_rank_actual_token)
+            shards = gathered.unflatten(0, (len(lengths), -1))
+            gathered = shards[:, :width].flatten(0, 1)
+        return gathered.index_select(0, self.gather_index)
+
 
 ContextParallelMetadata = ZigzagContextParallelMetadata
 
@@ -388,24 +424,12 @@ class ZigzagCPStrategy(ContextParallelStrategy):
     def gather_hidden_states(
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
-        gathered = self._all_gather_reorganized(x, forward_batch)
-        chunks = torch.split(
-            gathered, forward_batch.attn_cp_metadata.reverse_split_len, dim=0
-        )
-        return torch.cat(
-            [chunks[i] for i in forward_batch.attn_cp_metadata.cp_reverse_index], dim=0
-        )
+        return self._all_gather_reorganized(x, forward_batch)
 
     def gather_kv_cache(
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
-        gathered = self._all_gather_reorganized(x, forward_batch)
-        chunks = torch.split(
-            gathered, forward_batch.attn_cp_metadata.reverse_split_len, dim=0
-        )
-        return torch.cat(
-            [chunks[i] for i in forward_batch.attn_cp_metadata.cp_reverse_index], dim=0
-        )
+        return self._all_gather_reorganized(x, forward_batch)
 
     def local_q_indices(self, num_tokens: int, forward_batch) -> Any:
         meta = forward_batch.attn_cp_metadata
@@ -559,13 +583,17 @@ class ZigzagCPStrategy(ContextParallelStrategy):
                 device=x.device,
                 dtype=x.dtype,
             )
-        group.all_gather_into_tensor(gathered, x)
+        group.all_gather_into_tensor(gathered, x.contiguous())
+        if getattr(meta, "gather_index", None) is not None:
+            return gathered.index_select(0, meta.gather_index)
 
         chunks = torch.split(gathered, [max_len] * self.cp_size, dim=0)
-        return torch.cat(
+        unpadded = torch.cat(
             [
                 chunks[rank][:per_rank_len]
                 for rank, per_rank_len in enumerate(per_rank_token)
             ],
             dim=0,
         )
+        blocks = torch.split(unpadded, meta.reverse_split_len, dim=0)
+        return torch.cat([blocks[i] for i in meta.cp_reverse_index], dim=0)

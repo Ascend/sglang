@@ -1436,8 +1436,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         )
 
     def moe_num_token_non_padded(self) -> Optional[torch.Tensor]:
-        """Bound for masking a sparse MoE's padded rows, or None when the MoE
-        input is a gathered buffer whose real rows are not a prefix of it."""
+        """Bound for masking padded MoE rows, or None for a trimmed input or
+        a gathered buffer whose real rows do not form a contiguous prefix."""
+        if _is_npu:
+            rows = getattr(self, "npu_zigzag_moe_rows", None)
+            if rows is not None:
+                return rows.num_token_non_padded
+
         from sglang.srt.layers.layer_boundary import batch_gathers_over_moe_cp
         from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
 
@@ -1446,6 +1451,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             and self.attn_cp_metadata is not None
             and self.forward_mode.is_context_parallel_extend()
         ):
+            # Only local routing sees one contiguous Zigzag prefix. A buffer
+            # gathered across CP can have padding between peers' live rows.
+            if _is_npu:
+                bound = getattr(self, "npu_zigzag_moe_bound", None)
+                if bound is not None:
+                    return bound
+
             from sglang.srt.layers.cp.base import get_cp_strategy
 
             strategy = get_cp_strategy()

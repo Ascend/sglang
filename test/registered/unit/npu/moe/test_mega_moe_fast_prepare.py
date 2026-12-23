@@ -40,6 +40,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         *,
         rows=6,
         capacity=96,
+        chunk_size=0,
         topk=2,
         num_experts=8,
         ep_size=4,
@@ -113,6 +114,8 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             buffer_capacity=capacity,
             valid_topk_ids=valid_topk_ids,
             ep_size=ep_size,
+            chunk_count=(rows + chunk_size - 1) // chunk_size if chunk_size else 1,
+            chunk_size=chunk_size,
         )
         recorder = _OpRecorder()
         merged_env = {"SGLANG_NPU_MEGA_MOE_FAST_PREP": "1", **(env or {})}
@@ -193,11 +196,54 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         lt_count = sum("aten.lt" in n for n in names)
         self.assertEqual(lt_count, 1, f"mask must be built once, got: {names}")
 
+    def test_chunk_masks_use_local_prefix_and_prefill_stride(self):
+        # Both ranks have five physical rows. Only one has a live second
+        # chunk. The shared decode buffer can be wider than a prefill chunk.
+        for capacity, fast, sizes in (
+            (4, True, [4, 1]),
+            (8, True, [4, 1]),
+            (1024, True, [1024, 1024]),
+            (8, False, [8, 8]),
+        ):
+            for live in (4, 5):
+                with self.subTest(capacity=capacity, fast=fast, live=live):
+                    op, _, outputs = self._run_layers(
+                        rows=5,
+                        capacity=capacity,
+                        chunk_size=4,
+                        topk=8,
+                        num_experts=16,
+                        num_non_padded=live if live < 5 else None,
+                        layers=2,
+                        env={"SGLANG_NPU_MEGA_MOE_FAST_PREP": str(int(fast))},
+                    )
+                    self.assertEqual(op.call_count, 4)
+                    for output in outputs:
+                        self.assertEqual(output.shape[0], 5)
+                    for i, call in enumerate(op.call_args_list):
+                        size = sizes[i % 2]
+                        self.assertEqual(call.kwargs["x"].shape[0], size)
+                        count = 4 if i % 2 == 0 else live - 4
+                        self.assertEqual(
+                            call.kwargs["x_active_mask"].tolist(),
+                            [1] * count + [0] * (size - count),
+                        )
+
+    def test_same_size_chunks_cache_different_masks_across_layers(self):
+        op, _, _ = self._run_layers(
+            rows=8, capacity=4, chunk_size=4, num_non_padded=6, layers=2
+        )
+        masks = [call.kwargs["x_active_mask"] for call in op.call_args_list]
+        self.assertEqual(masks[0].tolist(), [1, 1, 1, 1])
+        self.assertEqual(masks[1].tolist(), [1, 1, 0, 0])
+        self.assertIs(masks[0], masks[2])
+        self.assertIs(masks[1], masks[3])
+
     def test_no_padding_when_count_is_none(self):
         fake_op, recorder, _ = self._run_layers(num_non_padded=None)
         kw = fake_op.call_args.kwargs
         self.assertEqual(tuple(kw["x"].shape), (6, _HIDDEN))
-        self.assertIsNone(kw["x_active_mask"])
+        self.assertEqual(kw["x_active_mask"].tolist(), [1] * 6)
         names = self._op_names(recorder)
         for forbidden in ("aten.pad", "aten.cat", "aten.where", "aten.lt"):
             self.assertFalse(any(forbidden in n for n in names), names)

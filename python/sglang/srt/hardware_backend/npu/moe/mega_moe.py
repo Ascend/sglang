@@ -652,12 +652,17 @@ def a3_verify_mask_scope(bound):
 
 
 def _get_active_mask(
-    rows: int, num_token_non_padded: torch.Tensor, *, dsv41_a3: bool = False
+    rows: int,
+    num_token_non_padded: torch.Tensor,
+    *,
+    chunk_offset: int = 0,
+    chunk_size: int = 0,
+    dsv41_a3: bool = False,
 ) -> torch.Tensor:
     # Computed once per ForwardBatch: during full-graph capture the comparison
     # reads the static count buffer, so replay refreshes the shared mask while
     # every MegaMoE layer reuses the same tensor with zero per-layer mask ops.
-    scope = _a3_verify_masks.get() if dsv41_a3 else None
+    scope = _a3_verify_masks.get() if dsv41_a3 and not chunk_size else None
     if scope is not None and scope[0] is num_token_non_padded:
         masks = scope[1]
         if rows not in masks:
@@ -665,7 +670,9 @@ def _get_active_mask(
             masks[rows] = (indices < num_token_non_padded).to(torch.int8)
         return masks[rows]
     forward_batch = get_forward().forward_batch
-    key = (rows, num_token_non_padded.data_ptr())
+    # Use the original bound's storage identity, never a temporary slice's
+    # address. Two equally sized chunks may have different active prefixes.
+    key = (rows, num_token_non_padded.data_ptr(), chunk_offset, chunk_size)
     if dsv41_a3:
         # A warmup tensor cannot replace the comparison in the captured graph.
         key += (torch.npu.is_current_stream_capturing(),)
@@ -673,9 +680,10 @@ def _get_active_mask(
         cache = getattr(forward_batch, _MASK_CACHE_ATTR, None)
         if cache is not None and key in cache:
             return cache[key]
-    mask = (_row_indices(rows, num_token_non_padded.device) < num_token_non_padded).to(
-        torch.int8
-    )
+    valid = num_token_non_padded
+    if chunk_size:
+        valid = (valid - chunk_offset).clamp(min=0, max=chunk_size)
+    mask = (_row_indices(rows, valid.device) < valid).to(torch.int8)
     if forward_batch is not None:
         cache = getattr(forward_batch, _MASK_CACHE_ATTR, None)
         if cache is None:
@@ -928,7 +936,13 @@ def _prepare_inputs_fast(
         mask_rows = rows
 
     if num_token_non_padded is not None:
-        mask = _get_active_mask(mask_rows, num_token_non_padded, dsv41_a3=dsv41_a3)
+        mask = _get_active_mask(
+            mask_rows,
+            num_token_non_padded,
+            chunk_offset=state.chunk_offset,
+            chunk_size=rows if state.chunk_size else 0,
+            dsv41_a3=dsv41_a3,
+        )
     else:
         skey = (x.device, rows, mask_rows)
         mask = _STATIC_ACTIVE_MASKS.get(skey)
@@ -946,7 +960,7 @@ def run_mega_moe(
     if state.chunk_count > 1:
         from dataclasses import replace
 
-        cap = state.buffer_capacity
+        cap = state.chunk_size or state.buffer_capacity
         total_rows = x.shape[0]
         parts = []
         for c in range(state.chunk_count):
@@ -960,7 +974,14 @@ def run_mega_moe(
                 x_c = x.new_empty((0, x.shape[1]))
                 ids_c = state.topk_ids.new_empty((0, state.topk_ids.shape[1]))
                 w_c = state.topk_weights.new_empty((0, state.topk_weights.shape[1]))
-            sub_state = replace(state, topk_ids=ids_c, topk_weights=w_c, chunk_count=1)
+            sub_state = replace(
+                state,
+                topk_ids=ids_c,
+                topk_weights=w_c,
+                chunk_count=1,
+                chunk_size=cap,
+                chunk_offset=start,
+            )
             out_c = run_mega_moe(x_c, config, sub_state)
             if start < total_rows:
                 parts.append(out_c)
