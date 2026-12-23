@@ -111,6 +111,13 @@ fi
 
 echo "Transformers version for sglang: $(${PIP_FOR_SGLANG} show transformers | grep Version | cut -d: -f2)"
 
+# The synced PR benchmark/test helpers may import packages that a prebuilt
+# image predates (e.g. meteorjson replaced orjson in the benchmark requests).
+if ! ${PYTHON_FOR_SGLANG} -c 'import meteorjson' >/dev/null 2>&1; then
+    echo "meteorjson is missing, install it."
+    ${PIP_FOR_SGLANG} install meteorjson -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
+fi
+
 # copy or download required file
 cp /root/.cache/huggingface/hub/datasets--anon8231489123--ShareGPT_Vicuna_unfiltered/snapshots/192ab2185289094fc556ec8ce5ce1e8e587154ca/ShareGPT_V3_unfiltered_cleaned_split.json /tmp
 #curl -o /tmp/test.jsonl -L https://gh-proxy.test.osinfra.cn/https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
