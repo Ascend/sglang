@@ -160,6 +160,13 @@ if [ "${SGLANG_USE_IMAGE:-}" = "true" ] || [ "${SGLANG_USE_IMAGE:-}" = "True" ];
         echo "Syncing PR sglang/test → ${IMAGE_SGLANG_PKG}/test"
         cp -r "${sglang_source_path}/python/sglang/test/"* "${IMAGE_SGLANG_PKG}/test/"
     fi
+    # The benchmark harness drives every perf case; an image built before a
+    # community refactor of it would otherwise fail at import time.
+    if [ -d "${sglang_source_path}/python/sglang/benchmark" ]; then
+        echo "Syncing PR sglang/benchmark → ${IMAGE_SGLANG_PKG}/benchmark"
+        mkdir -p "${IMAGE_SGLANG_PKG}/benchmark"
+        cp -r "${sglang_source_path}/python/sglang/benchmark/"* "${IMAGE_SGLANG_PKG}/benchmark/"
+    fi
 else
     export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
 fi
