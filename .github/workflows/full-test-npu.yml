@@ -35,11 +35,15 @@ jobs:
       ref: ${{ steps.set-vars.outputs.ref }}
       job_filter: ${{ steps.set-vars.outputs.job_filter }}
       image_a3: ${{ steps.set-vars.outputs.image_a3 }}
+      run_start_metadata: ${{ steps.set-vars.outputs.run_start_metadata }}
     steps:
       # When triggered by PR, no inputs parameters are used. The latest community code is tested by default.
       - name: Set image config
         id: set-vars
         env:
+          # Pass untrusted PR metadata through environment variables to avoid shell‑script interpolation,
+          # mitigating script injection risks from fork branch names.
+          HEAD_LABEL: ${{ github.event.pull_request.head.label }}
           JOB_FILTER: ${{ inputs.job_filter }}
         run: |
           if [ -z "${{ inputs.ref }}" ]; then
@@ -56,6 +60,21 @@ jobs:
           else
             echo "image_a3=${{ inputs.image_a3 }}" >> $GITHUB_OUTPUT
           fi
+
+          # If the pipeline is triggered by a PR, this variable takes the source branch label of the PR;
+          # otherwise, it uses the branch or tag name of the current ref.
+          BRANCH_LABEL="$HEAD_LABEL"
+          if [ -z "${BRANCH_LABEL}" ]; then
+            BRANCH_LABEL="${{ github.ref_name }}"
+          fi
+          BRANCH_LABEL="$(echo "${BRANCH_LABEL}" | tr -cd 'a-zA-Z0-9._/:' | tr '/:' '--')"
+          # Package run metadata (branch/workflow/create_time) as a single JSON for reuse by all
+          # test jobs; create_time is UTC+8 date + time (minute precision) recorded once at run
+          # start, shared even across midnight.
+          BEIJING_CREATE_TIME="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+          RUN_START_METADATA="$(python3 -c "import json,sys; print(json.dumps({'branch_label':sys.argv[1],'workflow_name':sys.argv[2],'create_time':sys.argv[3]}))" "$BRANCH_LABEL" "${{ github.workflow }}" "${BEIJING_CREATE_TIME}")"
+          # Write to GITHUB_OUTPUT and print to the log in one command.
+          echo "run_start_metadata=${RUN_START_METADATA}" | tee -a $GITHUB_OUTPUT
 
 #  nighly-test-npu:
 #    needs: [set-image-config]
@@ -341,10 +360,21 @@ jobs:
 #          echo "All nightly test jobs passed"
 #
 
+  # The router the PD tests in nightly-poc-multi-node-tests launch.
+  sgl-router-build-aarch64:
+    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-tests,')) }}
+    needs: [set-image-config]
+    uses: ./.github/workflows/_pr-test-sgl-router-build.yml
+    with:
+      git_ref: ${{ inputs.ref || '' }}
+      runs_on: ubuntu-22.04-arm
+      artifact_name: sgl-router-aarch64-nightly-npu
+    secrets: inherit
+
   nightly-poc-multi-node-tests:
     name: multi-node-poc
     if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-tests,')) }}
-    needs: [set-image-config]
+    needs: [set-image-config, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
       max-parallel: 1
