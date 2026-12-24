@@ -18,7 +18,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=900, suite="full-4-npu-a3-ver", nightly=True)
+register_npu_ci(est_time=900, suite="full-4-npu-a3", nightly=True)
 
 _MM_PROCESS_CONFIG = json.dumps(
     {

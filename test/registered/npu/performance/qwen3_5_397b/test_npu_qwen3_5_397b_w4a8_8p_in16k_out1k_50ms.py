@@ -55,7 +55,7 @@ QWEN3_5_397B_16K_OTHER_ARGS = [
     "--max-running-requests",
     144,
     "--mem-fraction-static",
-    0.7,
+    0.6,
     "--max-total-tokens",
     635000,
     "--cuda-graph-bs-decode",
