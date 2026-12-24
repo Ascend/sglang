@@ -147,19 +147,6 @@ jobs:
       use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
-      # TEMP (PR validation only): restrict this PR to the new parameter tests.
-      only_tests: |
-        test/registered/npu/basic_function/runtime_opts/test_npu_constrained_json_whitespace.py
-        test/registered/npu/basic_function/parameter/test_npu_otlp_service_name.py
-        test/registered/npu/basic_function/parameter/test_npu_trust_request_chat_template.py
-        test/registered/npu/basic_function/parameter/test_npu_log_schedule_decisions.py
-        test/registered/npu/basic_function/speculative_inference/test_npu_eagle_rejection_sampling.py
-        test/registered/npu/basic_function/speculative_inference/test_npu_eagle_rejection_sampling_args.py
-        test/registered/npu/basic_function/HiCache/test_npu_hicache_storage_prefetch_retry.py
-        test/registered/npu/basic_function/HiCache/test_npu_hicache_host_memory_fraction.py
-        test/registered/npu/basic_function/offloading/test_npu_ple_offload.py
-        test/registered/npu/basic_function/offloading/test_npu_ple_offload_args.py
-        test/registered/unit/npu/moe/test_moe_ascend_ops_config_validation.py
     secrets: inherit
 
   full-test-2-npu-a3:
