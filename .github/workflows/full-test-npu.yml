@@ -134,7 +134,7 @@ jobs:
   full-test-1-npu-a3:
     name: full-test-1-npu-a3
     # TEMP (PR validation only): allow pull_request on Ascend testcases-261230.
-    if: ${{ github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request' }}
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
