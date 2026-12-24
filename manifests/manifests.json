@@ -2,6 +2,60 @@
   "manifests": [
     {
       "schema_version": 1,
+      "image": "quay.io/ascend/sglang:cann9.3.0.P250-a3-20261224.post1",
+      "dockerfile": "docker/npu_cann9.3.0.Dockerfile",
+      "generated_at": "2026-12-24T13:42:01.927594+00:00",
+      "build_args": {
+        "CANN_VERSION": "9.3.0.P250",
+        "DEVICE_TYPE": "a3",
+        "OS": "ubuntu22.04",
+        "PYTHON_VERSION": "py3.12",
+        "SGLANG_TAG": "main",
+        "PYTORCH_VERSION": "2.13.0",
+        "TORCHVISION_VERSION": "0.28.0",
+        "TORCHAUDIO_VERSION": "2.11.0",
+        "TORCH_NPU_VERSION": "2.13.0",
+        "TORCH_NPU_INDEX_URL": "https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/",
+        "SGLANG_KERNEL_NPU_TAG": "2026.12.0.test13",
+        "CANN_SHMEM_VERSION": "1.9.0",
+        "PIP_INDEX_URL": "https://pypi.org/simple/",
+        "PIP_INSTALL": "python3 -m pip install --no-cache-dir",
+        "DEEPGEMM_ASCEND_REPO": "https://github.com/baimangmang3/DeepGEMM-Ascend-public.git",
+        "DEEPGEMM_ASCEND_REF": "develop/main"
+      },
+      "git_clones": [
+        {
+          "remote": "https://github.com/sgl-project/sglang",
+          "branch": "main",
+          "dir": "/sgl-workspace/sglang"
+        }
+      ],
+      "declared_pip_pins": [
+        "torch==2.13.0",
+        "memfabric-hybrid==1.5.0.dev20261220",
+        "cann-shmem==1.9.0",
+        "triton-ascend==3.6.0.post3"
+      ],
+      "sglang": {
+        "dir": "/sgl-workspace/sglang",
+        "remote": "https://github.com/sgl-project/sglang",
+        "branch": "main",
+        "commit": "85f2e2f5552ac1785e808153ae9009f10fe47f7c",
+        "describe": "router-v0.1.0-3206-g85f2e2f555",
+        "commit_date": "2026-12-24T21:00:27+08:00"
+      },
+      "os": {
+        "distro": "Ubuntu 22.04.5 LTS",
+        "kernel": "6.8.0-1077-azure",
+        "arch": "aarch64"
+      },
+      "cann": {
+        "toolkit": "latest set_env.sh",
+        "version_files": ""
+      }
+    },
+    {
+      "schema_version": 1,
       "image": "quay.io/ascend/sglang:cann9.3.0.P250-950-20261224.post1",
       "dockerfile": "docker/npu_cann9.3.0.Dockerfile",
       "generated_at": "2026-12-24T13:41:08.150381+00:00",
