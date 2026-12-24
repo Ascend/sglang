@@ -16,7 +16,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=900, suite="full-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=2400, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 # Based on the smallest existing DSPARK NPU test:
 # test/registered/npu/accuracy/deepseek_v4_flash/test_npu_deepseek_v4_flash_fp8_4p_gpqa_a5.py
@@ -159,7 +159,7 @@ class TestNpuDSparkCompactParamsA5(CustomTestCase):
                 process = popen_launch_server(
                     DEEPSEEK_V4_FLASH_DEFAULT_MODEL_PATH,
                     DEFAULT_URL_FOR_TEST,
-                    timeout=1200,
+                    timeout=3600,
                     other_args=_build_other_args(sps_path, sts_path),
                     env=DSPARK_COMPACT_A5_ENVS,
                     return_stdout_stderr=(out_log, err_log),
