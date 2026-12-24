@@ -2,6 +2,58 @@
   "manifests": [
     {
       "schema_version": 1,
+      "image": "quay.io/ascend/sglang:cann9.2.0-a3-glm54",
+      "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
+      "generated_at": "2026-12-24T12:38:17.974539+00:00",
+      "build_args": {
+        "CANN_VERSION": "9.2.0",
+        "DEVICE_TYPE": "a3",
+        "OS": "ubuntu22.04",
+        "PYTHON_VERSION": "py3.12",
+        "SGLANG_TAG": "main",
+        "PYTORCH_VERSION": "2.13.0",
+        "TORCHVISION_VERSION": "0.28.0",
+        "TORCHAUDIO_VERSION": "2.11.0",
+        "TORCH_NPU_VERSION": "2.13.0",
+        "MINDIESD_VERSION": "3.3.4",
+        "TORCH_NPU_INDEX_URL": "https://ascend.devcloud.huaweicloud.com/pypi/simple/",
+        "SGLANG_KERNEL_NPU_TAG": "2026.12.0.post9",
+        "PIP_INDEX_URL": "https://pypi.org/simple/",
+        "PIP_INSTALL": "python3 -m pip install --no-cache-dir"
+      },
+      "git_clones": [
+        {
+          "remote": "https://github.com/WayneLuo-HW/sgl-glm54-npu-temp",
+          "branch": "main",
+          "dir": "/sgl-workspace/sglang"
+        }
+      ],
+      "declared_pip_pins": [
+        "torch==2.13.0",
+        "torch-npu==2.13.0",
+        "mindiesd==3.3.4",
+        "triton-ascend==3.6.0.post3"
+      ],
+      "sglang": {
+        "dir": "/sgl-workspace/sglang",
+        "remote": "https://github.com/WayneLuo-HW/sgl-glm54-npu-temp",
+        "branch": "main",
+        "commit": "23294506fdf7d1ed6fc6f00a981d879485ad6d47",
+        "describe": "2329450",
+        "commit_date": "2026-12-24T16:05:37+08:00"
+      },
+      "os": {
+        "distro": "Ubuntu 22.04.5 LTS",
+        "kernel": "6.8.0-1077-azure",
+        "arch": "aarch64"
+      },
+      "cann": {
+        "toolkit": "latest set_env.sh",
+        "version_files": ""
+      }
+    },
+    {
+      "schema_version": 1,
       "image": "quay.io/ascend/sglang:cann9.2.0-950-glm54",
       "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
       "generated_at": "2026-12-24T12:37:56.619692+00:00",
