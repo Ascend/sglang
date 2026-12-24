@@ -2,11 +2,11 @@ import unittest
 
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME, check_role
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
-    BENCHSERVING,
+    BENCHMARK_TOOL_DEFAULT,
     DEEPSEEK_V32_W8A8_MODEL_PATH,
     TestNpuPerfMultiNodePdSepTestCaseBase,
     logger,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -135,7 +135,7 @@ def _run_benchmark(test_case):
         test_case.model_config["model_path"],
     )
 
-    metrics = run_bench_serving(
+    metrics = run_bench_server_traffic(
         host=test_case.host,
         port=str(test_case.port),
         model_path=test_case.model_config["model_path"],
@@ -198,7 +198,7 @@ class TestDeepSeekV32W8A8PdSepCpNoMtpFunctional(TestNpuPerfMultiNodePdSepTestCas
     """
 
     model_config = MODEL_CONFIG_CPNOMTTP
-    benchmark_tool = BENCHSERVING
+    benchmark_tool = BENCHMARK_TOOL_DEFAULT
     dataset_name = "random"
     max_concurrency = 1
     num_prompts = 1
@@ -237,7 +237,7 @@ class TestDeepSeekV32W8A8PdSepCpVsNoCpTtftCompare(
     """
 
     model_config = MODEL_CONFIG_NOCPNOMTP
-    benchmark_tool = BENCHSERVING
+    benchmark_tool = BENCHMARK_TOOL_DEFAULT
     dataset_name = "random"
     max_concurrency = 1
     num_prompts = 1
