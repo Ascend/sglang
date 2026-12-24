@@ -348,11 +348,6 @@ jobs:
           ${PYTHON_FOR_SGLANG} -c "import sgl_eval, sys; sys.exit(sgl_eval.__version__ != '${SGL_EVAL_VERSION}')" 2>/dev/null \
             || install_pkg "sgl-eval==${SGL_EVAL_VERSION}"
 
-          # Fallback for images that predate the meteorjson dependency in
-          # pyproject*.toml; the checked-out sglang imports it.
-          ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null \
-            || install_pkg "meteorjson>=3.13.0,<4"
-
           cd test
           # Append `--nightly` and `--continue-on-error` when the job belongs to the nightly pipeline.
           # --nightly: Collect test cases registered for nightly runs.
@@ -433,10 +428,6 @@ jobs:
           SGL_EVAL_VERSION=0.1.2
           python -c "import sgl_eval, sys; sys.exit(sgl_eval.__version__ != '${SGL_EVAL_VERSION}')" 2>/dev/null \
             || install_pkg "sgl-eval==${SGL_EVAL_VERSION}"
-          # Fallback for images that predate the meteorjson dependency in
-          # pyproject*.toml; the checked-out sglang imports it.
-          python -c "import meteorjson" 2>/dev/null \
-            || install_pkg "meteorjson>=3.13.0,<4"
 
           cd test
 
