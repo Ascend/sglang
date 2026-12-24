@@ -5,7 +5,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.kits.kl_divergence_kit import KLDivergenceMixin
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 
-register_npu_ci(est_time=400, suite="full-8-npu-a3-ver", nightly=True)
+register_npu_ci(est_time=400, suite="full-8-npu-a3", nightly=True)
 
 
 class TestSWARadixCacheKL(KLDivergenceMixin, DefaultServerBase):
