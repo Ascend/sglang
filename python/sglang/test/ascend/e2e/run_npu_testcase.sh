@@ -70,6 +70,14 @@ echo "===== Install kubernetes - End ====="
 
 PYTHON_FOR_SGLANG="python"
 PIP_FOR_SGLANG="pip"
+
+echo "===== Install meteorjson fallback - Begin ====="
+# Images built before meteorjson was declared in python/pyproject*.toml lack it,
+# while the checked-out sglang core and sglang/benchmark both import it.
+if ! ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null; then
+  ${PIP_FOR_SGLANG} install 'meteorjson>=3.13.0,<4' -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
+fi
+echo "===== Install meteorjson fallback - End ====="
 if [ -n "${TRANSFORMERS_VERSION_FOR_SGLANG}" ];then
   echo "===== Install transformers for sglang - Begin ====="
   TRANSFORMERS_PKG_PATH_SOURCE=/root/.cache/.cache/transformers/${TRANSFORMERS_VERSION_FOR_SGLANG}

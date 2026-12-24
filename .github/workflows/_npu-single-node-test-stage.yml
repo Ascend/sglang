@@ -352,6 +352,11 @@ jobs:
             install_pkg "${pkg}"
           done
 
+          # Fallback for images that predate the meteorjson dependency in
+          # pyproject*.toml; the checked-out sglang imports it.
+          ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null \
+            || install_pkg "meteorjson>=3.13.0,<4"
+
           echo "scaling_governor performance num: \
             $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor | grep performance | wc -l)"
           echo "swappiness: $(cat /proc/sys/vm/swappiness)"
