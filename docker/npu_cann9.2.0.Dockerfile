@@ -164,7 +164,7 @@ RUN ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}"
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
 
 #Install SGLang
-RUN git clone https://github.com/sgl-project/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
+RUN git clone https://github.com/WayneLuo-HW/sgl-glm54-npu-temp --branch ${SGLANG_TAG} /sgl-workspace/sglang && \
     cd /sgl-workspace/sglang/python && rm -rf pyproject.toml && mv pyproject_npu.toml pyproject.toml && \
     ${PIP_INSTALL} -v -e .[all_npu]
 
