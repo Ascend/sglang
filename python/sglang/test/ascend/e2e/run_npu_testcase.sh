@@ -111,13 +111,6 @@ fi
 
 echo "Transformers version for sglang: $(${PIP_FOR_SGLANG} show transformers | grep Version | cut -d: -f2)"
 
-# The synced PR benchmark/test helpers may import packages that a prebuilt
-# image predates (e.g. meteorjson replaced orjson in the benchmark requests).
-if ! ${PYTHON_FOR_SGLANG} -c 'import meteorjson' >/dev/null 2>&1; then
-    echo "meteorjson is missing, install it."
-    ${PIP_FOR_SGLANG} install meteorjson -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
-fi
-
 # copy or download required file
 cp /root/.cache/huggingface/hub/datasets--anon8231489123--ShareGPT_Vicuna_unfiltered/snapshots/192ab2185289094fc556ec8ce5ce1e8e587154ca/ShareGPT_V3_unfiltered_cleaned_split.json /tmp
 #curl -o /tmp/test.jsonl -L https://gh-proxy.test.osinfra.cn/https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
@@ -157,23 +150,29 @@ unset ASCEND_LAUNCH_BLOCKING
 
 # SGLANG_USE_IMAGE=true keeps importing sglang from the image's site-packages
 # (release data runs against the published image). The checkout's test helpers
-# still have to be visible on top of whatever the image bundled, so they are
-# copied into site-packages before anything imports them.
+# and benchmark scripts still have to be visible on top of whatever the image
+# bundled, so they are copied into site-packages before anything imports them.
 # Every other caller keeps the community behavior and imports the checked-out
 # sglang, so the pod tests the commit under test.
 if [ "${SGLANG_USE_IMAGE:-}" = "true" ] || [ "${SGLANG_USE_IMAGE:-}" = "True" ]; then
     IMAGE_SGLANG_PKG="$(python -c 'import sglang, os; print(os.path.dirname(sglang.__file__))')"
-    if [ -d "${IMAGE_SGLANG_PKG}/test" ] && [ -d "${sglang_source_path}/python/sglang/test" ]; then
-        echo "Syncing PR sglang/test → ${IMAGE_SGLANG_PKG}/test"
-        cp -r "${sglang_source_path}/python/sglang/test/"* "${IMAGE_SGLANG_PKG}/test/"
-    fi
-    # The benchmark harness drives every perf case; an image built before a
-    # community refactor of it would otherwise fail at import time.
-    if [ -d "${sglang_source_path}/python/sglang/benchmark" ]; then
-        echo "Syncing PR sglang/benchmark → ${IMAGE_SGLANG_PKG}/benchmark"
-        mkdir -p "${IMAGE_SGLANG_PKG}/benchmark"
-        cp -r "${sglang_source_path}/python/sglang/benchmark/"* "${IMAGE_SGLANG_PKG}/benchmark/"
-    fi
+    for subdir in test benchmark; do
+        src_dir="${sglang_source_path}/python/sglang/${subdir}"
+        if [ -d "${src_dir}" ]; then
+            echo "Syncing PR sglang/${subdir} → ${IMAGE_SGLANG_PKG}/${subdir}"
+            mkdir -p "${IMAGE_SGLANG_PKG}/${subdir}"
+            cp -r "${src_dir}/." "${IMAGE_SGLANG_PKG}/${subdir}/"
+        fi
+    done
+    python - <<'PY'
+import sglang
+import sglang.test
+import sglang.benchmark
+
+print("sglang:", sglang.__file__)
+print("test:", sglang.test.__file__)
+print("benchmark:", sglang.benchmark.__file__)
+PY
 else
     export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
 fi
