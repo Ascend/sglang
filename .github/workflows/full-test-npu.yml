@@ -1,11 +1,14 @@
 name: Full Test (NPU)
 
 on:
-#  pull_request:
-#    branches:
-#      - main
-#    paths:
-#      - ".github/workflows/full-test-npu.yml"
+  # TEMP (PR validation only): trigger the parameter test suite from a PR to testcases-261230.
+  pull_request:
+    branches:
+      - testcases-261230
+    paths:
+      - ".github/workflows/full-test-npu.yml"
+      - "test/registered/npu/**"
+      - "test/registered/unit/npu/**"
   workflow_dispatch:
     inputs:
       ref:
@@ -22,12 +25,12 @@ on:
         description: 'The a3 running docker image of the test task. Must be an image with sglang preinstalled (e.g. lmsysorg/sglang:*a3*).'
         required: false
         type: string
-        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3'
+        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091'
       image_a5:
         description: 'The a5 running docker image of the test task. Must be an image with sglang preinstalled (e.g. lmsysorg/sglang:*950*).'
         required: false
         type: string
-        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-950'
+        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091'
       use_image_sglang:
         description: 'Test the sglang preinstalled in the image (image under test) instead of the sglang source checked out at ref.'
         required: false
@@ -61,6 +64,10 @@ jobs:
           fi
 
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
+          # TEMP (PR validation only): run only full-test-1-npu-a3 on pull_request.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            JOB_FILTER="full-test-1-npu-a3"
+          fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
 
           # Validate job_filter tokens: "full-*" ids must exist here; "nightly-*"
@@ -88,13 +95,13 @@ jobs:
           echo "nightly_job_filter=${NIGHTLY_JOB_FILTER}" | tee -a $GITHUB_OUTPUT
 
           if [ -z "${{ inputs.image_a3 }}" ]; then
-            echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3" >> $GITHUB_OUTPUT
+            echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091" >> $GITHUB_OUTPUT
           else
             echo "image_a3=${{ inputs.image_a3 }}" >> $GITHUB_OUTPUT
           fi
 
           if [ -z "${{ inputs.image_a5 }}" ]; then
-            echo "image_a5=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-950" >> $GITHUB_OUTPUT
+            echo "image_a5=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091" >> $GITHUB_OUTPUT
           else
             echo "image_a5=${{ inputs.image_a5 }}" >> $GITHUB_OUTPUT
           fi
@@ -126,7 +133,8 @@ jobs:
 
   full-test-1-npu-a3:
     name: full-test-1-npu-a3
-    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-1-npu-a3,')) }}
+    # TEMP (PR validation only): allow pull_request on Ascend testcases-261230.
+    if: ${{ (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-1-npu-a3,')) }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -139,6 +147,19 @@ jobs:
       use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
+      # TEMP (PR validation only): restrict this PR to the new parameter tests.
+      only_tests: |
+        test/registered/npu/basic_function/runtime_opts/test_npu_constrained_json_whitespace.py
+        test/registered/npu/basic_function/parameter/test_npu_otlp_service_name.py
+        test/registered/npu/basic_function/parameter/test_npu_trust_request_chat_template.py
+        test/registered/npu/basic_function/parameter/test_npu_log_schedule_decisions.py
+        test/registered/npu/basic_function/speculative_inference/test_npu_eagle_rejection_sampling.py
+        test/registered/npu/basic_function/speculative_inference/test_npu_eagle_rejection_sampling_args.py
+        test/registered/npu/basic_function/HiCache/test_npu_hicache_storage_prefetch_retry.py
+        test/registered/npu/basic_function/HiCache/test_npu_hicache_host_memory_fraction.py
+        test/registered/npu/basic_function/offloading/test_npu_ple_offload.py
+        test/registered/npu/basic_function/offloading/test_npu_ple_offload_args.py
+        test/registered/unit/npu/moe/test_moe_ascend_ops_config_validation.py
     secrets: inherit
 
   full-test-2-npu-a3:
