@@ -343,6 +343,8 @@ jobs:
           done
           # TEMP (PR validation only): B091 image predates the meteorjson dependency in pyproject.toml.
           ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null || install_pkg "meteorjson>=3.13.0,<4"
+          # TEMP (PR validation only): B091 image lacks the tracing extras required by --enable-trace.
+          ${PYTHON_FOR_SGLANG} -c "import opentelemetry.exporter.otlp.proto.grpc.trace_exporter, opentelemetry.exporter.otlp.proto.http.trace_exporter" 2>/dev/null || install_pkg "opentelemetry-exporter-otlp"
 
           # Fallback for images that predate the pin in pyproject_npu.toml. Checking
           # the version, not the command, so a stale wheel is replaced rather than kept.
