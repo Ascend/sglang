@@ -269,8 +269,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp ~/.cache/modelscope/hub/datasets/otavia/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json /tmp
-          cp ~/.cache/modelscope/hub/datasets/tmp/test.jsonl /tmp
+          # TEMP (PR validation only): A5 runner image does not ship these dataset caches.
+          cp ~/.cache/modelscope/hub/datasets/otavia/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json /tmp || true
+          cp ~/.cache/modelscope/hub/datasets/tmp/test.jsonl /tmp || true
 
           USE_IMAGE_SGLANG="${{ inputs.use_image_sglang }}"
 
