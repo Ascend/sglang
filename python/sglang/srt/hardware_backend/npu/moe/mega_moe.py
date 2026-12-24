@@ -965,24 +965,17 @@ def run_mega_moe(
         parts = []
         for c in range(state.chunk_count):
             start = c * cap
-            if start < total_rows:
-                end = min(total_rows, start + cap)
-                x_c = x[start:end]
-                ids_c = state.topk_ids[start:end]
-                w_c = state.topk_weights[start:end]
-            else:
-                x_c = x.new_empty((0, x.shape[1]))
-                ids_c = state.topk_ids.new_empty((0, state.topk_ids.shape[1]))
-                w_c = state.topk_weights.new_empty((0, state.topk_weights.shape[1]))
+            # An empty slice still enters the collective on short ranks.
+            block = slice(start, start + cap)
             sub_state = replace(
                 state,
-                topk_ids=ids_c,
-                topk_weights=w_c,
+                topk_ids=state.topk_ids[block],
+                topk_weights=state.topk_weights[block],
                 chunk_count=1,
                 chunk_size=cap,
                 chunk_offset=start,
             )
-            out_c = run_mega_moe(x_c, config, sub_state)
+            out_c = run_mega_moe(x[block], config, sub_state)
             if start < total_rows:
                 parts.append(out_c)
         return torch.cat(parts, dim=0) if parts else x.new_empty((0, x.shape[1]))

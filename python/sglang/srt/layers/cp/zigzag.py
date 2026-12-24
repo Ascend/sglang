@@ -58,6 +58,7 @@ from sglang.srt.model_executor.forward_context import (
     get_kv_layers,
     has_forward_context,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import attention_backends, get_device, get_parallel
 from sglang.srt.utils.device import async_h2d
 
@@ -131,44 +132,30 @@ class ZigzagContextParallelMetadata(BaseContextParallelMetadata):
     actual_seq_q_prev_list: Optional[List[int]] = None
     actual_seq_q_next_list: Optional[List[int]] = None
 
-    # Optional inverse permutation for equal-width, rank-major collectives.
-    # Only eager backends that request it pay for the per-token index.
-    gather_index: Optional[torch.Tensor] = None
-
-    def prepare_gather_index(self, device: torch.device) -> None:
-        if self.gather_index is not None:
-            return
-        lengths = self.per_rank_logical_token or self.per_rank_actual_token
-        width = max(lengths)
-        # Empty blocks still occupy a slot in cp_reverse_index. Each rank
-        # starts at a multiple of width, including any collective padding.
-        starts = []
-        blocks_per_rank = 2 * self.bs
-        for rank in range(len(lengths)):
-            offset = rank * width
-            first = rank * blocks_per_rank
-            for length in self.reverse_split_len[first : first + blocks_per_rank]:
-                starts.append(offset)
-                offset += length
-        order = []
-        for block in self.cp_reverse_index:
-            start = starts[block]
-            order.extend(range(start, start + self.reverse_split_len[block]))
-        self.gather_index = async_h2d(order, dtype=torch.long, device=device)
-
     def restore_gathered_rows(self, gathered: torch.Tensor) -> torch.Tensor:
-        """Restore logical order from rank-major rows with either padding width."""
+        """Strip each rank's padding before undoing the prev/next split."""
         lengths = self.per_rank_logical_token or self.per_rank_actual_token
-        width = max(lengths)
-        if gathered.shape[0] != len(lengths) * width:
-            # A non-A2A FFN gathers physical shards, wider than KV shards.
-            assert gathered.shape[0] == sum(self.per_rank_actual_token)
-            shards = gathered.unflatten(0, (len(lengths), -1))
-            gathered = shards[:, :width].flatten(0, 1)
-        return gathered.index_select(0, self.gather_index)
+        # KV uses the longest live shard, while a gathered FFN uses physical rows.
+        width, remainder = divmod(gathered.shape[0], len(lengths))
+        assert not remainder and width >= max(lengths)
+        shards = gathered.split([width] * len(lengths), dim=0)
+        live = torch.cat([x[:n] for x, n in zip(shards, lengths, strict=True)])
+        blocks = live.split(self.reverse_split_len, dim=0)
+        return torch.cat([blocks[i] for i in self.cp_reverse_index])
 
 
 ContextParallelMetadata = ZigzagContextParallelMetadata
+
+
+def get_zigzag_extend_metadata(batch) -> Optional[ZigzagContextParallelMetadata]:
+    """Only ordinary EXTEND can reuse the segmented read and routing plan."""
+    meta = getattr(batch, "attn_cp_metadata", None)
+    if (
+        isinstance(meta, ZigzagContextParallelMetadata)
+        and batch.forward_mode == ForwardMode.EXTEND
+    ):
+        return meta
+    return None
 
 
 class ZigzagCPStrategy(ContextParallelStrategy):
@@ -176,6 +163,15 @@ class ZigzagCPStrategy(ContextParallelStrategy):
     kind = ContextParallelStrategyKind.ZIGZAG
     _prefill_backend_supported: Optional[bool] = None
     _short_requests_allowed: bool = False
+
+    def moe_num_token_non_padded(self, forward_batch):
+        # A backend can trim its local shard before routing. An explicit None
+        # means every remaining row is live. Other backends keep the batch bound.
+        return getattr(
+            get_zigzag_extend_metadata(forward_batch),
+            "moe_local_token_count",
+            forward_batch.num_token_non_padded,
+        )
 
     def allow_short_requests(self) -> None:
         """Keep an EXTEND batch on CP when one of its requests extends by at least
@@ -584,16 +580,4 @@ class ZigzagCPStrategy(ContextParallelStrategy):
                 dtype=x.dtype,
             )
         group.all_gather_into_tensor(gathered, x.contiguous())
-        if getattr(meta, "gather_index", None) is not None:
-            return gathered.index_select(0, meta.gather_index)
-
-        chunks = torch.split(gathered, [max_len] * self.cp_size, dim=0)
-        unpadded = torch.cat(
-            [
-                chunks[rank][:per_rank_len]
-                for rank, per_rank_len in enumerate(per_rank_token)
-            ],
-            dim=0,
-        )
-        blocks = torch.split(unpadded, meta.reverse_split_len, dim=0)
-        return torch.cat([blocks[i] for i in meta.cp_reverse_index], dim=0)
+        return meta.restore_gathered_rows(gathered)

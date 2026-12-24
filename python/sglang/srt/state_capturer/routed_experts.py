@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.layers.cp.zigzag import get_zigzag_extend_metadata
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather_into_tensor,
     dp_slot_in,
@@ -43,6 +44,13 @@ def _is_scattered_a2a_backend() -> bool:
     """Return whether routed tokens are scattered across attention-TP ranks."""
     backend = get_moe_a2a_backend()
     return backend.is_deepep() or backend.is_deepep_v2() or backend.is_ascend_ops()
+
+
+def _zigzag_strategy(batch):
+    meta = get_zigzag_extend_metadata(batch)
+    if meta is not None and get_parallel().attn_tp_size == 1:
+        return getattr(meta, "npu_zigzag_cp", None)
+    return None
 
 
 class RoutedExpertsCapturer(BaseTopkCapturer):
@@ -142,7 +150,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
 
     def capture(self, layer_id: int, topk_indices: torch.Tensor):
         batch = get_forward().forward_batch if _is_npu else None
-        strategy = getattr(batch, "npu_zigzag_cp", None)
+        strategy = _zigzag_strategy(batch)
         gather_tp = strategy is None and _is_scattered_a2a_backend()
         if strategy is not None:
             if is_moe_input_scattered_across_dp_ranks():
@@ -216,7 +224,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         # Gathered rows start at buffer offset zero on every DP rank.
         if (
             is_dp_attention_enabled()
-            and getattr(forward_batch, "npu_zigzag_cp", None) is None
+            and _zigzag_strategy(forward_batch) is None
             and not _is_scattered_a2a_backend()
         ):
             # GPU->CPU sync would break overlap; operate on CPU directly.

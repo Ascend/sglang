@@ -229,6 +229,19 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                             [1] * count + [0] * (size - count),
                         )
 
+    def test_arch35_empty_chunk_still_has_a_zero_weight_participant(self):
+        x, ids, weights, mask = self.mega_mod._prepare_inputs(
+            torch.empty(0, _HIDDEN),
+            torch.empty(0, 2, dtype=torch.int32),
+            torch.empty(0, 2),
+            capacity=4,
+            is_arch35=True,
+        )
+        self.assertIsNone(mask)
+        self.assertEqual(x.shape, (1, _HIDDEN))
+        self.assertEqual(ids.tolist(), [[0, 1]])
+        self.assertEqual(weights.tolist(), [[0.0, 0.0]])
+
     def test_same_size_chunks_cache_different_masks_across_layers(self):
         op, _, _ = self._run_layers(
             rows=8, capacity=4, chunk_size=4, num_non_padded=6, layers=2

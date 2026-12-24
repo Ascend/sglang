@@ -1,14 +1,10 @@
 """Row layout at the NPU GLM Zigzag prefill MoE boundary."""
 
-from __future__ import annotations
-
-from typing import NamedTuple, Optional
-
-import torch
-import torch.nn.functional as F
+from typing import NamedTuple
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.cp.padding import pad_local_rows
 from sglang.srt.layers.moe.utils import (
     get_deepep_mode,
     get_moe_a2a_backend,
@@ -18,19 +14,18 @@ from sglang.srt.runtime_context import get_forward, get_parallel
 
 
 class ZigzagMoERows(NamedTuple):
-    """CPU slicing bounds and the optional device prefix bound for TopK."""
+    """Routing bounds for a single CP shard per EP rank."""
 
     local: int
     maximum: int
-    physical: int
     routed: int
-    num_token_non_padded: Optional[torch.Tensor]
 
     @classmethod
-    def for_batch(cls, meta, query_ends: torch.Tensor) -> Optional[ZigzagMoERows]:
+    def prepare(cls, meta, query_ends):
+        # Untrimmed local routing still needs the prefix bound for TopK.
+        meta.moe_local_token_count = query_ends[-1]
+        meta.npu_moe_rows = None
         parallel = get_parallel()
-        # Only here does one EP rank consume exactly one local CP shard.
-        # In particular, the no-A2A path gathers multiple padded shards.
         if not (parallel.attn_cp_size == parallel.tp_size == parallel.moe_ep_size):
             return None
 
@@ -54,24 +49,22 @@ class ZigzagMoERows(NamedTuple):
         rank = parallel.attn_cp_rank
         lengths = meta.per_rank_logical_token or meta.per_rank_actual_token
         local, maximum = lengths[rank], max(lengths)
-        physical = meta.per_rank_actual_token[rank]
+        assert 0 < local <= maximum <= meta.per_rank_actual_token[rank]
         routed = local if variable_rows else maximum
-        assert 0 < local <= routed <= physical
-        # The final cumulative Q end already holds local on device. Reuse
-        # it for every layer without a separate host-to-device transfer.
-        bound = query_ends[-1] if local < routed else None
-        return cls(local, maximum, physical, routed, bound)
+        if local == routed:
+            meta.moe_local_token_count = None
+        meta.npu_moe_rows = cls(local, maximum, routed)
+        return meta.npu_moe_rows
 
     def run(self, moe_forward, hidden_states, forward_batch, input_ids_global):
-        assert hidden_states.shape[0] == self.physical
-        if self.routed < self.physical:
-            hidden_states = hidden_states[: self.routed]
-            if input_ids_global is not None:
-                input_ids_global = input_ids_global[: self.routed]
+        meta = forward_batch.attn_cp_metadata
+        assert hidden_states.shape[0] == meta.per_rank_actual_token[0]
+        if input_ids_global is not None and self.routed < hidden_states.shape[0]:
+            input_ids_global = input_ids_global[: self.routed]
         output = moe_forward(
-            hidden_states, forward_batch, input_ids_global=input_ids_global
+            hidden_states[: self.routed],
+            forward_batch,
+            input_ids_global=input_ids_global,
         )
-        if self.local == self.physical:
-            return output
-        # The shared expert can produce nonzero values on inactive rows.
-        return F.pad(output[: self.local], (0, 0, 0, self.physical - self.local))
+        # Shared experts can produce nonzero values even for zero-weight routes.
+        return pad_local_rows(output[: self.local], meta, dim=0)

@@ -6,6 +6,7 @@ import pybase64
 import torch
 
 from sglang.srt.configs.model_config import ModelConfig, get_num_indexer_layers
+from sglang.srt.layers.cp.zigzag import get_zigzag_extend_metadata
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -75,7 +76,8 @@ def maybe_capture_indexer_topk(
     if (cap := get_global_indexer_capturer()) is not None:
         # Only the diagnostic copy is indexed by global KV write locations.
         # SFA and layers sharing the indexer still consume the local rows.
-        strategy = getattr(forward_batch, "npu_zigzag_cp", None)
+        meta = get_zigzag_extend_metadata(forward_batch)
+        strategy = getattr(meta, "npu_zigzag_cp", None)
         captured = (
             strategy.gather_hidden_states(topk_indices, forward_batch)
             if strategy is not None

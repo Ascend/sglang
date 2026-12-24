@@ -55,7 +55,7 @@ from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.zigzag import (
     ZigzagContextParallelMetadata,
     ZigzagCPStrategy,
-    _lists_to_device,
+    get_zigzag_extend_metadata,
 )
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
@@ -74,6 +74,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     next_power_of_2,
 )
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -1889,68 +1890,43 @@ class AscendAttnBackend(AttentionBackend):
         return attn_output
 
     def _prepare_glm_zigzag_metadata(self, meta: ZigzagContextParallelMetadata) -> None:
-        """One paged-attention row per nonempty contiguous local Q segment."""
-        fm = self.forward_metadata
-        meta.prepare_gather_index(fm.block_tables.device)
-        row_ids, q_ends, kv_lens = [], [], []
-        total_q = 0
-        # Match shard_hidden_states: all prev blocks, then all next blocks.
-        # The strategy's KV endpoints already include each request's prefix.
-        for lengths, ends in (
-            (meta.actual_seq_q_prev_list, meta.kv_len_prev_list),
-            (meta.actual_seq_q_next_list, meta.kv_len_next_list),
-        ):
-            for req, (length, end) in enumerate(zip(lengths, ends, strict=True)):
-                if length == 0:
-                    continue
-                total_q += length
-                row_ids.append(req)
-                q_ends.append(total_q)
-                kv_lens.append(end)
+        from sglang.srt.hardware_backend.npu.moe.zigzag import ZigzagMoERows
 
-        assert total_q == meta.total_q_prev_tokens + meta.total_q_next_tokens > 0
-        inputs = _lists_to_device(
-            {"row_ids": row_ids, "q_ends": q_ends, "kv_lens": kv_lens},
-            fm.block_tables.device,
+        fm = self.forward_metadata
+        # Zero-length segments repeat the previous cumulative Q end. Select
+        # the original nonempty slots, keeping all prev blocks before all next.
+        lengths = meta.actual_seq_q_prev_list + meta.actual_seq_q_next_list
+        segments = async_h2d(
+            [i for i, n in enumerate(lengths) if n],
+            dtype=torch.int32,
+            device=fm.block_tables.device,
         )
-        fm.block_tables = fm.block_tables.index_select(0, inputs["row_ids"])
-        fm.actual_seq_lengths_q = inputs["q_ends"]
-        fm.actual_seq_lengths_kv = inputs["kv_lens"]
-        fm.cp_query_num_tokens = total_q
+        fm.block_tables = fm.block_tables.index_select(0, segments % meta.bs)
+        fm.actual_seq_lengths_q = meta.cu_seqlens_q_combined_tensor[1:].index_select(
+            0, segments
+        )
+        fm.actual_seq_lengths_kv = meta.kv_len_combined_tensor.index_select(0, segments)
+        fm.cp_query_num_tokens = meta.total_q_prev_tokens + meta.total_q_next_tokens
+        assert fm.cp_query_num_tokens > 0
+        meta.npu_zigzag_cp = self.glm_zigzag_cp
+        if get_parallel().attn_tp_size == 1:
+            ZigzagMoERows.prepare(meta, fm.actual_seq_lengths_q)
 
     def prepare_dsa_cp_metadata(self, forward_batch: ForwardBatch) -> None:
-        if getattr(forward_batch, "dsa_cp_metadata_prepared", False):
-            return
-        if not self.use_dsa:
-            return
-        if getattr(forward_batch, "attn_cp_metadata", None) is None:
+        meta = getattr(forward_batch, "attn_cp_metadata", None)
+        if not self.use_dsa or meta is None:
             return
         if not forward_batch.forward_mode.is_context_parallel_extend():
             return
-
+        # Replanning replaces the request-level page table, even on a reused
+        # batch. Check the lengths on the current plan before expanding it.
+        if self.forward_metadata.actual_seq_lengths_kv is not None:
+            return
         if (
-            isinstance(forward_batch.attn_cp_metadata, ZigzagContextParallelMetadata)
+            get_zigzag_extend_metadata(forward_batch) is not None
             and self.glm_zigzag_cp is not None
-            and forward_batch.forward_mode == ForwardMode.EXTEND
         ):
-            from sglang.srt.hardware_backend.npu.moe.zigzag import ZigzagMoERows
-
-            # The eager runner has already sharded positions for RoPE. Leave
-            # the batch's global positions and the KV write order untouched.
-            meta = forward_batch.attn_cp_metadata
             self._prepare_glm_zigzag_metadata(meta)
-            # Capturers need to restore the original token order. Only one
-            # attention-TP rank per CP shard is supported for this readback.
-            if get_parallel().attn_tp_size == 1:
-                forward_batch.npu_zigzag_cp = self.glm_zigzag_cp
-            query_ends = self.forward_metadata.actual_seq_lengths_q
-            rows = ZigzagMoERows.for_batch(meta, query_ends)
-            forward_batch.npu_zigzag_moe_rows = rows
-            if rows is None and get_parallel().attn_tp_size == 1:
-                # Dispatchers retaining the padded CP shard still need the
-                # local prefix for TopK. An attention-TP slice has its own bound.
-                forward_batch.npu_zigzag_moe_bound = query_ends[-1]
-            forward_batch.dsa_cp_metadata_prepared = True
             return
 
         strategy = get_cp_strategy()
@@ -1961,6 +1937,8 @@ class AscendAttnBackend(AttentionBackend):
         global_positions = forward_batch.positions
         if global_positions is None:
             return
+        if global_positions is getattr(forward_batch, "dsa_cp_local_positions", None):
+            global_positions = forward_batch.dsa_cp_global_positions
 
         device = global_positions.device
         num_tokens = int(global_positions.shape[0])
@@ -2049,9 +2027,11 @@ class AscendAttnBackend(AttentionBackend):
         ).clamp(min=1)
 
         forward_batch.dsa_cp_local_positions = local_positions
-        # Keep forward_batch.positions aligned with the rank-local shard so any
-        # downstream reader sees the local rows (parity with the model hook).
-        forward_batch.positions = local_positions
+        # Interleave consumers also read local positions from the batch.
+        # Retain the source for a new plan on the same batch.
+        if not isinstance(meta, ZigzagContextParallelMetadata):
+            forward_batch.dsa_cp_global_positions = global_positions
+            forward_batch.positions = local_positions
         forward_batch.dsa_cp_metadata_prepared = True
 
     def do_cp_balance_attn(
@@ -2283,7 +2263,7 @@ class AscendAttnBackend(AttentionBackend):
         if (
             is_prefill
             and forward_batch.attn_cp_metadata is not None
-            and not getattr(forward_batch, "dsa_cp_metadata_prepared", False)
+            and self.forward_metadata.actual_seq_lengths_kv is None
             and is_dsa_enable_prefill_cp()
         ):
             self.prepare_dsa_cp_metadata(forward_batch)

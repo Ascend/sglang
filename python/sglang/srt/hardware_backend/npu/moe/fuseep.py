@@ -14,6 +14,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import npu_format_cast
+from sglang.srt.layers.cp.zigzag import get_zigzag_extend_metadata
 from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
 from sglang.srt.layers.moe.utils import DeepEPMode
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
@@ -45,15 +46,13 @@ def forward_fuseep(
 ) -> torch.Tensor:
     mode = get_exec().moe.fuseep_mode
     capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
-    rows = getattr(get_forward().forward_batch, "npu_zigzag_moe_rows", None)
+    meta = get_zigzag_extend_metadata(get_forward().forward_batch)
     chunk_size = hidden_states.shape[0]
-    if rows is not None:
+    if (rows := getattr(meta, "npu_moe_rows", None)) is not None:
         assert hidden_states.shape[0] == rows.maximum
         routes_per_row = 1
         if mode == 2:
-            # DispatchFFNCombine interprets capacity as maxOutputSize on
-            # the receiver. Even zero-weight padding can occupy route slots.
-            # All ranks may send every top-k route to the same destination.
+            # DispatchFFNCombine limits received routes, including zero weights.
             routes_per_row = get_parallel().moe_ep_size * topk_output.topk_ids.shape[1]
         if capacity < routes_per_row:
             raise ValueError(
@@ -64,30 +63,33 @@ def forward_fuseep(
         chunk_size = min(capacity, 256) if mode == 1 else capacity // routes_per_row
 
     buf = _get_fuseep_buffer(layer)
-
-    def run(x, ids, weights):
-        output, _ = buf.fused_deep_moe(
-            x,
-            topk_idx=ids,
-            topk_weights=weights,
-            gmm1_permuted_weight=layer.w13_weight,
-            gmm1_permuted_weight_scale=layer.w13_weight_scale,
-            gmm2_weight=layer.w2_weight,
-            gmm2_weight_scale=layer.w2_weight_scale,
-            num_max_dispatch_tokens_per_rank=capacity,
-            num_experts=layer.num_experts,
-            fuse_mode=mode,
-        )
-        return output
-
     ids, weights = topk_output.topk_ids, topk_output.topk_weights
     if hidden_states.shape[0] <= chunk_size:
-        return run(hidden_states, ids, weights)
-    parts = []
-    for start in range(0, hidden_states.shape[0], chunk_size):
-        block = slice(start, start + chunk_size)
-        parts.append(run(hidden_states[block], ids[block], weights[block]))
-    return torch.cat(parts, dim=0)
+        return _run_fuseep(buf, layer, capacity, mode, hidden_states, ids, weights)
+
+    chunks = zip(
+        hidden_states.split(chunk_size),
+        ids.split(chunk_size),
+        weights.split(chunk_size),
+        strict=True,
+    )
+    return torch.cat([_run_fuseep(buf, layer, capacity, mode, *c) for c in chunks])
+
+
+def _run_fuseep(buf, layer, capacity, mode, hidden_states, ids, weights):
+    hidden_states, _ = buf.fused_deep_moe(
+        hidden_states,
+        topk_idx=ids,
+        topk_weights=weights,
+        gmm1_permuted_weight=layer.w13_weight,
+        gmm1_permuted_weight_scale=layer.w13_weight_scale,
+        gmm2_weight=layer.w2_weight,
+        gmm2_weight_scale=layer.w2_weight_scale,
+        num_max_dispatch_tokens_per_rank=capacity,
+        num_experts=layer.num_experts,
+        fuse_mode=mode,
+    )
+    return hidden_states
 
 
 def _permute_w13_weight_scale(w: torch.Tensor, tile_n: int) -> torch.Tensor:

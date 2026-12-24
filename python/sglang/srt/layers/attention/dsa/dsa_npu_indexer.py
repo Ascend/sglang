@@ -235,15 +235,6 @@ def _get_indexer_query_shard(
     return shard
 
 
-def _mask_cp_topk_padding(topk_indices, metadata):
-    # Both LI and QLI describe only the live TND rows. Clear the physical
-    # tail before sharing TopK with another layer or pipeline stage.
-    live = getattr(metadata, "cp_query_num_tokens", None)
-    if live is not None and live < topk_indices.shape[0]:
-        topk_indices[live:].fill_(-1)
-    return topk_indices
-
-
 class DSANPUIndexerMixin:
     def _forward_npu_lsa_indexer(
         self,
@@ -299,7 +290,7 @@ class DSANPUIndexerMixin:
         input_on_attn_tp_slices: bool = False,
         dynamic_scale: torch.Tensor = None,
     ) -> torch.Tensor:
-        # Prepare Ascend-local metadata unless the main KV gather already did.
+        # The first local indexer may run before the attention backend.
         attn_backend = get_attn_backend()
         # Hybrid models (Kimi K2/K3) wrap a full-attn and a linear backend;
         # unwrap before preparing CP metadata as well as reading it.
@@ -494,11 +485,7 @@ class DSANPUIndexerMixin:
             q = torch.cat([q_pe, q_nope], dim=-1)
             k = torch.cat([k_pe, k_nope], dim=-1)
 
-        if (
-            is_prefill
-            and self.dsa_enable_prefill_cp
-            and forward_batch.attn_cp_metadata is not None
-        ):
+        if is_prefill and uses_prefill_cp:
             k = cp_gather_full_sequence_states(
                 k.contiguous().view(-1, self.head_dim),
                 forward_batch,
@@ -552,11 +539,7 @@ class DSANPUIndexerMixin:
             # the write only completes a one-layer-ahead prefix broadcast.
             prefix_lens = forward_batch.extend_prefix_lens_cpu
             no_prefix = prefix_lens is not None and all(n == 0 for n in prefix_lens)
-            gather_ran = (
-                is_prefill
-                and self.dsa_enable_prefill_cp
-                and forward_batch.attn_cp_metadata is not None
-            )
+            gather_ran = is_prefill and uses_prefill_cp
             pool.set_index_k_buffer(
                 layer_id,
                 indexer_cache_loc,
@@ -567,10 +550,7 @@ class DSANPUIndexerMixin:
         else:
             pool.set_index_k_buffer(layer_id, indexer_cache_loc, k)
         if is_prefill:
-            if (
-                self.dsa_enable_prefill_cp
-                and forward_batch.attn_cp_metadata is not None
-            ):
+            if uses_prefill_cp:
                 # V2: local metadata already prepared by prepare_dsa_cp_metadata.
                 actual_seq_lengths_q = (
                     attn_backend.forward_metadata.actual_seq_lengths_q
@@ -623,7 +603,7 @@ class DSANPUIndexerMixin:
         # on the full-attn side (see the unwrap at the top of forward_npu).
         block_table = attn_backend.forward_metadata.block_tables
         if self.num_init_tokens or self.num_local_tokens:
-            return self._forward_npu_lsa_indexer(
+            topk_indices = self._forward_npu_lsa_indexer(
                 q.view(-1, self.n_heads, self.head_dim),
                 past_key_states,
                 weights,
@@ -633,19 +613,10 @@ class DSANPUIndexerMixin:
                 if is_prefill
                 else block_table,
             )
-        if is_prefill and uses_prefill_cp and not use_quant_indexer:
-            topk_indices = self.do_npu_cp_balance_indexer(
-                q.view(-1, self.n_heads, self.head_dim),
-                past_key_states,
-                weights,
-                actual_seq_lengths_q,
-                actual_seq_lengths_kv,
-                block_table,
-            )
-            return _mask_cp_topk_padding(topk_indices, attn_backend.forward_metadata)
         else:
             if is_prefill and uses_prefill_cp:
-                weights = weights.contiguous().view(-1, weights.shape[-1])
+                if weights is not None:
+                    weights = weights.contiguous().view(-1, weights.shape[-1])
                 actual_seq_lengths_q = actual_seq_lengths_q.to(q.device)
             elif is_prefill:
                 block_table = block_table[: actual_seq_lengths_q.size(0)]
@@ -717,44 +688,12 @@ class DSANPUIndexerMixin:
                 )
             else:
                 forward_batch.npu_indexer_topk_is_local = False
-            # Keep DSA top-k as [T, K]; NPU attention expands it when needed.
-            if is_prefill and uses_prefill_cp:
-                return _mask_cp_topk_padding(
-                    topk_indices, attn_backend.forward_metadata
-                )
-            return topk_indices
-
-    def do_npu_cp_balance_indexer(
-        self,
-        q,
-        past_key_states,
-        indexer_weights,
-        actual_seq_lengths_q,
-        actual_seq_lengths_kv,
-        block_table,
-    ):
-        # V2: Q is local (sharded); single indexer call against full KV.
-        if indexer_weights is not None:
-            indexer_weights = indexer_weights.contiguous().view(
-                -1, indexer_weights.shape[-1]
-            )
-        topk_indices = torch_npu.npu_lightning_indexer(
-            query=q,
-            key=past_key_states,
-            weights=indexer_weights,
-            actual_seq_lengths_query=actual_seq_lengths_q.to(
-                device=q.device, dtype=torch.int32
-            ),
-            actual_seq_lengths_key=actual_seq_lengths_kv.to(
-                device=q.device, dtype=torch.int32
-            ),
-            block_table=block_table,
-            layout_query="TND",
-            layout_key="PA_BSND",
-            sparse_count=self.index_topk,
-            sparse_mode=3,
-        )
-        return topk_indices[0].squeeze(1)
+        # LI and QLI return physical rows. Clear the tail before sharing TopK.
+        if is_prefill and uses_prefill_cp:
+            live = getattr(attn_backend.forward_metadata, "cp_query_num_tokens", None)
+            if live is not None and live < topk_indices.shape[0]:
+                topk_indices[live:].fill_(-1)
+        return topk_indices
 
 
 def scattered_to_tp_attn_full(

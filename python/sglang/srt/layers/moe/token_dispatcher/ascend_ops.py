@@ -22,6 +22,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
     npu_moe_init_routing,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.cp.zigzag import get_zigzag_extend_metadata
 from sglang.srt.layers.dp_attention import (
     ascend_allgather_row_sizes_for_batch,
     get_dp_global_num_tokens,
@@ -318,12 +319,11 @@ class AscendOpsDispatcher(BaseDispatcher):
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
         forward = get_forward()
         if is_prefill:
-            cp_rows = getattr(forward.forward_batch, "npu_zigzag_moe_rows", None)
-            if cp_rows is not None:
-                # All EP ranks must enter the same number of collectives even
-                # when only one local shard exceeds the capacity.
-                assert num_tokens == cp_rows.routed
-                max_rows = cp_rows.maximum
+            meta = get_zigzag_extend_metadata(forward.forward_batch)
+            if (rows := getattr(meta, "npu_moe_rows", None)) is not None:
+                # Even a shorter rank must join every collective.
+                assert num_tokens == rows.routed
+                max_rows = rows.maximum
         chunk_count = 1
         if max_rows > capacity:
             if is_prefill and capacity > 0:
