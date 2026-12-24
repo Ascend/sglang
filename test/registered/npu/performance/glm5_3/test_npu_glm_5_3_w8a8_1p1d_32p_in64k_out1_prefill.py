@@ -104,7 +104,7 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--pp-size",
     4,
     "--disable-radix-cache",
-    "--enable-dsa-cache-layer-split",
+    # "--enable-dsa-cache-layer-split",
     "--load-balance-method",
     "round_robin",
     "--reasoning-parser",
