@@ -77,7 +77,7 @@ jobs:
           sbom: false
           build-args: |
             SGLANG_KERNEL_NPU_TAG=2026.12.0.test13
-            CANN_VERSION=9.3.0
+            CANN_VERSION=9.3.0.P250
             DEVICE_TYPE=${{ matrix.device_type }}
 
   merge:
@@ -126,7 +126,7 @@ jobs:
       dockerfile: docker/npu_cann9.3.0.Dockerfile
       build_args: |
         SGLANG_KERNEL_NPU_TAG=2026.12.0.test13
-        CANN_VERSION=9.3.0
+        CANN_VERSION=9.3.0.P250
         DEVICE_TYPE=${{ matrix.device_type }}
       artifact_name: image-manifest-cann9.3.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       deploy_pages: 'true'
