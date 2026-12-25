@@ -9,6 +9,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
     gather_a3_page_starts,
     is_short_a3_extend,
     score_a3_candidate_pages,
+    score_a3_hot_extend,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -124,6 +125,54 @@ class TestCandidatePages(unittest.TestCase):
         self.assertEqual(result[0, 2].item(), 0)
         self.assertEqual(result[1].tolist(), [-1, -1, -1])
 
+    def test_return_scores_compacts_aligned_with_tokens(self):
+        plan = build_a3_candidate_page_plan(
+            torch.tensor([[[2, 0]], [[0, -1]]], dtype=torch.int32),
+            torch.tensor([0, 1, 2], dtype=torch.int32),
+            torch.tensor([24, 8], dtype=torch.int32),
+            torch.tensor([[0], [0]], dtype=torch.int32),
+            num_key_pages=1,
+        )
+
+        def indexer(q, k, weights, topk, **kwargs):
+            self.assertEqual(topk, 6)
+            # Row 0: 3 distinct keys with twins (tokens 0->16, 2->18, 8->0) plus
+            # an out-of-range invalid slot carrying NaN (must be discarded).
+            # Row 1: only 1 valid key (twins 0, 1) and invalid slots.
+            slots = torch.tensor(
+                [
+                    [[32, 4, 1, 16, 0, 5]],
+                    [[0, 1, -1, -1, -1, -1]],
+                ],
+                dtype=torch.int32,
+            )
+            scores = torch.tensor(
+                [
+                    [[float("nan"), 8.0, 10.0, 6.0, 10.0, 8.0]],
+                    [[5.0, 5.0, 99.0, 99.0, 99.0, 99.0]],
+                ],
+                dtype=torch.bfloat16,
+            )
+            return slots, scores
+
+        tokens, scores = score_a3_candidate_pages(
+            indexer,
+            torch.zeros(2, 32, 128),
+            torch.zeros(1, 64, 1, 128),
+            torch.ones(2, 32),
+            plan,
+            topk=3,
+            return_scores=True,
+        )
+        # Logical block 2 occupies compacted slots 0..15 (tokens 16..23) and
+        # block 0 occupies slots 16..31 (tokens 0..7).
+        self.assertEqual(scores.dtype, torch.bfloat16)
+        self.assertEqual(tokens[0].tolist(), [16, 18, 0])
+        self.assertEqual(scores[0].float().tolist(), [10.0, 8.0, 6.0])
+        self.assertEqual(tokens[1].tolist(), [0, -1, -1])
+        self.assertEqual(scores[1, 0].float().item(), 5.0)
+        self.assertEqual(scores[1, 1:].float().tolist(), [-torch.inf, -torch.inf])
+
 
 class TestShortHotExtend(unittest.TestCase):
     def test_selector_matches_only_measured_tail_range(self):
@@ -132,8 +181,137 @@ class TestShortHotExtend(unittest.TestCase):
         self.assertFalse(is_short_a3_extend([32767], [1], 1))
         self.assertFalse(is_short_a3_extend([65536], [129], 129))
         self.assertFalse(is_short_a3_extend([65536], [0], 0))
-        self.assertFalse(is_short_a3_extend([65536, 65536, 65536, 65536], [1, 1, 1, 1], 4))
+        self.assertFalse(
+            is_short_a3_extend([65536, 65536, 65536, 65536], [1, 1, 1, 1], 4)
+        )
         self.assertFalse(is_short_a3_extend([65536], [4], 5))
+
+    def test_hot_extend_skips_sparse_fallback_for_unambiguous_rows(self):
+        candidate_blocks = torch.tensor(
+            [[[0, 1]], [[0, 1]], [[0, 1]], [[0, 1]]], dtype=torch.int32
+        )
+        plan = build_a3_candidate_page_plan(
+            candidate_blocks,
+            torch.tensor([0, 4], dtype=torch.int32),
+            torch.tensor([64], dtype=torch.int32),
+            torch.tensor([[0]], dtype=torch.int32),
+            num_key_pages=1,
+        )
+
+        def paged_indexer(q, k, weights, topk, **kwargs):
+            # topk = 2 * (3 + 1) = 8: 4 distinct twin-paired keys with strictly
+            # descending finite scores.
+            row_slots = [0, 1, 2, 3, 4, 5, 6, 7]
+            row_scores = [10.0, 10.0, 8.0, 8.0, 6.0, 6.0, 4.0, 4.0]
+            slots = torch.tensor([[row_slots]] * 4, dtype=torch.int32)
+            scores = torch.tensor([[row_scores]] * 4)
+            return slots, scores
+
+        sparse_calls = []
+
+        def sparse_indexer(*args, **kwargs):
+            sparse_calls.append((args, kwargs))
+            raise AssertionError("sparse_indexer should not be called for clean rows")
+
+        result = score_a3_hot_extend(
+            paged_indexer,
+            sparse_indexer,
+            torch.zeros(4, 32, 128),
+            torch.zeros(1, 64, 1, 128),
+            torch.ones(4, 32),
+            candidate_blocks,
+            plan,
+            topk=3,
+            sparse_kwargs={"block_table": torch.tensor([[0]], dtype=torch.int32)},
+        )
+        self.assertEqual(sparse_calls, [])
+        self.assertEqual(result.tolist(), [[0, 1, 2]] * 4)
+
+    def test_hot_extend_rescores_only_ambiguous_boundary_tie_rows(self):
+        candidate_blocks = torch.tensor(
+            [[[0, 1]], [[0, 1]], [[0, 1]], [[0, 1]]], dtype=torch.int32
+        )
+        plan = build_a3_candidate_page_plan(
+            candidate_blocks,
+            torch.tensor([0, 4], dtype=torch.int32),
+            torch.tensor([64], dtype=torch.int32),
+            torch.tensor([[0]], dtype=torch.int32),
+            num_key_pages=1,
+        )
+
+        def paged_indexer(q, k, weights, topk, **kwargs):
+            clean_scores = [10.0, 10.0, 8.0, 8.0, 6.0, 6.0, 4.0, 4.0]
+            # Row 2 ties across the topk / topk+1 inclusion boundary (6.0 == 6.0).
+            tied_scores = [10.0, 10.0, 8.0, 8.0, 6.0, 6.0, 6.0, 6.0]
+            row_slots = [0, 1, 2, 3, 4, 5, 6, 7]
+            slots = torch.tensor([[row_slots]] * 4, dtype=torch.int32)
+            scores = torch.tensor(
+                [[clean_scores], [clean_scores], [tied_scores], [clean_scores]]
+            )
+            return slots, scores
+
+        rescored_rows = []
+
+        def sparse_indexer(q, k, weights, topk, blocks, **kwargs):
+            rescored_rows.append(q.shape[0])
+            self.assertEqual(q.shape[0], 1)
+            self.assertEqual(kwargs["cu_seqlens_q"].tolist(), [0, 1])
+            self.assertEqual(kwargs["seqused_k"].tolist(), [63])
+            return torch.tensor([[7, 6, 5]], dtype=torch.int32), None
+
+        result = score_a3_hot_extend(
+            paged_indexer,
+            sparse_indexer,
+            torch.zeros(4, 32, 128),
+            torch.zeros(1, 64, 1, 128),
+            torch.ones(4, 32),
+            candidate_blocks,
+            plan,
+            topk=3,
+            sparse_kwargs={"block_table": torch.tensor([[0]], dtype=torch.int32)},
+        )
+        self.assertEqual(rescored_rows, [1])
+        self.assertEqual(result.tolist(), [[0, 1, 2], [0, 1, 2], [7, 6, 5], [0, 1, 2]])
+
+    def test_hot_extend_rescores_row_with_nonfinite_valid_score(self):
+        candidate_blocks = torch.tensor(
+            [[[0, 1]], [[0, 1]], [[0, 1]], [[0, 1]]], dtype=torch.int32
+        )
+        plan = build_a3_candidate_page_plan(
+            candidate_blocks,
+            torch.tensor([0, 4], dtype=torch.int32),
+            torch.tensor([64], dtype=torch.int32),
+            torch.tensor([[0]], dtype=torch.int32),
+            num_key_pages=1,
+        )
+
+        def paged_indexer(q, k, weights, topk, **kwargs):
+            clean = [10.0, 10.0, 8.0, 8.0, 6.0, 6.0, 4.0, 4.0]
+            nan_row = [float("nan"), float("nan"), 8.0, 8.0, 6.0, 6.0, 4.0, 4.0]
+            slots = torch.tensor([[[0, 1, 2, 3, 4, 5, 6, 7]]] * 4, dtype=torch.int32)
+            scores = torch.tensor([[clean], [nan_row], [clean], [clean]])
+            return slots, scores
+
+        rescored_rows = []
+
+        def sparse_indexer(q, k, weights, topk, blocks, **kwargs):
+            rescored_rows.append(q.shape[0])
+            self.assertEqual(q.shape[0], 1)
+            return torch.tensor([[3, 2, 1]], dtype=torch.int32), None
+
+        result = score_a3_hot_extend(
+            paged_indexer,
+            sparse_indexer,
+            torch.zeros(4, 32, 128),
+            torch.zeros(1, 64, 1, 128),
+            torch.ones(4, 32),
+            candidate_blocks,
+            plan,
+            topk=3,
+            sparse_kwargs={"block_table": torch.tensor([[0]], dtype=torch.int32)},
+        )
+        self.assertEqual(rescored_rows, [1])
+        self.assertEqual(result.tolist(), [[0, 1, 2], [3, 2, 1], [0, 1, 2], [0, 1, 2]])
 
 
 if __name__ == "__main__":

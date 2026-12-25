@@ -250,8 +250,9 @@ def score_a3_candidate_pages(
     result.scatter_(1, destinations, logical)
     result = result[:, :topk].contiguous()
     if return_scores:
-        result_scores = scores.squeeze(1).gather(1, order)
-        result_scores = result_scores.masked_fill(~keep, -torch.inf)
+        sorted_scores = scores.squeeze(1).gather(1, order)
+        result_scores = sorted_scores.new_full((rows, topk + 1), -torch.inf)
+        result_scores.scatter_(1, destinations, sorted_scores)
         return result, result_scores[:, :topk].contiguous()
     return result
 
