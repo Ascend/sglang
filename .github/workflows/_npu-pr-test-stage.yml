@@ -341,9 +341,6 @@ jobs:
             ${PYTHON_FOR_SGLANG} -c "import ${pkg}" 2>/dev/null && { echo "${pkg}: available, skip"; continue; }
             install_pkg "${pkg}"
           done
-          # TEMP (PR validation only): B091/950-B091 images predate deps in pyproject_npu.toml.
-          ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null || install_pkg "meteorjson>=3.13.0,<4"
-          ${PYTHON_FOR_SGLANG} -c "import opentelemetry.exporter.otlp.proto.grpc.trace_exporter, opentelemetry.exporter.otlp.proto.http.trace_exporter" 2>/dev/null || install_pkg "opentelemetry-exporter-otlp"
 
           # Fallback for images that predate the pin in pyproject_npu.toml. Checking
           # the version, not the command, so a stale wheel is replaced rather than kept.
