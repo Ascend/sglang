@@ -81,8 +81,6 @@ GLM_5_3_PD_SEP_DECODE_ENVS = {
     "GLOO_SOCKET_IFNAME": NIC_NAME,
 }
 
-# --model-path, --host, --port, --node-rank and
-# --disaggregation-bootstrap-port are injected by the test harness.
 GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--trust-remote-code",
     "--attention-backend",
@@ -209,10 +207,7 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In64k_Out1_Prefill(
     num_prompts = 2
     random_range_ratio = 1
     seed = 1
-    # run_per.sh defines no SLA target yet, so only require the single
-    # benchmark request to succeed; latency/throughput baselines can be added
-    # once measured.
-    expected_successful_requests = 1
+    expected_successful_requests = 2
 
     @classmethod
     def setUpClass(cls):
