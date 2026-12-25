@@ -19,8 +19,14 @@ from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
+from sglang.test.ci.ci_register import register_npu_ci
 
 register_cuda_ci(est_time=1250, stage="nightly", runner_config="8-gpu-b300")
+register_npu_ci(
+    est_time=1600,
+    suite="full-test-8-npu-a3-var",
+    nightly=True,
+)
 
 MODEL_LOADER_EXTRA_CONFIG = '{"enable_multithread_load": true, "num_threads": 6}'
 
