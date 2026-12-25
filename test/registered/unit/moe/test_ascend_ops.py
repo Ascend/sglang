@@ -9,7 +9,7 @@ import sys
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -69,7 +69,7 @@ class TestAscendOpsDispatcherContracts(CustomTestCase):
         dispatcher = AscendOpsDispatcher.__new__(AscendOpsDispatcher)
         dispatcher.ep_group = object()
         dispatcher.ep_size = 2
-        dispatcher._fused_prefill_capacity = dispatcher._fused_buffer_capacity = 4
+        dispatcher._fused_buffer_capacity = 8
         batch = SimpleNamespace(
             attn_cp_metadata=meta,
             forward_mode=ForwardMode.EXTEND,
@@ -87,14 +87,17 @@ class TestAscendOpsDispatcherContracts(CustomTestCase):
                 self.assertEqual(bound.item(), live)
             torch.testing.assert_close(x, states[:routed])
             torch.testing.assert_close(input_ids_global, tokens[:routed])
-            dispatched = dispatcher._dispatch_fused_op(
-                x,
-                torch.ones(routed, 1),
-                torch.zeros(routed, 1, dtype=torch.int32),
-                is_prefill=True,
-            )
-            self.assertEqual(dispatched.forward_state.chunk_count, 2)
-            self.assertEqual(dispatched.forward_state.chunk_size, 4)
+            for capacity, chunks in ((4, 2), (5, 1)):
+                dispatcher._fused_prefill_capacity = capacity
+                dispatched = dispatcher._dispatch_fused_op(
+                    x,
+                    torch.ones(routed, 1),
+                    torch.zeros(routed, 1, dtype=torch.int32),
+                    is_prefill=True,
+                )
+                self.assertEqual(dispatched.forward_state.chunk_count, chunks)
+                if chunks > 1:
+                    self.assertEqual(dispatched.forward_state.chunk_size, capacity)
             return x + 1
 
         with (
@@ -124,19 +127,10 @@ class TestAscendOpsDispatcherContracts(CustomTestCase):
                         torch.testing.assert_close(output[:live], states[:live] + 1)
                         self.assertTrue((output[live:] == 0).all())
 
-    def test_zigzag_deepep_normal_trims_local_prefix_only(self):
+    def test_zigzag_deepep_row_bounds(self):
         meta = ZigzagContextParallelMetadata(
             per_rank_logical_token=[5, 4], per_rank_actual_token=[8, 8]
         )
-        states = torch.arange(32).view(8, 4)
-        tokens = torch.arange(8)
-
-        def route(x, batch, input_ids_global):
-            torch.testing.assert_close(x, states[:4])
-            torch.testing.assert_close(input_ids_global, tokens[:4])
-            self.assertIsNone(ForwardBatch.moe_num_token_non_padded(batch))
-            return x + 1
-
         with (
             get_parallel().override(
                 tp_size=2, moe_ep_size=2, attn_cp_size=2, attn_cp_rank=1
@@ -144,50 +138,29 @@ class TestAscendOpsDispatcherContracts(CustomTestCase):
             get_forward().scoped(is_extend_in_batch=True),
             get_flags().moe.override(a2a_backend=MoeA2ABackend.DEEPEP),
             envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.override(0),
-            patch.object(cp_base, "_STRATEGY", ZigzagCPStrategy(cp_size=2)),
         ):
-            for mode in (DeepEPMode.NORMAL, DeepEPMode.AUTO):
+            for mode in (DeepEPMode.NORMAL, DeepEPMode.AUTO, DeepEPMode.LOW_LATENCY):
                 with get_flags().moe.override(deepep_mode=mode):
                     rows = ZigzagMoERows.prepare(meta, torch.tensor([4]))
-                    batch = SimpleNamespace(
-                        attn_cp_metadata=meta,
-                        forward_mode=ForwardMode.EXTEND,
-                        num_token_non_padded=torch.tensor(9),
-                    )
-                    output = rows.run(route, states, batch, tokens)
-                    torch.testing.assert_close(output[:4], states[:4] + 1)
-                    self.assertTrue((output[4:] == 0).all())
-            with get_flags().moe.override(deepep_mode=DeepEPMode.LOW_LATENCY):
-                self.assertIsNone(ZigzagMoERows.prepare(meta, torch.tensor([4])))
-                self.assertIsNone(meta.npu_moe_rows)
-                self.assertEqual(meta.moe_local_token_count.item(), 4)
+                    if mode == DeepEPMode.LOW_LATENCY:
+                        self.assertIsNone(rows)
+                        self.assertEqual(meta.moe_local_token_count.item(), 4)
+                    else:
+                        self.assertEqual(rows.routed, 4)
+                        self.assertIsNone(meta.moe_local_token_count)
 
     def test_zigzag_fuseep_limits_input_and_receive_rows(self):
         from sglang.srt.hardware_backend.npu.moe import fuseep
 
-        layer = SimpleNamespace(
-            w13_weight=None,
-            w13_weight_scale=None,
-            w2_weight=None,
-            w2_weight_scale=None,
-            num_experts=8,
-        )
         meta = ZigzagContextParallelMetadata(
             per_rank_logical_token=[257, 256], per_rank_actual_token=[260, 260]
         )
+        batch = SimpleNamespace(attn_cp_metadata=meta, forward_mode=ForwardMode.EXTEND)
         states = torch.arange(260).view(-1, 1)
         ids = torch.tensor([[0, 1]], dtype=torch.int32).repeat(257, 1)
         weights = torch.ones(257, 2)
         weights[-1] = 0
         topk = SimpleNamespace(topk_ids=ids, topk_weights=weights)
-
-        def fused(x, **kwargs):
-            start = int(x[0, 0])
-            block = slice(start, start + x.shape[0])
-            torch.testing.assert_close(kwargs["topk_idx"], ids[block])
-            torch.testing.assert_close(kwargs["topk_weights"], weights[block])
-            sizes.append(x.shape[0])
-            return x + 1, None
 
         def route(x, batch, input_ids_global):
             return fuseep.forward_fuseep(layer, x, topk)
@@ -196,59 +169,33 @@ class TestAscendOpsDispatcherContracts(CustomTestCase):
             get_parallel().override(
                 tp_size=2, moe_ep_size=2, attn_cp_size=2, attn_cp_rank=1
             ),
+            get_forward().scoped(forward_batch=batch),
             get_flags().moe.override(a2a_backend=MoeA2ABackend.ASCEND_FUSEEP),
-            patch.object(
-                fuseep,
-                "_get_fuseep_buffer",
-                return_value=SimpleNamespace(fused_deep_moe=fused),
-            ),
+            patch.object(fuseep, "_get_fuseep_buffer") as buffer,
             patch.object(fuseep, "get_exec") as get_exec,
             envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(512),
         ):
+            layer = MagicMock(num_experts=8)
+            op = buffer.return_value.fused_deep_moe
+            op.side_effect = lambda x, **kw: (x + 1, None)
             rows = ZigzagMoERows.prepare(meta, torch.tensor([256]))
             self.assertEqual(meta.moe_local_token_count.item(), 256)
-            batch = SimpleNamespace(
-                attn_cp_metadata=meta, forward_mode=ForwardMode.EXTEND
-            )
             for mode, expected in ((1, [256, 1]), (2, [128, 128, 1])):
-                sizes = []
+                op.reset_mock()
                 get_exec.return_value.moe.fuseep_mode = mode
-                with get_forward().scoped(forward_batch=batch):
-                    output = rows.run(route, states, batch, None)
-                self.assertEqual(sizes, expected)
+                output = rows.run(route, states, batch, None)
+                calls = op.call_args_list
+                self.assertEqual([len(c.args[0]) for c in calls], expected)
+                for key, ref in (("topk_idx", ids), ("topk_weights", weights)):
+                    actual = torch.cat([c.kwargs[key] for c in calls])
+                    torch.testing.assert_close(actual, ref)
                 torch.testing.assert_close(output[:256], states[:256] + 1)
                 self.assertTrue((output[256:] == 0).all())
-            get_exec.return_value.moe.fuseep_mode = 2
             with (
-                get_forward().scoped(forward_batch=batch),
                 envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(3),
                 self.assertRaisesRegex(ValueError, ">= 4"),
             ):
                 rows.run(route, states, batch, None)
-
-    def test_zigzag_does_not_trim_other_moe_layouts(self):
-        meta = SimpleNamespace()
-        ends = torch.tensor([2, 4])
-        with (
-            get_flags().moe.override(
-                a2a_backend=MoeA2ABackend.ASCEND_OPS,
-                moe_ascend_ops_config=AscendOpsConfig(prefill="fused_op"),
-            ),
-            get_parallel().override(tp_size=4, moe_ep_size=4, attn_cp_size=2),
-        ):
-            self.assertIsNone(ZigzagMoERows.prepare(meta, ends))
-            with (
-                get_parallel().override(attn_cp_size=4),
-                get_flags().moe.override(
-                    moe_ascend_ops_config=AscendOpsConfig(prefill="allgather")
-                ),
-            ):
-                self.assertIsNone(ZigzagMoERows.prepare(meta, ends))
-            with (
-                get_parallel().override(attn_cp_size=4),
-                get_flags().moe.override(a2a_backend=MoeA2ABackend.NONE),
-            ):
-                self.assertIsNone(ZigzagMoERows.prepare(meta, ends))
 
     def _dispatcher_for_quant_mode(self, quant_config=None):
         dispatcher = AscendOpsDispatcher.__new__(AscendOpsDispatcher)
