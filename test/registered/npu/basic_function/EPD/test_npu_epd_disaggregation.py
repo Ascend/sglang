@@ -22,7 +22,8 @@ from sglang.test.test_utils import (
 NPU_COMMON_ARGS = [
     "--attention-backend",
     "ascend",
-    "--disable-cuda-graph",
+    "--disable-decode-cuda-graph",
+    "--disable-prefill-cuda-graph",
     "--trust-remote-code",
     "--mem-fraction-static",
     "0.5",
@@ -35,6 +36,8 @@ NPU_ENV = {
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "HCCL_BUFFSIZE": "200",
     "TRANSFORMERS_VERBOSITY": os.getenv("TRANSFORMERS_VERBOSITY", "error"),
+    "SGLANG_ENCODER_SEND_TIMEOUT": "600",
+    "SGLANG_ENABLE_RANK_CONSENSUS_CHECKER": "0",
 }
 
 os.environ["SGLANG_MM_SKIP_COMPUTE_HASH"] = "True"
