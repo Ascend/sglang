@@ -39,7 +39,7 @@ GLM_5_3_PD_SEP_COMMON_ENVS = {
     "STREAMS_PER_DEVICE": "32",
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "600",
     # P has CP but D has none: KV transfer must involve all CP ranks.
-    # "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
+    "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
     # Mooncake + TENT + MemFabric.
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
@@ -114,11 +114,11 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "glm-5",
     "--mem-fraction-static",
     0.82,
-    # "--enable-prefill-cp",
-    # "--cp-strategy",
-    # "zigzag",
-    # "--attn-cp-size",
-    # 8,
+    "--enable-prefill-cp",
+    "--cp-strategy",
+    "zigzag",
+    "--attn-cp-size",
+    8,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
@@ -212,8 +212,8 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In64k_Out1_Prefill(
     dataset_name = "random"
     input_len = 65536
     output_len = 1
-    max_concurrency = 1
-    num_prompts = 1
+    max_concurrency = 2
+    num_prompts = 2
     random_range_ratio = 1
     seed = 1
     # run_per.sh defines no SLA target yet, so only require the single
