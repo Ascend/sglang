@@ -392,6 +392,293 @@ class TestForwardExtend(CustomTestCase):
         backend._track_mamba_state_extend.assert_called_once()
         self.assertIs(backend._track_mamba_state_extend.call_args.args[1], expected_h)
 
+    def test_padded_single_sequence_extend_trims_inputs_and_zero_pads_output(self):
+        dispatcher = _Dispatcher()
+        dispatcher.extend = MagicMock(return_value=torch.ones(1, 5, 2, 4))
+        backend = _make_backend(dispatcher)
+        backend.forward_metadata = _make_metadata(
+            query_start_loc=torch.tensor([0, 5], dtype=torch.int32),
+            mamba_cache_indices=torch.tensor([2], dtype=torch.int32),
+            logical_num_tokens=5,
+        )
+        mixed_qkv = torch.full((8, 24), 99.0)
+        mixed_qkv[:5] = 1.0
+        a = torch.full((1, 8, 2, 4), 99.0)
+        a[:, :5] = 0.5
+        b = torch.full((1, 8, 2), 99.0)
+        b[:, :5] = 0.25
+
+        with (
+            patch.object(
+                kda_mod,
+                "causal_conv1d",
+                MagicMock(side_effect=lambda x, *args, **kw: x),
+            ) as conv,
+            patch.object(
+                kda_mod,
+                "fused_kda_gate",
+                MagicMock(side_effect=lambda g, *args, **kw: g),
+            ),
+        ):
+            out = backend.forward_extend(
+                _make_layer(),
+                self._forward_batch(
+                    ForwardMode.EXTEND,
+                    extend_prefix_lens=torch.tensor([0]),
+                    extend_seq_lens_cpu=[5],
+                ),
+                mixed_qkv,
+                a,
+                b,
+            )
+
+        self.assertEqual(conv.call_args.args[0].shape, (5, 24))
+        self.assertTrue(torch.equal(conv.call_args.args[0], torch.ones(5, 24)))
+        ext_kwargs = dispatcher.extend.call_args.kwargs
+        self.assertEqual(ext_kwargs["q"].shape, (1, 5, 2, 4))
+        self.assertEqual(ext_kwargs["beta"].shape, (1, 5, 2))
+        self.assertEqual(out.shape, (1, 8, 2, 4))
+        self.assertTrue(torch.equal(out[:, :5], torch.ones(1, 5, 2, 4)))
+        self.assertTrue(torch.equal(out[:, 5:], torch.zeros(1, 3, 2, 4)))
+
+    def test_padded_extend_enables_flash_kda_plan_after_trimming(self):
+        kernel = _AscendKDAExtendKernel(use_flash_kda=False)
+        kernel.flash_kda = MagicMock()
+        kernel.flash_kda_metadata = MagicMock(return_value="meta")
+        dispatcher = _Dispatcher()
+        dispatcher.extend_kernel = kernel
+        dispatcher.extend = MagicMock(
+            return_value=torch.ones(1, 5, 2, 128, dtype=torch.bfloat16)
+        )
+        backend = _make_backend(dispatcher)
+        backend.forward_metadata = _make_metadata(
+            query_start_loc=torch.tensor([0, 5], dtype=torch.int32),
+            mamba_cache_indices=torch.tensor([1], dtype=torch.int32),
+            logical_num_tokens=5,
+            ascend_flash_kda_plans={},
+        )
+        layer = _make_layer(
+            conv_weights=torch.randn(768, 4),
+            bias=torch.randn(768),
+            q_dim=256,
+            k_dim=256,
+            v_dim=256,
+            num_q_heads=2,
+            head_q_dim=128,
+            num_k_heads=2,
+            head_k_dim=128,
+            num_v_heads=2,
+            head_v_dim=128,
+        )
+        layer_cache = SimpleNamespace(
+            conv=[torch.zeros(4, 4, 768, dtype=torch.bfloat16)],
+            temporal=torch.zeros(4, 2, 128, 128, dtype=torch.bfloat16),
+        )
+        backend.state_layer_cache = MagicMock(return_value=layer_cache)
+
+        with patch.object(
+            kda_mod,
+            "causal_conv1d",
+            MagicMock(side_effect=lambda x, *args, **kw: x),
+        ):
+            out = backend.forward_extend(
+                layer,
+                self._forward_batch(
+                    ForwardMode.EXTEND,
+                    extend_prefix_lens=torch.tensor([0]),
+                    extend_seq_lens_cpu=[5],
+                    tbo_parent_token_range=None,
+                ),
+                torch.zeros(8, 768, dtype=torch.bfloat16),
+                torch.zeros(1, 8, 2, 128, dtype=torch.bfloat16),
+                torch.zeros(1, 8, 2, dtype=torch.bfloat16),
+            )
+
+        self.assertIsNotNone(dispatcher.extend.call_args.kwargs["flash_plan"])
+        self.assertEqual(kernel.flash_kda_metadata.call_args.kwargs["seqlens"], 5)
+        self.assertEqual(out.shape, (1, 8, 2, 128))
+        self.assertTrue(
+            torch.equal(out[:, 5:], torch.zeros(1, 3, 2, 128, dtype=torch.bfloat16))
+        )
+
+    def test_zero_logical_tokens_extend_skips_kernels_and_returns_zeros(self):
+        dispatcher = _Dispatcher()
+        layer_cache = _make_layer_cache()
+        backend = _make_backend(dispatcher, layer_cache)
+        backend.forward_metadata = _make_metadata(
+            query_start_loc=torch.tensor([0, 0], dtype=torch.int32),
+            mamba_cache_indices=torch.tensor([-1], dtype=torch.int32),
+            logical_num_tokens=0,
+        )
+        with patch.object(kda_mod, "causal_conv1d") as conv:
+            out = backend.forward_extend(
+                _make_layer(),
+                self._forward_batch(
+                    ForwardMode.EXTEND,
+                    extend_prefix_lens=torch.tensor([0]),
+                    extend_seq_lens_cpu=[0],
+                ),
+                torch.ones(4, 24, dtype=torch.bfloat16),
+                torch.ones(1, 4, 2, 4, dtype=torch.bfloat16),
+                torch.ones(1, 4, 2, dtype=torch.bfloat16),
+            )
+        conv.assert_not_called()
+        dispatcher.extend.assert_not_called()
+        self.assertEqual(out.shape, (1, 4, 2, 4))
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(out, torch.zeros(1, 4, 2, 4, dtype=torch.bfloat16)))
+
+    def test_padded_extend_falls_back_to_query_start_loc_with_2d_gates(self):
+        dispatcher = _Dispatcher()
+        dispatcher.extend = MagicMock(return_value=torch.ones(5, 2, 4))
+        backend = _make_backend(dispatcher)
+        backend.forward_metadata = _make_metadata(
+            query_start_loc=torch.tensor([0, 5], dtype=torch.int32),
+            mamba_cache_indices=torch.tensor([1], dtype=torch.int32),
+        )
+        with (
+            patch.object(
+                kda_mod,
+                "causal_conv1d",
+                MagicMock(side_effect=lambda x, *args, **kw: x),
+            ),
+            patch.object(
+                kda_mod,
+                "fused_kda_gate",
+                MagicMock(side_effect=lambda g, *args, **kw: g),
+            ) as gate,
+        ):
+            out = backend.forward_extend(
+                _make_layer(),
+                self._forward_batch(
+                    ForwardMode.EXTEND,
+                    extend_prefix_lens=torch.tensor([0]),
+                    extend_seq_lens_cpu=None,
+                ),
+                torch.zeros(8, 24),
+                torch.zeros(8, 8),
+                torch.zeros(8, 2),
+            )
+        # A 2D gate [5, 8] is flattened by flatten(-2) to 40 elements (not 64).
+        self.assertEqual(gate.call_args.args[0].numel(), 40)
+        self.assertEqual(dispatcher.extend.call_args.kwargs["beta"].shape, (5, 2))
+        self.assertEqual(out.shape, (8, 2, 4))
+        self.assertTrue(torch.equal(out[5:], torch.zeros(3, 2, 4)))
+
+    def test_padded_extend_trims_3d_glm53_gate_shape(self):
+        dispatcher = _Dispatcher()
+        dispatcher.extend = MagicMock(return_value=torch.ones(1, 5, 2, 4))
+        backend = _make_backend(dispatcher)
+        backend.forward_metadata = _make_metadata(
+            query_start_loc=torch.tensor([0, 5], dtype=torch.int32),
+            mamba_cache_indices=torch.tensor([1], dtype=torch.int32),
+            logical_num_tokens=5,
+        )
+        with (
+            patch.object(
+                kda_mod,
+                "causal_conv1d",
+                MagicMock(side_effect=lambda x, *args, **kw: x),
+            ),
+            patch.object(
+                kda_mod,
+                "fused_kda_gate",
+                MagicMock(side_effect=lambda g, *args, **kw: g),
+            ) as gate,
+        ):
+            out = backend.forward_extend(
+                _make_layer(),
+                self._forward_batch(
+                    ForwardMode.EXTEND,
+                    extend_prefix_lens=torch.tensor([0]),
+                    extend_seq_lens_cpu=[5],
+                ),
+                torch.zeros(8, 24),
+                # GLM-5.3-Flash passes 3D [1, T, H*D] forget gate on extend.
+                torch.zeros(1, 8, 8),
+                torch.zeros(1, 8, 2),
+            )
+        self.assertEqual(gate.call_args.args[0].shape, (1, 5, 8))
+        self.assertEqual(dispatcher.extend.call_args.kwargs["beta"].shape, (1, 5, 2))
+        self.assertEqual(out.shape, (1, 8, 2, 4))
+        self.assertTrue(torch.equal(out[:, 5:], torch.zeros(1, 3, 2, 4)))
+
+    def test_stream_capture_unknown_logical_tokens_preserves_cu_seqlens(self):
+        for tbo_range, seq_lens_cpu in (
+            (None, None),
+            ((0, 8), [8]),
+        ):
+            with self.subTest(tbo_range=tbo_range, seq_lens_cpu=seq_lens_cpu):
+                extend_kernel = _AscendKDAExtendKernel(use_flash_kda=False)
+                dispatcher = _Dispatcher()
+                dispatcher.extend_kernel = extend_kernel
+                dispatcher.extend = MagicMock(side_effect=extend_kernel.extend)
+                backend = _make_backend(dispatcher)
+                backend.forward_metadata = _make_metadata(
+                    query_start_loc=torch.tensor([0, 5], dtype=torch.int32),
+                    mamba_cache_indices=torch.tensor([1], dtype=torch.int32),
+                )
+                outputs = [
+                    torch.zeros(1, 8, 2, 4),
+                    torch.ones(1, 2, 4, 4),
+                ] + [None] * 9
+                with (
+                    patch.object(
+                        kda_mod, "_is_npu_stream_capturing", return_value=True
+                    ),
+                    patch.object(
+                        kda_mod,
+                        "causal_conv1d",
+                        MagicMock(side_effect=lambda x, *args, **kw: x),
+                    ),
+                    patch.object(
+                        kda_mod,
+                        "fused_kda_gate",
+                        MagicMock(side_effect=lambda g, *args, **kw: g),
+                    ),
+                    patch.object(kda_mod, "l2norm_fwd", side_effect=lambda t: t),
+                    patch.object(
+                        kda_mod, "chunk_kda_fwd", MagicMock(return_value=outputs)
+                    ) as fwd,
+                ):
+                    out = backend.forward_extend(
+                        _make_layer(),
+                        self._forward_batch(
+                            ForwardMode.EXTEND,
+                            extend_prefix_lens=torch.tensor([0]),
+                            extend_seq_lens_cpu=seq_lens_cpu,
+                            tbo_parent_token_range=tbo_range,
+                        ),
+                        torch.zeros(8, 24),
+                        torch.zeros(1, 8, 2, 4),
+                        torch.zeros(1, 8, 2),
+                    )
+                self.assertIsNone(
+                    dispatcher.extend.call_args.kwargs["logical_num_tokens"]
+                )
+                self.assertIsNone(
+                    dispatcher.extend.call_args.kwargs["extend_seq_lens_cpu"]
+                )
+                cu = fwd.call_args.kwargs["cu_seqlens"]
+                self.assertIsNotNone(cu)
+                self.assertEqual(cu.tolist(), [0, 5])
+                self.assertEqual(out.shape, (1, 8, 2, 4))
+
+    def test_pad_extend_output_distinguishes_3d_and_4d_single_token_single_head(self):
+        out_4d = AscendKDAAttnBackend._pad_extend_output(
+            torch.ones(1, 1, 1, 4), physical_num_tokens=4, logical_num_tokens=1
+        )
+        self.assertEqual(out_4d.shape, (1, 4, 1, 4))
+        self.assertTrue(torch.equal(out_4d[:, :1], torch.ones(1, 1, 1, 4)))
+        self.assertTrue(torch.equal(out_4d[:, 1:], torch.zeros(1, 3, 1, 4)))
+
+        out_3d = AscendKDAAttnBackend._pad_extend_output(
+            torch.ones(1, 1, 4), physical_num_tokens=4, logical_num_tokens=1
+        )
+        self.assertEqual(out_3d.shape, (4, 1, 4))
+        self.assertTrue(torch.equal(out_3d[:1], torch.ones(1, 1, 4)))
+        self.assertTrue(torch.equal(out_3d[1:], torch.zeros(3, 1, 4)))
+
 
 class TestForwardTargetVerify(CustomTestCase):
     def _backend(self, include_intermediate: bool = True):
@@ -650,6 +937,51 @@ class TestAscendKDAExtendKernel(CustomTestCase):
             )
         self.assertIsNone(fwd.call_args.kwargs["cu_seqlens"])
         self.assertTrue(torch.equal(ssm_states[2], torch.ones(2, 4, 4)))
+
+    def test_single_sequence_extend_preserves_cu_seqlens_when_padded(self):
+        q = torch.ones(1, 8, 2, 4)
+        q[:, 5:] = 99.0
+        k = q.clone()
+        v = q.clone()
+        g = torch.zeros(1, 8, 2, 4)
+        beta = torch.ones(1, 8, 2)
+        query_start_loc = torch.tensor([0, 5], dtype=torch.int32)
+        cache_indices = torch.tensor([2], dtype=torch.int32)
+
+        def fake_chunk_kda_fwd(q_in, *args, cu_seqlens=None, **kwargs):
+            # When cu_seqlens is None, chunk_kda_fwd consumes all q_in.shape[1]
+            # rows (including padding), corrupting final_state.
+            end = q_in.shape[1] if cu_seqlens is None else int(cu_seqlens[-1])
+            state_val = q_in[0, :end].sum(dim=0, keepdim=True).unsqueeze(-1)
+            final_state = state_val.expand(1, 2, 4, 4).clone()
+            return [torch.zeros_like(q_in), final_state] + [None] * 8 + [None]
+
+        for extend_seq_lens_cpu in ([5], None):
+            with self.subTest(extend_seq_lens_cpu=extend_seq_lens_cpu):
+                ssm_states = torch.zeros(4, 2, 4, 4)
+                with (
+                    patch.object(kda_mod, "l2norm_fwd", side_effect=lambda t: t),
+                    patch.object(
+                        kda_mod, "chunk_kda_fwd", side_effect=fake_chunk_kda_fwd
+                    ) as fwd,
+                ):
+                    _AscendKDAExtendKernel().extend(
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        ssm_states=ssm_states,
+                        cache_indices=cache_indices,
+                        query_start_loc=query_start_loc,
+                        extend_seq_lens_cpu=extend_seq_lens_cpu,
+                        return_intermediate_states=False,
+                    )
+                cu = fwd.call_args.kwargs["cu_seqlens"]
+                self.assertIsNotNone(cu)
+                self.assertEqual(cu.tolist(), [0, 5])
+                # Only the 5 logical tokens (sum = 5.0), not the 3 padding rows (99.0).
+                self.assertTrue(torch.equal(ssm_states[2], torch.full((2, 4, 4), 5.0)))
 
     def test_extend_empty_and_nonempty_track_ssm_h_src_toggle_output_h(self):
         q, k, v, g, beta, ssm_states, num_sequences = self._kernel_inputs()
