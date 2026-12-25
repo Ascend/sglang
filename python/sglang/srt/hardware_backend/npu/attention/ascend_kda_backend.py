@@ -34,6 +34,12 @@ logger = logging.getLogger(__name__)
 _SCATTER_FINAL_BLOCK_V = 32
 
 
+def _is_npu_stream_capturing() -> bool:
+    npu_mod = getattr(torch, "npu", None)
+    fn = getattr(npu_mod, "is_current_stream_capturing", None)
+    return bool(callable(fn) and fn())
+
+
 @triton.jit
 def _scatter_final_ssm_state_kernel(
     dst_ptr,
@@ -227,7 +233,7 @@ class _AscendKDAExtendKernel:
             and v.shape[2] <= 96
             and v.shape[2] % q.shape[2] == 0
             and (lower_bound is None or -5.0 <= lower_bound < 0.0)
-            and not torch.npu.is_current_stream_capturing()
+            and not _is_npu_stream_capturing()
         ):
             return None
 
@@ -344,6 +350,7 @@ class _AscendKDAExtendKernel:
         lower_bound: Optional[float] = None,
         prefill_plan=None,
         track_ssm_h_src: Optional[torch.Tensor] = None,
+        logical_num_tokens: Optional[int] = None,
         **kwargs,
     ):
         chunk_size = 64
@@ -411,10 +418,29 @@ class _AscendKDAExtendKernel:
                 output_h,
             )
         else:
-            # Single-sequence extend avoids cu_seqlens->cpu() D2H syncs inside chunk_kda_fwd.
+            # Single-sequence extend avoids cu_seqlens->cpu() D2H syncs inside
+            # chunk_kda_fwd, but only when q carries no trailing padding beyond
+            # query_start_loc[-1]; otherwise cu_seqlens=None would run the
+            # recurrence over padding rows and corrupt final_state.
+            single_seq_unpadded = False
+            if num_sequences == 1 and q.ndim == 4 and q.shape[0] == 1:
+                if logical_num_tokens is not None:
+                    single_seq_unpadded = logical_num_tokens == q.shape[1]
+                else:
+                    extend_seq_lens_cpu = kwargs.get("extend_seq_lens_cpu")
+                    if (
+                        extend_seq_lens_cpu is not None
+                        and len(extend_seq_lens_cpu) == 1
+                    ):
+                        single_seq_unpadded = extend_seq_lens_cpu[0] == q.shape[1]
+                    elif not _is_npu_stream_capturing():
+                        single_seq_unpadded = query_start_loc.tolist() == [
+                            0,
+                            q.shape[1],
+                        ]
             cu_seqlens = (
                 None
-                if num_sequences == 1 and q.ndim == 4 and q.shape[0] == 1
+                if single_seq_unpadded
                 else query_start_loc.to(dtype=torch.int64).contiguous()
             )
 
@@ -633,6 +659,31 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             raise RuntimeError(
                 "extend_prefix_lens cannot be None in non-TARGET_VERIFY mode."
             )
+
+        physical_num_tokens = mixed_qkv.shape[0]
+        logical_num_tokens = self._resolve_extend_logical_num_tokens(
+            self.forward_metadata,
+            query_start_loc,
+            forward_batch,
+        )
+        if logical_num_tokens is not None:
+            if logical_num_tokens < 0:
+                raise ValueError(
+                    f"logical_num_tokens must be non-negative, got {logical_num_tokens}"
+                )
+            if logical_num_tokens == 0:
+                return mixed_qkv.new_zeros(
+                    (1, physical_num_tokens, layer.num_v_heads, layer.head_v_dim)
+                )
+            if logical_num_tokens < physical_num_tokens:
+                mixed_qkv = mixed_qkv[:logical_num_tokens]
+                a = self._slice_extend_tokens(
+                    a, physical_num_tokens, logical_num_tokens
+                )
+                b = self._slice_extend_tokens(
+                    b, physical_num_tokens, logical_num_tokens
+                )
+
         has_initial_state = forward_batch.extend_prefix_lens > 0
 
         if self.forward_metadata.has_mamba_track_mask:
@@ -679,6 +730,11 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             track_ssm_h_src is None or track_ssm_h_src.numel() > 0
         )
 
+        extend_seq_lens_cpu = (
+            forward_batch.extend_seq_lens_cpu
+            if getattr(forward_batch, "tbo_parent_token_range", None) is None
+            else None
+        )
         core_attn_out = self.kernel_dispatcher.extend(
             q=q,
             k=k,
@@ -691,12 +747,13 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             A_log=extend_A_log,
             dt_bias=extend_dt_bias,
             lower_bound=layer.lower_bound,
-            extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
             is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
             return_intermediate_states=need_intermediate_states,
             flash_plan=flash_plan,
             prefill_plan=getattr(self.forward_metadata, "kda_prefill_plan", None),
             track_ssm_h_src=track_ssm_h_src,
+            logical_num_tokens=logical_num_tokens,
         )
 
         if track_ssm:
@@ -707,7 +764,72 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             self._track_mamba_state_extend(
                 forward_batch, h, ssm_states, self.forward_metadata
             )
+
+        if logical_num_tokens is not None and logical_num_tokens < physical_num_tokens:
+            core_attn_out = self._pad_extend_output(
+                core_attn_out, physical_num_tokens, logical_num_tokens
+            )
         return core_attn_out
+
+    @staticmethod
+    def _resolve_extend_logical_num_tokens(
+        metadata,
+        query_start_loc: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[int]:
+        logical_num_tokens = getattr(metadata, "logical_num_tokens", None)
+        if logical_num_tokens is not None:
+            return int(logical_num_tokens)
+        lengths = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if (
+            lengths is not None
+            and len(lengths) == query_start_loc.shape[0] - 1
+            and getattr(forward_batch, "tbo_parent_token_range", None) is None
+        ):
+            return int(sum(lengths))
+        if _is_npu_stream_capturing():
+            return None
+        if query_start_loc.numel() == 0:
+            return 0
+        return int(query_start_loc[-1])
+
+    @staticmethod
+    def _slice_extend_tokens(
+        value: torch.Tensor,
+        physical_num_tokens: int,
+        logical_num_tokens: int,
+    ) -> torch.Tensor:
+        if (
+            value.ndim >= 3
+            and value.shape[0] == 1
+            and value.shape[1] == physical_num_tokens
+        ):
+            return value[:, :logical_num_tokens]
+        if (
+            value.ndim == 2
+            and value.shape[0] == 1
+            and value.shape[1] == physical_num_tokens
+            and physical_num_tokens > 1
+        ):
+            return value[:, :logical_num_tokens]
+        return value[:logical_num_tokens]
+
+    @staticmethod
+    def _pad_extend_output(
+        core_attn_out: torch.Tensor,
+        physical_num_tokens: int,
+        logical_num_tokens: int,
+    ) -> torch.Tensor:
+        pad_tokens = physical_num_tokens - logical_num_tokens
+        if (
+            core_attn_out.ndim >= 4
+            and core_attn_out.shape[0] == 1
+            and core_attn_out.shape[1] == logical_num_tokens
+        ):
+            pad = core_attn_out.new_zeros((1, pad_tokens, *core_attn_out.shape[2:]))
+            return torch.cat((core_attn_out, pad), dim=1)
+        pad = core_attn_out.new_zeros((pad_tokens, *core_attn_out.shape[1:]))
+        return torch.cat((core_attn_out, pad), dim=0)
 
     def _prepare_extend_gate_inputs(
         self,
