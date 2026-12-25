@@ -30,17 +30,15 @@ NPU_TEST_RESOURCE_INFO = {
 MOONCAKE_INSTALLED = importlib.util.find_spec("mooncake") is not None
 DISAGGREGATION_TRANSFER_BACKEND = "mooncake" if MOONCAKE_INSTALLED else "ascend"
 
-# GLM-5.3 PD-separation 1P1D deployment ported from
-# start_glm5_3_w8a8_2p2d.sh: prefill tp=8 x pp=4 (32 dies, 2 nodes) and
-# decode tp=32 x attn-dp=32 x ep=32 (32 dies, 2 nodes).
+# GLM-5.3 PD-separation 1P1D deployment ported from run_glm_pcp.sh (baseline)
+# and scaled to 4 nodes for the w8a8 checkpoint: prefill tp=8 x pp=4 (32 dies,
+# 2 nodes, no prefill CP) and decode tp=32 x attn-dp=8 (32 dies, 2 nodes).
 GLM_5_3_PD_SEP_COMMON_ENVS = {
-    "TRANSFORMERS_VERBOSITY": "error",
     "SGLANG_SET_CPU_AFFINITY": "1",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "STREAMS_PER_DEVICE": "32",
-    "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
-    "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
-    # P has CP but D has none: KV transfer must involve all CP ranks.
+    "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "600",
+    # Set globally by run_glm_pcp.sh; a no-op for the baseline prefill (no CP).
     "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
     # Mooncake + TENT + MemFabric.
     "MC_USE_TENT": "1",
@@ -51,14 +49,14 @@ GLM_5_3_PD_SEP_COMMON_ENVS = {
 
 GLM_5_3_PD_SEP_PREFILL_ENVS = {
     **GLM_5_3_PD_SEP_COMMON_ENVS,
+    "TASK_QUEUE_ENABLE": "2",
     "ENABLE_PROFILING": "0",
+    "HCCL_BUFFSIZE": "1000",
+    "DEEPEP_HCCL_BUFFSIZE": "2048",
     "MALLOC_CHECK_": "3",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
-    "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
-    "DEEPEP_HCCL_BUFFSIZE": "2048",
-    "TASK_QUEUE_ENABLE": "2",
-    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
+    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512",
     # The PP cut must land on full layers (18, 20, 24 and 16 are full layers):
     # prepare only runs inside the indexer, so a cut on shared layers leaves
     # the CP metadata unprepared and triggers SFA invalid GM.
@@ -74,8 +72,9 @@ GLM_5_3_PD_SEP_DECODE_ENVS = {
     "SGLANG_SPEC_ENABLE_OVERLAP_REFLOW": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_ENABLE_SPEC_V2": "1",
-    "HCCL_BUFFSIZE": "320",
-    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "48",
+    "HCCL_BUFFSIZE": "1000",
+    "DEEPEP_HCCL_BUFFSIZE": "2048",
+    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
     "TASK_QUEUE_ENABLE": "0",
     "SGLANG_NPU_USE_MULTI_STREAM": "1",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
@@ -110,9 +109,7 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--served-model-name",
     "glm-5",
     "--mem-fraction-static",
-    0.88,
-    "--max-running-requests",
-    64,
+    0.8,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
@@ -122,10 +119,6 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--max-prefill-tokens",
     65536,
     "--disable-shared-experts-fusion",
-    "--disable-decode-cuda-graph",
-    "--disable-prefill-cuda-graph",
-    "--dtype",
-    "bfloat16",
     "--speculative-algorithm",
     "NEXTN",
     "--speculative-num-steps",
@@ -134,8 +127,6 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     1,
     "--speculative-num-draft-tokens",
     2,
-    "--speculative-draft-model-quantization",
-    "unquant",
 ]
 
 GLM_5_3_PD_SEP_DECODE_ARGS = [
@@ -155,9 +146,7 @@ GLM_5_3_PD_SEP_DECODE_ARGS = [
     "--tp-size",
     32,
     "--attn-dp-size",
-    32,
-    "--ep-size",
-    32,
+    8,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
@@ -172,17 +161,15 @@ GLM_5_3_PD_SEP_DECODE_ARGS = [
     "--served-model-name",
     "glm-5",
     "--mem-fraction-static",
-    0.88,
+    0.8,
     "--max-running-requests",
-    384,
+    64,
     "--load-balance-method",
     "round_robin",
     "--watchdog-timeout",
     9000,
-    "--context-length",
-    180000,
     "--tokenizer-worker-num",
-    16,
+    8,
     "--dtype",
     "bfloat16",
     "--speculative-algorithm",
@@ -193,8 +180,6 @@ GLM_5_3_PD_SEP_DECODE_ARGS = [
     1,
     "--speculative-num-draft-tokens",
     4,
-    "--speculative-draft-model-quantization",
-    "unquant",
 ]
 
 GLM_5_3_PD_SEP_MODEL_CONFIG = {

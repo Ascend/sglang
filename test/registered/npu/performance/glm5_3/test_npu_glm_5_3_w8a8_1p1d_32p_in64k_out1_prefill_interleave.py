@@ -100,7 +100,6 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     8,
     "--pp-size",
     4,
-    "--disable-radix-cache",
     "--load-balance-method",
     "round_robin",
     "--reasoning-parser",
