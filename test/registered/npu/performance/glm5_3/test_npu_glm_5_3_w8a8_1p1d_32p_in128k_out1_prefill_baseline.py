@@ -103,7 +103,7 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--served-model-name",
     "glm-5",
     "--mem-fraction-static",
-    0.88,
+    0.87,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
