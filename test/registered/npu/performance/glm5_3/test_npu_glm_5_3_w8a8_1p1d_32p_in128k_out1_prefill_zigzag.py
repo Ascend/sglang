@@ -161,7 +161,7 @@ GLM_5_3_PD_SEP_DECODE_ARGS = [
     "--served-model-name",
     "glm-5",
     "--mem-fraction-static",
-    0.88,
+    0.8,
     "--max-running-requests",
     64,
     "--load-balance-method",
