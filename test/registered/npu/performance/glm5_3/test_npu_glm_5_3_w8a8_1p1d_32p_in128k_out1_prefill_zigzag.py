@@ -30,15 +30,15 @@ NPU_TEST_RESOURCE_INFO = {
 MOONCAKE_INSTALLED = importlib.util.find_spec("mooncake") is not None
 DISAGGREGATION_TRANSFER_BACKEND = "mooncake" if MOONCAKE_INSTALLED else "ascend"
 
-# GLM-5.3 PD-separation 1P1D deployment ported from run_glm_pcp.sh (baseline)
-# and scaled to 4 nodes for the w8a8 checkpoint: prefill tp=8 x pp=4 (32 dies,
-# 2 nodes, no prefill CP) and decode tp=32 x attn-dp=8 (32 dies, 2 nodes).
+# GLM-5.3 PD-separation 1P1D deployment ported from run_glm_pcp.sh (pcp zigzag)
+# and scaled to 4 nodes for the w8a8 checkpoint: prefill tp=32 x attn-cp=8
+# (32 dies, 2 nodes, no PP) and decode tp=32 x attn-dp=8 (32 dies, 2 nodes).
 GLM_5_3_PD_SEP_COMMON_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "STREAMS_PER_DEVICE": "32",
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "600",
-    # Set globally by run_glm_pcp.sh; a no-op for the baseline prefill (no CP).
+    # P has CP but D has none: KV transfer must involve all CP ranks.
     "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
     # Mooncake + TENT + MemFabric.
     "MC_USE_TENT": "1",
@@ -57,10 +57,6 @@ GLM_5_3_PD_SEP_PREFILL_ENVS = {
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512",
-    # The PP cut must land on full layers (18, 20, 24 and 16 are full layers):
-    # prepare only runs inside the indexer, so a cut on shared layers leaves
-    # the CP metadata unprepared and triggers SFA invalid GM.
-    "SGLANG_PP_LAYER_PARTITION": "18,20,24,16",
     "SGLANG_ENABLE_SPEC_V2": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "0",
@@ -96,10 +92,9 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--disaggregation-transfer-backend",
     DISAGGREGATION_TRANSFER_BACKEND,
     "--tp-size",
-    8,
-    "--pp-size",
-    4,
+    32,
     "--disable-radix-cache",
+    "--skip-server-warmup",
     "--load-balance-method",
     "round_robin",
     "--reasoning-parser",
@@ -109,15 +104,20 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--served-model-name",
     "glm-5",
     "--mem-fraction-static",
-    0.8,
+    0.87,
+    "--enable-prefill-cp",
+    "--cp-strategy",
+    "zigzag",
+    "--attn-cp-size",
+    8,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
     "normal",
     "--chunked-prefill-size",
-    8192,
+    16384,
     "--max-prefill-tokens",
-    65536,
+    131072,
     "--disable-shared-experts-fusion",
     "--speculative-algorithm",
     "NEXTN",
@@ -161,7 +161,7 @@ GLM_5_3_PD_SEP_DECODE_ARGS = [
     "--served-model-name",
     "glm-5",
     "--mem-fraction-static",
-    0.8,
+    0.88,
     "--max-running-requests",
     64,
     "--load-balance-method",
@@ -197,19 +197,19 @@ GLM_5_3_PD_SEP_MODEL_CONFIG = {
 }
 
 
-class TestNPUGLM5_3_W8A8_1P1D_32P_In64k_Out1_Prefill(
+class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1_Prefill(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d 32p in64k out1.
+    """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d 32p in128k out1.
 
-    Workload ported from run_per.sh: random dataset, 65536 input tokens,
+    Workload ported from run_per.sh: random dataset, 131072 input tokens,
     1 output token, max_concurrency=1, num_prompts=1, seed=1.
     """
 
     model_config = GLM_5_3_PD_SEP_MODEL_CONFIG
     benchmark_tool = BENCHMARK_TOOL_DEFAULT
     dataset_name = "random"
-    input_len = 65536
+    input_len = 131072
     output_len = 1
     max_concurrency = 2
     num_prompts = 2
@@ -234,8 +234,8 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In64k_Out1_Prefill(
         }
         super().setUpClass()
 
-    def test_npu_glm_5_3_w8a8_1p1d_32p_in64k_out1_prefill(self):
-        """Run NPU performance test for GLM-5.3-w8a8 PD separation 1p1d 32p in64k out1"""
+    def test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1_prefill(self):
+        """Run NPU performance test for GLM-5.3-w8a8 PD separation 1p1d 32p in128k out1"""
         self.run_throughput()
 
 
