@@ -104,7 +104,7 @@ GLM_5_3_PD_SEP_PREFILL_ARGS = [
     "--served-model-name",
     "glm-5",
     "--mem-fraction-static",
-    0.87,
+    0.8,
     "--enable-prefill-cp",
     "--cp-strategy",
     "interleave",
