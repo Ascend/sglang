@@ -28,10 +28,11 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_npu_ci(est_time=500, suite="base-b-test-3-npu-a3")
-KIMI_VL_A3B_INSTRUCT_WEIGHTS_PATH = "/mnt/share/weights/Kimi-VL-A3B-Instruct/"
-IMAGES_023_PATH = "/mnt/share/w30061501/datasets/023.jpg"
-IMAGES_LOGO_PATH = "/mnt/share/w30061501/datasets/logo.png"
+register_npu_ci(
+    est_time=400,
+    suite="full-4-npu-a3",
+    nightly=True,
+)
 
 def _data_url_from_image(image_path: str, mime: str = "image/png") -> str:
     """Build an inline data URL for a local image so the OpenAI client can send it."""
