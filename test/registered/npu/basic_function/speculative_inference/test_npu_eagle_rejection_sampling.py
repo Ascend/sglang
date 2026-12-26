@@ -52,6 +52,7 @@ class TestNpuNextnRejectionSampling(GSM8KAscendMixin, CustomTestCase):
     env = {
         **os.environ,
         "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
+        "ASCEND_USE_FIA": "1",
     }
 
     accuracy = 0.81

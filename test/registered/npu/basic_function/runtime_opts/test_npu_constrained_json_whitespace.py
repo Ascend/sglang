@@ -73,6 +73,7 @@ class TestNpuConstrainedJsonWhitespace(CustomTestCase):
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=other_args,
+            env={"ASCEND_USE_FIA": "1"},
         )
         cls.client = openai.Client(api_key="EMPTY", base_url=f"{cls.base_url}/v1")
 

@@ -74,7 +74,10 @@ class TestNPUHiCacheStoragePrefetchRetry(CustomTestCase):
             "--hicache-storage-prefetch-retry-poll-interval",
             "1",
         ]
-        env = {"SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR": cls.temp_dir}
+        env = {
+            "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR": cls.temp_dir,
+            "ASCEND_USE_FIA": "1",
+        }
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,

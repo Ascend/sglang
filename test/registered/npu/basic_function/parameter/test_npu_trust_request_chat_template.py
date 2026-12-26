@@ -41,6 +41,7 @@ class TestNpuTrustRequestChatTemplate(CustomTestCase):
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=other_args,
+            env={"ASCEND_USE_FIA": "1"},
         )
         self.addCleanup(process.wait, timeout=10)
         self.addCleanup(kill_process_tree, process.pid)

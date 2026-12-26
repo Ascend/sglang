@@ -49,6 +49,7 @@ class TestNpuOtlpServiceName(CustomTestCase):
                 "OTEL_SERVICE_NAME": "sglang-env-test",
                 "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "grpc",
                 "SGLANG_TRACE_LEVEL": "3",
+                "ASCEND_USE_FIA": "1",
             },
         )
         self.addCleanup(process.wait, timeout=10)
