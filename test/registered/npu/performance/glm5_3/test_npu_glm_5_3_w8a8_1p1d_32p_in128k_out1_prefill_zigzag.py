@@ -1,0 +1,243 @@
+import importlib.util
+import unittest
+
+from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
+from sglang.test.ascend.e2e.test_npu_performance_utils import (
+    BENCHMARK_TOOL_DEFAULT,
+    GLM_5_3_W8A8_MODEL_PATH,
+    TestNpuPerfMultiNodePdSepTestCaseBase,
+)
+from sglang.test.ascend.test_ascend_utils import (
+    append_ld_library_path,
+    write_memfabric_tent_conf,
+)
+from sglang.test.ci.ci_register import register_npu_ci
+
+register_npu_ci(
+    est_time=3600,
+    suite="",
+    nightly=True,
+    disabled="performance testcase",
+)
+
+NPU_TEST_RESOURCE_INFO = {
+    "prefill_decode_deployment": "separation",
+    "prefill_size": 2,
+    "decode_size": 2,
+    "router_size": 1,
+}
+
+MOONCAKE_INSTALLED = importlib.util.find_spec("mooncake") is not None
+DISAGGREGATION_TRANSFER_BACKEND = "mooncake" if MOONCAKE_INSTALLED else "ascend"
+
+# GLM-5.3 PD-separation 1P1D deployment ported from run_glm_pcp.sh (pcp zigzag)
+# and scaled to 4 nodes for the w8a8 checkpoint: prefill tp=32 x attn-cp=8
+# (32 dies, 2 nodes, no PP) and decode tp=32 x attn-dp=8 (32 dies, 2 nodes).
+GLM_5_3_PD_SEP_COMMON_ENVS = {
+    "SGLANG_SET_CPU_AFFINITY": "1",
+    "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    "STREAMS_PER_DEVICE": "32",
+    "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "600",
+    # P has CP but D has none: KV transfer must involve all CP ranks.
+    "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
+    # Mooncake + TENT + MemFabric.
+    "MC_USE_TENT": "1",
+    "MF_PROTOCOL": "device_sdma",
+    "MF_TRANSFER_TIMEOUT": "10000",
+    "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
+}
+
+GLM_5_3_PD_SEP_PREFILL_ENVS = {
+    **GLM_5_3_PD_SEP_COMMON_ENVS,
+    "TASK_QUEUE_ENABLE": "2",
+    "ENABLE_PROFILING": "0",
+    "HCCL_BUFFSIZE": "1000",
+    "DEEPEP_HCCL_BUFFSIZE": "2048",
+    "MALLOC_CHECK_": "3",
+    "HCCL_SOCKET_IFNAME": NIC_NAME,
+    "GLOO_SOCKET_IFNAME": NIC_NAME,
+    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512",
+    "SGLANG_ENABLE_SPEC_V2": "1",
+    "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
+    "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "0",
+    "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": "1",
+}
+
+GLM_5_3_PD_SEP_DECODE_ENVS = {
+    **GLM_5_3_PD_SEP_COMMON_ENVS,
+    "SGLANG_SPEC_ENABLE_OVERLAP_REFLOW": "1",
+    "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
+    "SGLANG_ENABLE_SPEC_V2": "1",
+    "HCCL_BUFFSIZE": "1000",
+    "DEEPEP_HCCL_BUFFSIZE": "2048",
+    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
+    "TASK_QUEUE_ENABLE": "0",
+    "SGLANG_NPU_USE_MULTI_STREAM": "1",
+    "HCCL_SOCKET_IFNAME": NIC_NAME,
+    "GLOO_SOCKET_IFNAME": NIC_NAME,
+}
+
+GLM_5_3_PD_SEP_PREFILL_ARGS = [
+    "--trust-remote-code",
+    "--attention-backend",
+    "ascend",
+    "--device",
+    "npu",
+    "--quantization",
+    "modelslim",
+    "--disaggregation-mode",
+    "prefill",
+    "--nnodes",
+    2,
+    "--disaggregation-transfer-backend",
+    DISAGGREGATION_TRANSFER_BACKEND,
+    "--tp-size",
+    32,
+    "--disable-radix-cache",
+    "--skip-server-warmup",
+    "--load-balance-method",
+    "round_robin",
+    "--reasoning-parser",
+    "glm45",
+    "--tool-call-parser",
+    "glm47",
+    "--served-model-name",
+    "glm-5",
+    "--mem-fraction-static",
+    0.86,
+    "--enable-prefill-cp",
+    "--cp-strategy",
+    "zigzag",
+    "--attn-cp-size",
+    8,
+    "--moe-a2a-backend",
+    "deepep",
+    "--deepep-mode",
+    "normal",
+    "--chunked-prefill-size",
+    16384,
+    "--max-prefill-tokens",
+    131072,
+    "--disable-shared-experts-fusion",
+    "--speculative-algorithm",
+    "NEXTN",
+    "--speculative-num-steps",
+    1,
+    "--speculative-eagle-topk",
+    1,
+    "--speculative-num-draft-tokens",
+    2,
+]
+
+GLM_5_3_PD_SEP_DECODE_ARGS = [
+    "--trust-remote-code",
+    "--attention-backend",
+    "ascend",
+    "--device",
+    "npu",
+    "--quantization",
+    "modelslim",
+    "--disaggregation-mode",
+    "decode",
+    "--nnodes",
+    2,
+    "--disaggregation-transfer-backend",
+    DISAGGREGATION_TRANSFER_BACKEND,
+    "--tp-size",
+    32,
+    "--attn-dp-size",
+    8,
+    "--moe-a2a-backend",
+    "deepep",
+    "--deepep-mode",
+    "low_latency",
+    "--cuda-graph-max-bs-decode",
+    12,
+    "--disable-shared-experts-fusion",
+    "--reasoning-parser",
+    "glm45",
+    "--tool-call-parser",
+    "glm47",
+    "--served-model-name",
+    "glm-5",
+    "--mem-fraction-static",
+    0.78,
+    "--max-running-requests",
+    64,
+    "--load-balance-method",
+    "round_robin",
+    "--watchdog-timeout",
+    9000,
+    "--tokenizer-worker-num",
+    8,
+    "--dtype",
+    "bfloat16",
+    "--speculative-algorithm",
+    "NEXTN",
+    "--speculative-num-steps",
+    3,
+    "--speculative-eagle-topk",
+    1,
+    "--speculative-num-draft-tokens",
+    4,
+]
+
+GLM_5_3_PD_SEP_MODEL_CONFIG = {
+    "model_path": GLM_5_3_W8A8_MODEL_PATH,
+    "prefill_args": GLM_5_3_PD_SEP_PREFILL_ARGS,
+    "decode_args": GLM_5_3_PD_SEP_DECODE_ARGS,
+    "prefill_envs": GLM_5_3_PD_SEP_PREFILL_ENVS,
+    "decode_envs": GLM_5_3_PD_SEP_DECODE_ENVS,
+    "router_args": [
+        "--request-timeout-secs",
+        7200,
+        "--disable-circuit-breaker",
+    ],
+    "router_envs": {},
+}
+
+
+class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1_Prefill(
+    TestNpuPerfMultiNodePdSepTestCaseBase
+):
+    """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d 32p in128k out1.
+
+    Workload ported from run_per.sh: random dataset, 131072 input tokens,
+    1 output token, max_concurrency=1, num_prompts=1, seed=1.
+    """
+
+    model_config = GLM_5_3_PD_SEP_MODEL_CONFIG
+    benchmark_tool = BENCHMARK_TOOL_DEFAULT
+    dataset_name = "random"
+    input_len = 131072
+    output_len = 1
+    max_concurrency = 2
+    num_prompts = 2
+    random_range_ratio = 1
+    seed = 1
+    expected_successful_requests = 2
+
+    @classmethod
+    def setUpClass(cls):
+        mooncake_envs = {
+            "MC_TENT_CONF": write_memfabric_tent_conf(),
+            "LD_LIBRARY_PATH": append_ld_library_path(
+                ("memfabric_hybrid", "lib"), ("mooncake", None)
+            ),
+        }
+        cls.model_config = {
+            **GLM_5_3_PD_SEP_MODEL_CONFIG,
+            "prefill_args": list(GLM_5_3_PD_SEP_PREFILL_ARGS),
+            "decode_args": list(GLM_5_3_PD_SEP_DECODE_ARGS),
+            "prefill_envs": {**GLM_5_3_PD_SEP_PREFILL_ENVS, **mooncake_envs},
+            "decode_envs": {**GLM_5_3_PD_SEP_DECODE_ENVS, **mooncake_envs},
+        }
+        super().setUpClass()
+
+    def test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1_prefill(self):
+        """Run NPU performance test for GLM-5.3-w8a8 PD separation 1p1d 32p in128k out1"""
+        self.run_throughput()
+
+
+if __name__ == "__main__":
+    unittest.main()
