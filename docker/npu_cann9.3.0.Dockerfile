@@ -168,6 +168,7 @@ RUN ${PIP_INSTALL} \
     pytest \
     msgpack \
     cannbot-dsl==0.8.5 \
+    apache-tvm-ffi==0.1.12 \
     tilelang==0.1.15
 
 ### Install PyTorch and PTA
