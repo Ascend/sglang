@@ -203,7 +203,7 @@ RUN if [ "${TARGETARCH}" = "arm64" ]; then \
         ${PIP_INSTALL} \
             https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/deep_select-1.1.0%2Be90f113.20261222.63804-cp312-cp312-linux_aarch64.whl \
             https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/flash_mla-1.0.0%2Bd19c68a-cp310-abi3-linux_aarch64.whl \
-            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/sgl_deepgemm_ascend-0.1.6%2Bsgl.c9e670fb7ff9.torch2.13.0.full-cp312-cp312-linux_aarch64.whl \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/sgl_deepgemm_ascend-0.1.6%2Bsgl.e6f54c1d3b4e.torch2.13.0.cann92.nosyrk-cp312-cp312-linux_aarch64.whl \
             https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/tile_kernels-2.2.0-py3-none-any.whl; \
     fi
 
