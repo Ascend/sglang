@@ -19,7 +19,12 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 register_npu_ci(est_time=300, suite="nightly-test-4-npu-a3", nightly=True)
 register_npu_ci(est_time=300, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
-FIRST_PROMPT = "The capital of France is"
+# The Ascend server defaults to page_size=128, and the radix tree page-aligns
+# both the match key and the insert key, so a prefix shorter than one page can
+# never be inserted into or matched from the decode radix cache. Keep the
+# prompt well above one page.
+_SENTENCE = "The capital of France is Paris, and the capital of Germany is Berlin. "
+FIRST_PROMPT = _SENTENCE * 30
 
 
 class TestNpuPdDecodeRadixCachePromptOnly(NpuPDServerMixin, PDDisaggregationServerBase):
