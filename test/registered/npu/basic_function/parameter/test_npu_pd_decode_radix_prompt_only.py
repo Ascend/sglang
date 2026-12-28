@@ -16,8 +16,7 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
 
-register_npu_ci(est_time=300, suite="nightly-test-4-npu-a3", nightly=True)
-register_npu_ci(est_time=300, suite="nightly-acc-test-4-npu-a5", nightly=True)
+register_npu_ci(est_time=300, suite="full-test-4-npu-a3", nightly=True)
 
 # The Ascend server defaults to page_size=128, and the radix tree page-aligns
 # both the match key and the insert key, so a prefix shorter than one page can
