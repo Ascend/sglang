@@ -55,6 +55,7 @@ NPU_VLM_ARGS = (
     "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
 ).split()
 
+
 def _resolve_model(model_path, repo_id, required_files):
     """Return a usable model directory, downloading the checkpoint when needed.
 
