@@ -1,3 +1,4 @@
+import os
 import unittest
 
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
@@ -264,7 +265,16 @@ class TestNPUKimiK3_1ProW4A8_1P1D_32P_In128k_Out1_Prefill(
 
     def test_npu_kimi_k3_1_pro_w4a8_1p1d_32p_in128k_out1_prefill(self):
         """Run NPU performance test for Kimi-K3.1-Pro-w4a8 PD separation 1p1d 32p"""
-        self.run_throughput()
+        # server_traffic flushes the cache after warmup when SGLANG_IS_IN_CI is
+        # set, and /flush_cache hangs on this PP=4 decode setup. The test already
+        # disables the radix cache, so skip the CI-triggered flush for the
+        # benchmark subprocess.
+        old_ci = os.environ.pop("SGLANG_IS_IN_CI", None)
+        try:
+            self.run_throughput()
+        finally:
+            if old_ci is not None:
+                os.environ["SGLANG_IS_IN_CI"] = old_ci
 
 
 if __name__ == "__main__":
