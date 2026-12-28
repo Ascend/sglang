@@ -48,9 +48,9 @@ MODEL_CANDIDATES = [
 ]
 MODEL_DOWNLOAD_CANDIDATES = [
     os.environ.get("QWEN3_8_FLASH_NEXT_DOWNLOAD_DIR"),
+    "/root/.cache/.cache/models/Qwen3.8-Flash-Next",
     MODEL_CACHE_PATH,
     "/tmp/models/Qwen3.8-Flash-Next",
-    "/root/.cache/.cache/models/Qwen3.8-Flash-Next",
     "/dev/shm/models/Qwen3.8-Flash-Next",
 ]
 MODEL_MIN_FREE_BYTES = 360 * 1024**3
@@ -256,6 +256,9 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
             "OMP_NUM_THREADS": "2",
             "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
             "SGLANG_LOG_DECODE_GRAPH_KEY": "1",
+            # Avoid the background MADV_DONTNEED trimmer racing with NPU graph
+            # capture on A5.
+            "SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB": "0",
         }
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = popen_launch_server(

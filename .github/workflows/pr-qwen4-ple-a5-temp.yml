@@ -4,9 +4,16 @@ name: PR Qwen4 PLE A5 (TEMP)
 # offload e2e job on testcases-261230. Removed before merge.
 
 on:
-  # TEMP: pull_request trigger removed so pushes while the A5 run is in flight
-  # do not cancel it; re-enable temporarily if a rerun is needed.
-  workflow_dispatch:
+  pull_request:
+    branches:
+      - testcases-261230
+    paths:
+      - ".github/workflows/pr-qwen4-ple-a5-temp.yml"
+      - "test/registered/npu/basic_function/offloading/test_npu_ple_offload_e2e_a5.py"
+
+concurrency:
+  group: pr-qwen4-ple-a5-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   pr-qwen4-ple-a5:

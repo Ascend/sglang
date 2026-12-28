@@ -4,17 +4,9 @@ name: PR Qwen4 PLE A3 (TEMP)
 # offload e2e job on testcases-261230. Removed before merge.
 
 on:
-  pull_request:
-    branches:
-      - testcases-261230
-    paths:
-      - ".github/workflows/pr-qwen4-ple-a3-temp.yml"
-      - ".github/workflows/_npu-pr-test-stage.yml"
-      - "test/registered/npu/basic_function/offloading/test_npu_ple_offload_e2e_a3.py"
-
-concurrency:
-  group: pr-qwen4-ple-a3-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # TEMP: A3 validation already passed; keep dispatch-only so later pushes do
+  # not re-run A3.
+  workflow_dispatch:
 
 jobs:
   pr-qwen4-ple-a3:

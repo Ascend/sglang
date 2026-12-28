@@ -48,9 +48,9 @@ MODEL_CANDIDATES = [
 ]
 MODEL_DOWNLOAD_CANDIDATES = [
     os.environ.get("QWEN3_8_FLASH_NEXT_DOWNLOAD_DIR"),
+    "/root/.cache/.cache/models/Qwen3.8-Flash-Next",
     MODEL_CACHE_PATH,
     "/tmp/models/Qwen3.8-Flash-Next",
-    "/root/.cache/.cache/models/Qwen3.8-Flash-Next",
     "/dev/shm/models/Qwen3.8-Flash-Next",
 ]
 MODEL_MIN_FREE_BYTES = 360 * 1024**3
