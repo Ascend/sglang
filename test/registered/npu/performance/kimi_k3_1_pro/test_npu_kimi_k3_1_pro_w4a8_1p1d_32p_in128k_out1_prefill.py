@@ -217,8 +217,6 @@ KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG = {
     "prefill_envs": KIMI_K3_1_PRO_PD_SEP_PREFILL_ENVS,
     "decode_envs": KIMI_K3_1_PRO_PD_SEP_DECODE_ENVS,
     "router_args": [
-        "--policy",
-        "round_robin",
         "--retry-max-attempts",
         1,
         "--request-timeout-secs",
