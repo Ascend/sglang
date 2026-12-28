@@ -4,7 +4,7 @@
       "schema_version": 1,
       "image": "quay.io/ascend/sglang:cann9.2.0-950-20261228",
       "dockerfile": "docker/npu_cann9.2.0.Dockerfile",
-      "generated_at": "2026-12-28T09:28:31.798164+00:00",
+      "generated_at": "2026-12-28T10:09:46.235404+00:00",
       "build_args": {
         "CANN_VERSION": "9.2.0",
         "DEVICE_TYPE": "950",
@@ -17,7 +17,7 @@
         "TORCH_NPU_VERSION": "2.13.0",
         "MINDIESD_VERSION": "3.3.4",
         "TORCH_NPU_INDEX_URL": "https://ascend.devcloud.huaweicloud.com/pypi/simple/",
-        "SGLANG_KERNEL_NPU_TAG": "2026.12.0.post9",
+        "SGLANG_KERNEL_NPU_TAG": "2026.12.0.post11",
         "PIP_INDEX_URL": "https://pypi.org/simple/",
         "PIP_INSTALL": "python3 -m pip install --no-cache-dir"
       },
@@ -38,9 +38,9 @@
         "dir": "/sgl-workspace/sglang",
         "remote": "https://github.com/sgl-project/sglang",
         "branch": "main",
-        "commit": "2b9bb09cff94382bc54706a8a9db4c4589f80730",
-        "describe": "router-v0.1.0-3548-g2b9bb09cff",
-        "commit_date": "2026-12-28T17:00:27+08:00"
+        "commit": "8998452f67ffba3496d4330f5c2ab532122fd005",
+        "describe": "router-v0.1.0-3550-g8998452f67",
+        "commit_date": "2026-12-28T01:33:12-08:00"
       },
       "os": {
         "distro": "Ubuntu 22.04.5 LTS",
