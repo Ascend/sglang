@@ -90,6 +90,10 @@ on:
         description: 'TEMP (PR validation only): pass PLE_E2E_DISABLE_DECODE_GRAPH to the PLE e2e test.'
         type: string
         default: 'false'
+      ple_e2e_disable_ple:
+        description: 'TEMP (PR validation only): pass PLE_E2E_DISABLE_PLE to the PLE e2e test.'
+        type: string
+        default: 'false'
 
 env:
   SKIP_PR_TEST_HEALTH_CHECK: ${{ inputs.skip_pr_test_health_check }}
@@ -337,6 +341,7 @@ jobs:
           TEST_LOG_DIR: /tmp/test-logs
           ONLY_TESTS: ${{ inputs.only_tests }}
           PLE_E2E_DISABLE_DECODE_GRAPH: ${{ inputs.ple_e2e_disable_decode_graph }}
+          PLE_E2E_DISABLE_PLE: ${{ inputs.ple_e2e_disable_ple }}
         shell: bash
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.
@@ -435,6 +440,7 @@ jobs:
           TEST_LOG_DIR: /tmp/test-logs
           ONLY_TESTS: ${{ inputs.only_tests }}
           PLE_E2E_DISABLE_DECODE_GRAPH: ${{ inputs.ple_e2e_disable_decode_graph }}
+          PLE_E2E_DISABLE_PLE: ${{ inputs.ple_e2e_disable_ple }}
         shell: bash
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.
