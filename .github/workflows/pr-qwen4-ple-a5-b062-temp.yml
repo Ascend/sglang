@@ -5,16 +5,9 @@ name: PR Qwen4 PLE A5 B062 (TEMP)
 # capture failure. Removed before merge.
 
 on:
-  pull_request:
-    branches:
-      - testcases-261230
-    paths:
-      - ".github/workflows/pr-qwen4-ple-a5-b062-temp.yml"
-      - "test/registered/npu/basic_function/offloading/test_npu_ple_offload_e2e_a5.py"
-
-concurrency:
-  group: pr-qwen4-ple-a5-b062-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # TEMP: dispatch-only so it does not run concurrently with the B091 A5 job
+  # and contend on the shared NFS model cache.
+  workflow_dispatch:
 
 jobs:
   pr-qwen4-ple-a5-b062:
