@@ -213,7 +213,8 @@ KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG = {
     "router_args": [
         "--policy",
         "round_robin",
-        "--disable-retries",
+        "--retry-max-attempts",
+        1,
         "--request-timeout-secs",
         7200,
         "--disable-circuit-breaker",
