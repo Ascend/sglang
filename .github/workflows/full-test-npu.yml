@@ -1,13 +1,15 @@
 name: Full Test (NPU)
 
 on:
-  pull_request:
-    branches:
-      - testcases-261230
-    paths:
-      - ".github/workflows/full-test-npu.yml"
-      - ".github/workflows/_npu-pr-test-stage.yml"
-      - "test/registered/npu/**"
+  # TEMP (PR validation only): temporarily disabled while the A3 run is in
+  # progress; A5 is triggered by pr-qwen4-ple-a5-temp.yml.
+  # pull_request:
+  #   branches:
+  #     - testcases-261230
+  #   paths:
+  #     - ".github/workflows/full-test-npu.yml"
+  #     - ".github/workflows/_npu-pr-test-stage.yml"
+  #     - "test/registered/npu/**"
   workflow_dispatch:
     inputs:
       ref:
