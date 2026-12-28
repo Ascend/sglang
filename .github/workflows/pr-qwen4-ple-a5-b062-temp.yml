@@ -1,0 +1,36 @@
+name: PR Qwen4 PLE A5 B062 (TEMP)
+
+# TEMP (PR validation only): A5 Qwen3.8-Flash-Next PLE offload e2e on the
+# developer-validated cann9.2.0-950-B062 image, to isolate the B091 graph
+# capture failure. Removed before merge.
+
+on:
+  pull_request:
+    branches:
+      - testcases-261230
+    paths:
+      - ".github/workflows/pr-qwen4-ple-a5-b062-temp.yml"
+      - "test/registered/npu/basic_function/offloading/test_npu_ple_offload_e2e_a5.py"
+
+concurrency:
+  group: pr-qwen4-ple-a5-b062-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-qwen4-ple-a5-b062:
+    name: pr-qwen4-ple-a5-b062
+    uses: ./.github/workflows/_npu-pr-test-stage.yml
+    with:
+      self_name: nightly-acc-test-4-npu-a5
+      runner_config: linux-amd64-a5-8
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B062
+      npu_device_type: '950'
+      run_timeout_minutes: '480'
+      timeout_per_file: '21600'
+      use_image_sglang: false
+      is_nightly_pipeline_job: true
+      skip_pr_test_health_check: 'true'
+      ple_e2e_disable_decode_graph: '0'
+      only_tests: |
+        test/registered/npu/basic_function/offloading/test_npu_ple_offload_e2e_a5.py
+    secrets: inherit

@@ -214,6 +214,16 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
         cls.err_log = open(
             os.path.join(cls.log_dir, "stderr.log"), "w+", encoding="utf-8"
         )
+        if os.environ.get("PLE_E2E_DISABLE_DECODE_GRAPH") == "1":
+            graph_args = ["--cuda-graph-backend-decode", "disabled"]
+        else:
+            graph_args = [
+                "--cuda-graph-max-bs-decode",
+                "4",
+                "--cuda-graph-bs-decode",
+                "2",
+                "4",
+            ]
         other_args = [
             "--trust-remote-code",
             "--attention-backend",
@@ -224,11 +234,7 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
             "bfloat16",
             "--mem-fraction-static",
             "0.85",
-            "--cuda-graph-max-bs-decode",
-            "4",
-            "--cuda-graph-bs-decode",
-            "2",
-            "4",
+            *graph_args,
             "--decode-log-interval",
             "1",
             "--disable-radix-cache",
@@ -256,9 +262,6 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
             "OMP_NUM_THREADS": "2",
             "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
             "SGLANG_LOG_DECODE_GRAPH_KEY": "1",
-            # Avoid the background MADV_DONTNEED trimmer racing with NPU graph
-            # capture on A5.
-            "SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB": "0",
         }
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = popen_launch_server(

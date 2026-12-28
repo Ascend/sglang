@@ -86,6 +86,10 @@ on:
         description: "The marker of this run's line in that reply comment."
         type: string
         default: ''
+      ple_e2e_disable_decode_graph:
+        description: 'TEMP (PR validation only): pass PLE_E2E_DISABLE_DECODE_GRAPH to the PLE e2e test.'
+        type: string
+        default: 'false'
 
 env:
   SKIP_PR_TEST_HEALTH_CHECK: ${{ inputs.skip_pr_test_health_check }}
@@ -332,6 +336,7 @@ jobs:
         env:
           TEST_LOG_DIR: /tmp/test-logs
           ONLY_TESTS: ${{ inputs.only_tests }}
+          PLE_E2E_DISABLE_DECODE_GRAPH: ${{ inputs.ple_e2e_disable_decode_graph }}
         shell: bash
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.
@@ -429,6 +434,7 @@ jobs:
         env:
           TEST_LOG_DIR: /tmp/test-logs
           ONLY_TESTS: ${{ inputs.only_tests }}
+          PLE_E2E_DISABLE_DECODE_GRAPH: ${{ inputs.ple_e2e_disable_decode_graph }}
         shell: bash
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.
