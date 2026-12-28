@@ -8,7 +8,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=5400, suite="full-perf-8-npu-a3", nightly=True)
+register_npu_ci(est_time=5400, suite="full-perf-8-npu-a3-var", nightly=True)
 
 QWEN3_5_122B_4P_ENVS = {
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -43,7 +43,7 @@ QWEN3_5_122B_4P_OTHER_ARGS = [
     "--mamba-ssm-dtype",
     "bfloat16",
     "--chunked-prefill-size",
-    32768,
+    16384,
     "--disable-radix-cache",
     "--trust-remote-code",
     "--mem-fraction-static",
