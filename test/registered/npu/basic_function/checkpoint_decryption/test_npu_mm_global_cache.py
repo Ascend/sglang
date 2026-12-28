@@ -229,7 +229,7 @@ class TestNpuMmGlobalCache(CustomTestCase):
                     f"http://127.0.0.1:{cls.mooncake_metadata_port}/metadata"
                 ),
                 "MOONCAKE_GLOBAL_SEGMENT_SIZE": "4294967296",
-                "ASCEND_MF_TRANSFER_PROTOCOL": "device_urma",
+                "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
             }
         )
         # AscendTransferEngine (PD KV transfer on prefill/decode) reads
