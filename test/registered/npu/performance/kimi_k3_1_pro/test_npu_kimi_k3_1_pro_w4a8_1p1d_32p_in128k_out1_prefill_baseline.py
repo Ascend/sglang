@@ -19,13 +19,6 @@ register_npu_ci(
     disabled="performance testcase",
 )
 
-NPU_TEST_RESOURCE_INFO = {
-    "prefill_decode_deployment": "separation",
-    "prefill_size": 2,
-    "decode_size": 2,
-    "router_size": 1,
-}
-
 # Kimi-K3.1-Pro-w4a8 four-node PD separation ported from the historical
 # launch_node.sh/start.sh scripts: prefill and decode each run one instance
 # across two nodes with tp=8 x ep=8 x pp=4 (93 layers split 24,23,23,23).
@@ -93,8 +86,6 @@ KIMI_K3_1_PRO_PD_SEP_PREFILL_ARGS = [
     8,
     "--pp-size",
     4,
-    "--base-gpu-id",
-    0,
     "--nnodes",
     2,
     "--disaggregation-mode",
@@ -158,8 +149,6 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     8,
     "--pp-size",
     4,
-    "--base-gpu-id",
-    0,
     "--nnodes",
     2,
     "--disaggregation-mode",
@@ -226,19 +215,15 @@ KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG = {
 class TestNPUKimiK3_1ProW4A8_1P1D_32P_In128k_Out1_Prefill(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU performance for Kimi-K3.1-Pro-w4a8 PD separation 1p1d 32p.
-
-    Workload ported from run_per.sh: random-ids dataset, 131072 input tokens,
-    1 output token, 32 prompts, exact lengths (random_range_ratio=0).
-    """
+    """Test NPU performance for Kimi-K3.1-Pro-w4a8 PD separation 1p1d 32p."""
 
     model_config = KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG
     benchmark_tool = BENCHMARK_TOOL_DEFAULT
-    dataset_name = "random-ids"
+    dataset_name = "random"
     input_len = 131072
     output_len = 1
     num_prompts = 32
-    random_range_ratio = 0
+    random_range_ratio = 1
     expected_successful_requests = 32
 
     @classmethod

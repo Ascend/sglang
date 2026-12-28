@@ -21,13 +21,6 @@ register_npu_ci(
     disabled="accuracy testcase",
 )
 
-NPU_TEST_RESOURCE_INFO = {
-    "prefill_decode_deployment": "separation",
-    "prefill_size": 2,
-    "decode_size": 2,
-    "router_size": 1,
-}
-
 # Kimi-K3.1-Pro-w4a8 four-node PD separation ported from the historical
 # launch_node.sh/start.sh scripts: prefill and decode each run one instance
 # across two nodes with tp=8 x ep=8 x pp=4 (93 layers split 24,23,23,23).
@@ -77,8 +70,6 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ENVS = {
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
 }
 
-# --model-path, --host, --port, --node-rank, --dist-init-addr and
-# --disaggregation-bootstrap-port are injected by the test harness.
 KIMI_K3_1_PRO_PD_SEP_PREFILL_ARGS = [
     "--trust-remote-code",
     "--tokenizer-path",
@@ -97,8 +88,6 @@ KIMI_K3_1_PRO_PD_SEP_PREFILL_ARGS = [
     8,
     "--pp-size",
     4,
-    "--base-gpu-id",
-    0,
     "--nnodes",
     2,
     "--disaggregation-mode",
@@ -168,8 +157,6 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     8,
     "--pp-size",
     4,
-    "--base-gpu-id",
-    0,
     "--nnodes",
     2,
     "--disaggregation-mode",
