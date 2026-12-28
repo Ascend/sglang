@@ -102,6 +102,9 @@ jobs:
     runs-on: ${{ inputs.runner_config }}
     container:
       image: ${{ inputs.image }}
+      # TEMP (PR validation only): PLE file-backed table / UVA mapping needs
+      # large shared memory and unlimited memlock, matching the developer recipe.
+      options: --shm-size=160g --ulimit memlock=-1:-1
     timeout-minutes: 300
     strategy:
       fail-fast: false
@@ -269,8 +272,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp ~/.cache/modelscope/hub/datasets/otavia/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json /tmp
-          cp ~/.cache/modelscope/hub/datasets/tmp/test.jsonl /tmp
+          cp ~/.cache/modelscope/hub/datasets/otavia/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json /tmp || true
+          cp ~/.cache/modelscope/hub/datasets/tmp/test.jsonl /tmp || true
 
           USE_IMAGE_SGLANG="${{ inputs.use_image_sglang }}"
 
@@ -319,6 +322,7 @@ jobs:
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.
           set -euo pipefail
+          ulimit -l unlimited || true
           mkdir -p "${TEST_LOG_DIR}"
 
           # Install missing python deps (skip if already importable).
@@ -341,6 +345,13 @@ jobs:
             ${PYTHON_FOR_SGLANG} -c "import ${pkg}" 2>/dev/null && { echo "${pkg}: available, skip"; continue; }
             install_pkg "${pkg}"
           done
+
+          # TEMP (PR validation only): B091 image predates pyproject_npu.toml
+          # dependencies meteorjson / opentelemetry-exporter-otlp.
+          ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null \
+            || install_pkg "meteorjson>=3.13.0,<4"
+          ${PYTHON_FOR_SGLANG} -c "import opentelemetry.exporter.otlp.proto.grpc.trace_exporter, opentelemetry.exporter.otlp.proto.http.trace_exporter" 2>/dev/null \
+            || install_pkg "opentelemetry-exporter-otlp"
 
           # Fallback for images that predate the pin in pyproject_npu.toml. Checking
           # the version, not the command, so a stale wheel is replaced rather than kept.
@@ -408,6 +419,7 @@ jobs:
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.
           set -euo pipefail
+          ulimit -l unlimited || true
           mkdir -p "${TEST_LOG_DIR}"
 
           # The key-path pass installs these when it runs; this step also runs
