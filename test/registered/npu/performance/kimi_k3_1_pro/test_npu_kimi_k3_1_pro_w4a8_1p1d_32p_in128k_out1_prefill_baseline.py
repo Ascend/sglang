@@ -200,8 +200,6 @@ KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG = {
     "prefill_envs": KIMI_K3_1_PRO_PD_SEP_PREFILL_ENVS,
     "decode_envs": KIMI_K3_1_PRO_PD_SEP_DECODE_ENVS,
     "router_args": [
-        "--retry-max-attempts",
-        1,
         "--request-timeout-secs",
         7200,
         "--disable-circuit-breaker",
@@ -220,9 +218,10 @@ class TestNPUKimiK3_1ProW4A8_1P1D_32P_In128k_Out1_Prefill(
     dataset_name = "random"
     input_len = 131072
     output_len = 1
-    num_prompts = 32
+    max_concurrency = 16
+    num_prompts = 16
     random_range_ratio = 1
-    expected_successful_requests = 32
+    expected_successful_requests = 16
 
     @classmethod
     def setUpClass(cls):

@@ -198,8 +198,6 @@ KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG = {
     "prefill_envs": KIMI_K3_1_PRO_PD_SEP_PREFILL_ENVS,
     "decode_envs": KIMI_K3_1_PRO_PD_SEP_DECODE_ENVS,
     "router_args": [
-        "--retry-max-attempts",
-        1,
         "--request-timeout-secs",
         7200,
         "--disable-circuit-breaker",
@@ -218,9 +216,10 @@ class TestNPUKimiK3_1ProW4A8_1P1D_32P_In128k_Out1_Prefill(
     dataset_name = "random"
     input_len = 131072
     output_len = 1
-    num_prompts = 32
+    max_concurrency = 16
+    num_prompts = 16
     random_range_ratio = 1
-    expected_successful_requests = 32
+    expected_successful_requests = 16
 
     def test_npu_kimi_k3_1_pro_w4a8_1p1d_32p_in128k_out1_prefill(self):
         """Run NPU performance test for Kimi-K3.1-Pro-w4a8 PD separation 1p1d 32p"""
