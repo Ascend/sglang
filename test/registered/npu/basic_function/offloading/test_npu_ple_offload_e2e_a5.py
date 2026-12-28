@@ -10,6 +10,7 @@ The launch recipe follows the developer-validated A5 configuration
 """
 
 import glob
+import json
 import os
 import resource
 import shutil
@@ -43,14 +44,16 @@ MODEL_CANDIDATES = [
     MODEL_CACHE_ESCAPED_PATH,
     "/mnt/paas/weights/Qwen3.8-Flash-Next",
     "/home/weights/Qwen3.8-Flash-Next",
+    "/root/.cache/.cache/models/Qwen3.8-Flash-Next",
 ]
 MODEL_DOWNLOAD_CANDIDATES = [
     os.environ.get("QWEN3_8_FLASH_NEXT_DOWNLOAD_DIR"),
     MODEL_CACHE_PATH,
     "/tmp/models/Qwen3.8-Flash-Next",
+    "/root/.cache/.cache/models/Qwen3.8-Flash-Next",
     "/dev/shm/models/Qwen3.8-Flash-Next",
 ]
-MODEL_MIN_FREE_BYTES = 350 * 1024**3
+MODEL_MIN_FREE_BYTES = 360 * 1024**3
 PLE_MIN_FREE_BYTES = 120 * 1024**3
 PLE_ROUTE_LOG = "NPU PLE lookup route: uva (backend=file)"
 
@@ -59,11 +62,32 @@ def _has_config(path):
     return bool(path) and os.path.isfile(os.path.join(path, "config.json"))
 
 
+def _has_model_weights(path):
+    if not _has_config(path):
+        return False
+    index_file = os.path.join(path, "model.safetensors.index.json")
+    if os.path.isfile(index_file):
+        try:
+            with open(index_file, encoding="utf-8") as f:
+                weight_map = json.load(f).get("weight_map") or {}
+        except (OSError, ValueError):
+            return False
+        shards = sorted(set(weight_map.values()))
+        return bool(shards) and all(
+            os.path.isfile(os.path.join(path, shard)) for shard in shards
+        )
+    if glob.glob(os.path.join(path, "*.safetensors")):
+        return True
+    return bool(glob.glob(os.path.join(path, "*.bin")))
+
+
 def _find_local_model():
     for path in MODEL_CANDIDATES:
-        if _has_config(path):
+        if _has_model_weights(path):
             print(f"Using local model path: {path}")
             return path
+        if _has_config(path):
+            print(f"Ignoring incomplete model path (missing weights): {path}")
 
     # ModelScope escapes dots as '___' in cache directory names, and newer SDK
     # versions use a models/<org>--<name>/snapshots/<rev> layout.
@@ -77,7 +101,7 @@ def _find_local_model():
             "hub/models/Qwen--Qwen3.8-Flash-Next/snapshots/*",
         ):
             for path in sorted(glob.glob(os.path.join(root, pattern))):
-                if _has_config(path):
+                if _has_model_weights(path):
                     print(f"Using local model path: {path}")
                     return path
     return None
@@ -94,6 +118,10 @@ def _ensure_model_path():
             continue
         try:
             os.makedirs(target, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=target, prefix=".write-probe-", delete=True
+            ):
+                pass
             free = shutil.disk_usage(target).free
         except OSError as exc:
             errors.append(f"{target}: {exc}")
@@ -126,9 +154,9 @@ def _ensure_model_path():
             from modelscope import snapshot_download
 
             snapshot_download(MODEL_ID, local_dir=target)
-        if not _has_config(target):
+        if not _has_model_weights(target):
             raise RuntimeError(
-                f"Model download did not produce config.json under {target}"
+                f"Model download did not produce a complete checkpoint under {target}"
             )
         return target
 

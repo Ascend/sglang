@@ -53,7 +53,7 @@ MODEL_DOWNLOAD_CANDIDATES = [
     "/root/.cache/.cache/models/Qwen3.8-Flash-Next",
     "/dev/shm/models/Qwen3.8-Flash-Next",
 ]
-MODEL_MIN_FREE_BYTES = 350 * 1024**3
+MODEL_MIN_FREE_BYTES = 360 * 1024**3
 PLE_MIN_FREE_BYTES = 120 * 1024**3
 PLE_ROUTE_LOG = "NPU PLE lookup route: uva (backend=file)"
 
@@ -118,6 +118,10 @@ def _ensure_model_path():
             continue
         try:
             os.makedirs(target, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=target, prefix=".write-probe-", delete=True
+            ):
+                pass
             free = shutil.disk_usage(target).free
         except OSError as exc:
             errors.append(f"{target}: {exc}")

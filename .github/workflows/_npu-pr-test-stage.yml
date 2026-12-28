@@ -318,7 +318,7 @@ jobs:
         run: |
           set -x
           id
-          df -h / /tmp /dev/shm /root/.cache /root/.cache/modelscope /root/.cache/modelscope/hub 2>&1 || true
+          df -h / /tmp /dev/shm /root/.cache /root/.cache/modelscope /root/.cache/modelscope/hub /root/.cache/.cache 2>&1 || true
           mount | grep -Ei 'cache|modelscope|shm|tmp|weights' || true
           ls -ld /root/.cache /root/.cache/modelscope /root/.cache/modelscope/hub /root/.cache/modelscope/hub/models 2>&1 || true
           ls /root/.cache/modelscope/hub/models/Qwen 2>&1 | head -80 || true
