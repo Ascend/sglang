@@ -313,6 +313,20 @@ jobs:
           # The hicache_hash_cpp JIT build includes <openssl/sha.h>.
           apt-get install -y libssl-dev
 
+      - name: TEMP PLE env diagnostics
+        shell: bash
+        run: |
+          set -x
+          id
+          df -h / /tmp /dev/shm /root/.cache /root/.cache/modelscope /root/.cache/modelscope/hub 2>&1 || true
+          mount | grep -Ei 'cache|modelscope|shm|tmp|weights' || true
+          ls -ld /root/.cache /root/.cache/modelscope /root/.cache/modelscope/hub /root/.cache/modelscope/hub/models 2>&1 || true
+          ls /root/.cache/modelscope/hub/models/Qwen 2>&1 | head -80 || true
+          ls -ld /mnt/paas/weights /home/weights 2>&1 || true
+          which modelscope || true
+          python3 -c "import modelscope; print('modelscope', modelscope.__version__)" 2>&1 || true
+          ulimit -a || true
+
       - name: Run test
         timeout-minutes: ${{ fromJson(inputs.run_timeout_minutes) }}
         env:

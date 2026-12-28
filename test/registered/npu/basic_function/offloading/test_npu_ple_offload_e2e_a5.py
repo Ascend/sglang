@@ -9,11 +9,11 @@ The launch recipe follows the developer-validated A5 configuration
 (Qwen3.8-Flash-Next BF16, TP=8, file-backed PLE table).
 """
 
+import glob
 import os
 import resource
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -34,47 +34,97 @@ register_npu_ci(est_time=7200, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 MODEL_ID = "Qwen/Qwen3.8-Flash-Next"
 MODEL_CACHE_PATH = "/root/.cache/modelscope/hub/models/Qwen/Qwen3.8-Flash-Next"
+MODEL_CACHE_ESCAPED_PATH = (
+    "/root/.cache/modelscope/hub/models/Qwen/Qwen3___8-Flash-Next"
+)
 MODEL_CANDIDATES = [
     os.environ.get("QWEN3_8_FLASH_NEXT_MODEL_PATH"),
     MODEL_CACHE_PATH,
+    MODEL_CACHE_ESCAPED_PATH,
     "/mnt/paas/weights/Qwen3.8-Flash-Next",
     "/home/weights/Qwen3.8-Flash-Next",
 ]
+MODEL_DOWNLOAD_CANDIDATES = [
+    os.environ.get("QWEN3_8_FLASH_NEXT_DOWNLOAD_DIR"),
+    MODEL_CACHE_PATH,
+    "/tmp/models/Qwen3.8-Flash-Next",
+    "/dev/shm/models/Qwen3.8-Flash-Next",
+]
+MODEL_MIN_FREE_BYTES = 350 * 1024**3
 PLE_MIN_FREE_BYTES = 120 * 1024**3
 PLE_ROUTE_LOG = "NPU PLE lookup route: uva (backend=file)"
 
 
-def _ensure_model_path():
+def _has_config(path):
+    return bool(path) and os.path.isfile(os.path.join(path, "config.json"))
+
+
+def _find_local_model():
     for path in MODEL_CANDIDATES:
-        if path and os.path.isfile(os.path.join(path, "config.json")):
+        if _has_config(path):
             print(f"Using local model path: {path}")
             return path
 
-    print(f"Model not found locally, downloading {MODEL_ID} to {MODEL_CACHE_PATH}")
-    os.makedirs(MODEL_CACHE_PATH, exist_ok=True)
-    cli = shutil.which("modelscope")
-    if cli:
-        subprocess.run(
-            [
-                cli,
-                "download",
-                "--model",
-                MODEL_ID,
-                "--local_dir",
-                MODEL_CACHE_PATH,
-            ],
-            check=True,
-        )
-    else:
-        from modelscope import snapshot_download
+    # ModelScope escapes dots as '___' in cache directory names, and newer SDK
+    # versions use a models/<org>--<name>/snapshots/<rev> layout.
+    for root in ("/root/.cache/modelscope/hub", "/root/.cache/modelscope"):
+        for pattern in (
+            "models/Qwen/Qwen3.8-Flash-Next",
+            "models/Qwen/Qwen3___8-Flash-Next",
+            "models/Qwen--Qwen3.8-Flash-Next/snapshots/*",
+            "hub/models/Qwen/Qwen3.8-Flash-Next",
+            "hub/models/Qwen/Qwen3___8-Flash-Next",
+            "hub/models/Qwen--Qwen3.8-Flash-Next/snapshots/*",
+        ):
+            for path in sorted(glob.glob(os.path.join(root, pattern))):
+                if _has_config(path):
+                    print(f"Using local model path: {path}")
+                    return path
+    return None
 
-        snapshot_download(MODEL_ID, local_dir=MODEL_CACHE_PATH)
 
-    if not os.path.isfile(os.path.join(MODEL_CACHE_PATH, "config.json")):
-        raise RuntimeError(
-            f"Model download did not produce config.json under {MODEL_CACHE_PATH}"
-        )
-    return MODEL_CACHE_PATH
+def _ensure_model_path():
+    local = _find_local_model()
+    if local:
+        return local
+
+    errors = []
+    for target in MODEL_DOWNLOAD_CANDIDATES:
+        if not target:
+            continue
+        try:
+            os.makedirs(target, exist_ok=True)
+            free = shutil.disk_usage(target).free
+        except OSError as exc:
+            errors.append(f"{target}: {exc}")
+            continue
+        if free < MODEL_MIN_FREE_BYTES:
+            errors.append(
+                f"{target}: only {free / 1024**3:.1f} GiB free "
+                f"(need {MODEL_MIN_FREE_BYTES / 1024**3:.0f} GiB)"
+            )
+            continue
+        print(f"Downloading {MODEL_ID} to {target} (free={free / 1024**3:.1f} GiB)")
+        cli = shutil.which("modelscope")
+        if cli:
+            subprocess.run(
+                [cli, "download", "--model", MODEL_ID, "--local_dir", target],
+                check=True,
+            )
+        else:
+            from modelscope import snapshot_download
+
+            snapshot_download(MODEL_ID, local_dir=target)
+        if not _has_config(target):
+            raise RuntimeError(
+                f"Model download did not produce config.json under {target}"
+            )
+        return target
+
+    raise RuntimeError(
+        f"{MODEL_ID} is not in the model cache and no writable directory with "
+        f"enough free space was found: {'; '.join(errors)}"
+    )
 
 
 def _pick_ple_dir():
@@ -257,9 +307,7 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
         result = response.json()
         text = (result.get("text") or "").strip()
         self.assertTrue(text, f"Empty generation output: {result}")
-        completion_tokens = int(
-            result.get("meta_info", {}).get("completion_tokens", 0)
-        )
+        completion_tokens = int(result.get("meta_info", {}).get("completion_tokens", 0))
         self.assertGreater(completion_tokens, 0, f"No completion tokens: {result}")
         print(f"Generated text: {text[:200]}")
 
