@@ -15,7 +15,10 @@ import unittest
 
 import requests
 
-from sglang.test.ascend.npu_new_args_test_utils import NPU_PD_ARGS, NpuPDServerMixin
+from sglang.test.ascend.test_ascend_utils import (
+    NPU_PD_LAUNCH_ARGS,
+    NpuPDServerMixin,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
@@ -34,11 +37,11 @@ class _FirstTokenStreamBase(NpuPDServerMixin, PDDisaggregationServerBase):
     """
 
     mode: str
-    extra_prefill_args = NPU_PD_ARGS
+    extra_prefill_args = NPU_PD_LAUNCH_ARGS
 
     @classmethod
     def setUpClass(cls):
-        cls.extra_decode_args = NPU_PD_ARGS + [
+        cls.extra_decode_args = NPU_PD_LAUNCH_ARGS + [
             "--num-reserved-decode-tokens",
             "64",
             "--disaggregation-decode-first-token-stream",

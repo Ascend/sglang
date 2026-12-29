@@ -14,7 +14,10 @@ import unittest
 
 import requests
 
-from sglang.test.ascend.npu_new_args_test_utils import NPU_PD_ARGS, NpuPDServerMixin
+from sglang.test.ascend.test_ascend_utils import (
+    NPU_PD_LAUNCH_ARGS,
+    NpuPDServerMixin,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
@@ -39,8 +42,8 @@ class _RadixCacheCase(NpuPDServerMixin, PDDisaggregationServerBase):
 
     # Prefill's own radix cache would report a hit on the shared prompt, and
     # `cached_tokens` would then mix prefill reuse with decode reuse.
-    extra_prefill_args = NPU_PD_ARGS + ["--disable-radix-cache"]
-    extra_decode_args = NPU_PD_ARGS + [
+    extra_prefill_args = NPU_PD_LAUNCH_ARGS + ["--disable-radix-cache"]
+    extra_decode_args = NPU_PD_LAUNCH_ARGS + [
         "--num-reserved-decode-tokens",
         "64",
         "--disaggregation-decode-enable-radix-cache",

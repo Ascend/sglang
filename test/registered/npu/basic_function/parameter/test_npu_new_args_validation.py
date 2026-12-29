@@ -7,13 +7,16 @@ the validation surface of several args at once.
 """
 
 import os
+import socket
+import subprocess
+import sys
 import unittest
 
-from sglang.test.ascend.npu_new_args_test_utils import (
-    QWEN2_5_VL_3B,
-    QWEN3_0_6B,
-    free_port,
-    launch_server_expecting_failure,
+from sglang.srt.utils import kill_process_tree
+from sglang.test.ascend.test_ascend_utils import (
+    NPU_SERVER_LAUNCH_ENV,
+    QWEN2_5_VL_3B_MODEL_PATH,
+    QWEN3_0_6B_MODEL_PATH,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -45,6 +48,35 @@ OVERLAP_MULTIMODAL_REJECTION = "multimodal models are not supported"
 OVERLAP_GENERATION_ONLY_REJECTION = "generation models only"
 
 
+def free_loopback_port():
+    """A port free on 127.0.0.1, for a server that is launched with `--host 127.0.0.1`."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def launch_server_expecting_failure(args, env=None, wait=600):
+    """Start `sglang.launch_server` and return `(returncode, output)`.
+
+    `returncode` is None when the server was still running after `wait` seconds,
+    which means the argument combination under test was not rejected.
+    """
+    process = subprocess.Popen(
+        [sys.executable, "-m", "sglang.launch_server", *args],
+        env={**os.environ, **NPU_SERVER_LAUNCH_ENV, **(env or {})},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        output, _ = process.communicate(timeout=wait)
+        return process.returncode, output
+    except subprocess.TimeoutExpired:
+        kill_process_tree(process.pid)
+        output, _ = process.communicate()
+        return None, output
+
+
 class _RejectionCase(unittest.TestCase):
     def assert_rejected(self, args, message, env=None, wait=600):
         returncode, output = launch_server_expecting_failure(args, env=env, wait=wait)
@@ -67,7 +99,7 @@ class _RejectionCase(unittest.TestCase):
             "--host",
             "127.0.0.1",
             "--port",
-            str(free_port()),
+            str(free_loopback_port()),
         ]
 
     def overlap_args(self, model, dtype="bfloat16", mem_fraction="0.5"):
@@ -100,8 +132,8 @@ class TestNpuPdDecodeAllocationPolicyDeferredRejected(_RejectionCase):
     """Ascend only supports `early`; deferred policies must fail fast."""
 
     def _disagg_args(self, policy):
-        bootstrap_port = free_port()
-        args = self.base_args(QWEN3_0_6B) + [
+        bootstrap_port = free_loopback_port()
+        args = self.base_args(QWEN3_0_6B_MODEL_PATH) + [
             "--disaggregation-mode",
             "decode",
             "--disaggregation-transfer-backend",
@@ -137,7 +169,7 @@ class TestNpuPdDecodeAllocationPolicyDeferredRejected(_RejectionCase):
 
 class TestNpuStartupWeightLoadModeValidation(_RejectionCase):
     def test_overlap_requires_graph_capture(self):
-        args = self.base_args(QWEN3_0_6B) + [
+        args = self.base_args(QWEN3_0_6B_MODEL_PATH) + [
             "--startup-weight-load-mode",
             "overlap",
             "--disable-decode-cuda-graph",
@@ -146,25 +178,25 @@ class TestNpuStartupWeightLoadModeValidation(_RejectionCase):
         self.assert_rejected(args, GRAPH_DISABLED_REJECTION, wait=900)
 
     def test_overlap_rejects_cpu_offload(self):
-        args = self.overlap_args(QWEN3_0_6B) + ["--cpu-offload-gb", "1"]
+        args = self.overlap_args(QWEN3_0_6B_MODEL_PATH) + ["--cpu-offload-gb", "1"]
         self.assert_rejected(args, OVERLAP_CPU_OFFLOAD_REJECTION, wait=900)
 
     def test_overlap_rejects_fp32(self):
-        args = self.overlap_args(QWEN3_0_6B, dtype="float32")
+        args = self.overlap_args(QWEN3_0_6B_MODEL_PATH, dtype="float32")
         self.assert_rejected(args, OVERLAP_DTYPE_REJECTION, wait=900)
 
     def test_overlap_rejects_embedding_model(self):
-        args = self.overlap_args(QWEN3_0_6B) + ["--is-embedding"]
+        args = self.overlap_args(QWEN3_0_6B_MODEL_PATH) + ["--is-embedding"]
         self.assert_rejected(args, OVERLAP_GENERATION_ONLY_REJECTION, wait=900)
 
     def test_overlap_rejects_multimodal_model(self):
-        args = self.overlap_args(QWEN2_5_VL_3B, mem_fraction="0.7")
+        args = self.overlap_args(QWEN2_5_VL_3B_MODEL_PATH, mem_fraction="0.7")
         self.assert_rejected(args, OVERLAP_MULTIMODAL_REJECTION, wait=900)
 
 
 class TestNpuTokenSpaceProcessorValidation(_RejectionCase):
     def test_encoder_disaggregation_rejected(self):
-        args = self.base_args(QWEN2_5_VL_3B) + [
+        args = self.base_args(QWEN2_5_VL_3B_MODEL_PATH) + [
             "--enable-token-space-processor",
             "--encoder-only",
         ]
@@ -173,7 +205,7 @@ class TestNpuTokenSpaceProcessorValidation(_RejectionCase):
 
 class TestNpuPdDecodeRadixCachePromptOnlyValidation(_RejectionCase):
     def test_requires_decode_mode_and_radix_cache(self):
-        args = self.base_args(QWEN3_0_6B) + [
+        args = self.base_args(QWEN3_0_6B_MODEL_PATH) + [
             "--disaggregation-decode-radix-cache-prompt-only",
         ]
         self.assert_rejected(args, RADIX_PROMPT_ONLY_REJECTION)
@@ -181,17 +213,20 @@ class TestNpuPdDecodeRadixCachePromptOnlyValidation(_RejectionCase):
 
 class TestNpuMediaArgsValidation(_RejectionCase):
     def test_media_url_timeout_must_be_positive(self):
-        args = self.base_args(QWEN3_0_6B) + ["--media-url-timeout", "0"]
+        args = self.base_args(QWEN3_0_6B_MODEL_PATH) + ["--media-url-timeout", "0"]
         self.assert_rejected(args, MEDIA_URL_TIMEOUT_REJECTION)
 
     def test_allowed_local_media_paths_rejects_empty_entry(self):
-        args = self.base_args(QWEN3_0_6B) + ["--allowed-local-media-paths", ""]
+        args = self.base_args(QWEN3_0_6B_MODEL_PATH) + [
+            "--allowed-local-media-paths",
+            "",
+        ]
         self.assert_rejected(args, ALLOWED_LOCAL_MEDIA_PATHS_REJECTION)
 
 
 class TestNpuRetractionBackupValidation(_RejectionCase):
     def test_host_pool_requires_pd_decode_server(self):
-        args = self.base_args(QWEN3_0_6B) + [
+        args = self.base_args(QWEN3_0_6B_MODEL_PATH) + [
             "--disaggregation-decode-retraction-backup",
             "host_pool",
         ]

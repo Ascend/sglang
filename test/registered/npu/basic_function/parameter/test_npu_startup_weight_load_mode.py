@@ -12,9 +12,9 @@ import unittest
 
 import requests
 
-from sglang.test.ascend.npu_new_args_test_utils import (
-    NPU_SERVER_ENV,
-    QWEN3_0_6B,
+from sglang.test.ascend.test_ascend_utils import (
+    NPU_SERVER_LAUNCH_ENV,
+    QWEN3_0_6B_MODEL_PATH,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import (
@@ -57,11 +57,11 @@ class TestNpuStartupWeightLoadMode(CustomTestCase):
         stdout = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
         stderr = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
         process = popen_launch_server(
-            QWEN3_0_6B,
+            QWEN3_0_6B_MODEL_PATH,
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=BASE_ARGS + ["--startup-weight-load-mode", mode],
-            env=NPU_SERVER_ENV,
+            env=NPU_SERVER_LAUNCH_ENV,
             return_stdout_stderr=(stdout, stderr),
         )
         return process, stdout, stderr

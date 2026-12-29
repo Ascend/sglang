@@ -12,7 +12,10 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from sglang.test.ascend.npu_new_args_test_utils import NPU_PD_ARGS, NpuPDServerMixin
+from sglang.test.ascend.test_ascend_utils import (
+    NPU_PD_LAUNCH_ARGS,
+    NpuPDServerMixin,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
@@ -42,7 +45,7 @@ class _RetractionBackupBase(NpuPDServerMixin, PDDisaggregationServerBase):
 
     request_timeout = 300
     expected_backup = None
-    extra_prefill_args = NPU_PD_ARGS
+    extra_prefill_args = NPU_PD_LAUNCH_ARGS
     decode_env_extra = RETRACT_ENV
     # Capture the decode log so tests can prove the forced retraction ran.
     capture_per_side_logs = True
@@ -92,7 +95,7 @@ class _RetractionBackupBase(NpuPDServerMixin, PDDisaggregationServerBase):
 
 class TestNpuPdRetractionBackupCpuTensor(_RetractionBackupBase):
     expected_backup = "cpu_tensor"
-    extra_decode_args = NPU_PD_ARGS + [
+    extra_decode_args = NPU_PD_LAUNCH_ARGS + [
         "--num-reserved-decode-tokens",
         "64",
         "--disaggregation-decode-retraction-backup",
@@ -115,7 +118,7 @@ class TestNpuPdRetractionBackupCpuTensor(_RetractionBackupBase):
 
 class TestNpuPdRetractionBackupHostPool(_RetractionBackupBase):
     expected_backup = "host_pool"
-    extra_decode_args = NPU_PD_ARGS + [
+    extra_decode_args = NPU_PD_LAUNCH_ARGS + [
         "--num-reserved-decode-tokens",
         "64",
         "--disaggregation-decode-retraction-backup",
@@ -138,7 +141,7 @@ class TestNpuPdRetractionBackupHostPool(_RetractionBackupBase):
 
 class TestNpuPdRetractionBackupNone(_RetractionBackupBase):
     expected_backup = "none"
-    extra_decode_args = NPU_PD_ARGS + [
+    extra_decode_args = NPU_PD_LAUNCH_ARGS + [
         "--num-reserved-decode-tokens",
         "64",
         "--disaggregation-decode-retraction-backup",

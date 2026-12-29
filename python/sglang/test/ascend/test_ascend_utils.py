@@ -25,6 +25,7 @@ from sglang.benchmark.server_traffic import run_benchmark
 from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
+from sglang.test.server_fixtures.disaggregation_fixture import assert_process_healthy
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -1240,3 +1241,162 @@ def append_ld_library_path(*module_specs):
             lib_dir = lib_dir / lib_subdir
         new_entries.append(str(lib_dir))
     return ":".join(dict.fromkeys([*new_entries, *entries]))
+
+
+# ---------------------------------------------------------------------------
+# Server-arg tests: shared launch settings and the Ascend PD fixture
+# ---------------------------------------------------------------------------
+
+
+def _is_ascend_950() -> bool:
+    """Return whether the current NPU is an Ascend 950 (A5).
+
+    SOC versions 250-256 are A3; Ascend 950 reports 260.
+    """
+    try:
+        import torch_npu
+    except Exception:  # pragma: no cover - exercised only off NPU hosts
+        return False
+    try:
+        return int(torch_npu.npu.get_soc_version()) >= 260
+    except Exception:
+        return False
+
+
+def _resolve_model(model_path, repo_id, required_files):
+    """Return a usable model directory, downloading the checkpoint when needed.
+
+    CI images pre-provision the checkpoints under `MODEL_WEIGHTS_DIR`. Hosts
+    that do not have them (e.g. the A5 runners) get the model downloaded into
+    the modelscope cache instead, so the server never falls back to the broken
+    "local path as repo id" download inside `handle_modelscope_paths`.
+    """
+    if all(os.path.isfile(os.path.join(model_path, f)) for f in required_files):
+        return model_path
+    from modelscope import snapshot_download
+
+    return snapshot_download(repo_id)
+
+
+QWEN3_0_6B_MODEL_PATH = _resolve_model(
+    QWEN3_0_6B_WEIGHTS_PATH,
+    "Qwen/Qwen3-0.6B",
+    ("config.json", "model.safetensors", "tokenizer.json"),
+)
+QWEN2_5_VL_3B_MODEL_PATH = _resolve_model(
+    QWEN2_5_VL_3B_INSTRUCT_WEIGHTS_PATH,
+    "Qwen/Qwen2.5-VL-3B-Instruct",
+    ("config.json", "tokenizer.json"),
+)
+
+# Common Ascend PD launch arguments. `--disaggregation-decode-allocation-policy
+# early` is passed explicitly because it is the only policy Ascend supports.
+NPU_PD_LAUNCH_ARGS = [
+    "--device",
+    "npu",
+    "--attention-backend",
+    "ascend",
+    "--sampling-backend",
+    "pytorch",
+    "--mem-fraction-static",
+    "0.2",
+    "--context-length",
+    "2048",
+    "--max-total-tokens",
+    "4096",
+    "--max-running-requests",
+    "8",
+    "--disable-decode-cuda-graph",
+    "--disable-prefill-cuda-graph",
+    "--disaggregation-decode-allocation-policy",
+    "early",
+]
+
+# Common single-NPU VLM launch arguments.
+NPU_VLM_LAUNCH_ARGS = (
+    "--attention-backend ascend --dtype bfloat16 --context-length 4096 "
+    "--max-running-requests 4 --mem-fraction-static 0.7 "
+    "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
+).split()
+
+# The Ascend 950 (A5) series only provides FIA attention ops; the AscendC
+# `flash_attention_qlens`/`paged_attention` ops used otherwise support arch22 (A3)
+# only. Keep the default attention path on A3 so nightly still covers it.
+NPU_SERVER_LAUNCH_ENV = {"ASCEND_USE_FIA": "1"} if _is_ascend_950() else {}
+
+
+class NpuPDServerMixin:
+    """Ascend launch settings for PDDisaggregationServerBase subclasses."""
+
+    use_rdma = False
+    model = QWEN3_0_6B_MODEL_PATH
+    prefill_env_extra: dict = {}
+    decode_env_extra: dict = {}
+    request_timeout = 180
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.transfer_backend = ["--disaggregation-transfer-backend", "ascend"]
+        cls.rdma_devices = []
+        transfer_env = {
+            **NPU_SERVER_LAUNCH_ENV,
+            "ASCEND_MF_STORE_URL": (
+                f"tcp://{cls.base_host}:{int(cls.bootstrap_port) + 1}"
+            ),
+            "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
+        }
+        cls.extra_prefill_env = {**transfer_env, **cls.prefill_env_extra}
+        cls.extra_decode_env = {**transfer_env, **cls.decode_env_extra}
+        cls.launch_all()
+
+    def get_server_info(self, url):
+        response = requests.get(url + "/server_info", timeout=60)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def generate(self, text, max_new_tokens=16, url=None):
+        return requests.post(
+            (url or self.lb_url) + "/generate",
+            json={
+                "text": text,
+                "sampling_params": {
+                    "temperature": 0,
+                    "max_new_tokens": max_new_tokens,
+                    "ignore_eos": True,
+                },
+            },
+            timeout=self.request_timeout,
+        )
+
+    def assert_engines_healthy(self):
+        assert_process_healthy(self, "prefill", self.process_prefill, self.prefill_url)
+        assert_process_healthy(self, "decode", self.process_decode, self.decode_url)
+
+
+def chat_with_image(
+    base_url,
+    model,
+    image_url,
+    text="Name the main color of the image.",
+    max_tokens=8,
+    timeout=180,
+):
+    return requests.post(
+        base_url + "/v1/chat/completions",
+        json={
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                        {"type": "text", "text": text},
+                    ],
+                }
+            ],
+            "temperature": 0,
+            "max_tokens": max_tokens,
+        },
+        timeout=timeout,
+    )

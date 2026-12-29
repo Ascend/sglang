@@ -8,7 +8,10 @@ digest on the decode side so the verification path can be exercised on purpose.
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from sglang.test.ascend.npu_new_args_test_utils import NPU_PD_ARGS, NpuPDServerMixin
+from sglang.test.ascend.test_ascend_utils import (
+    NPU_PD_LAUNCH_ARGS,
+    NpuPDServerMixin,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
@@ -26,8 +29,8 @@ PROMPTS = [
 class TestNpuPdKvChecksum(NpuPDServerMixin, PDDisaggregationServerBase):
     """Checksum on, no injected corruption: every request must complete."""
 
-    extra_prefill_args = NPU_PD_ARGS + ["--disaggregation-enable-kv-checksum"]
-    extra_decode_args = NPU_PD_ARGS + [
+    extra_prefill_args = NPU_PD_LAUNCH_ARGS + ["--disaggregation-enable-kv-checksum"]
+    extra_decode_args = NPU_PD_LAUNCH_ARGS + [
         "--disaggregation-enable-kv-checksum",
         "--num-reserved-decode-tokens",
         "64",
@@ -66,8 +69,8 @@ class TestNpuPdKvChecksum(NpuPDServerMixin, PDDisaggregationServerBase):
 class TestNpuPdKvChecksumMismatch(NpuPDServerMixin, PDDisaggregationServerBase):
     """Decode-side digest corruption must be caught and the request aborted."""
 
-    extra_prefill_args = NPU_PD_ARGS + ["--disaggregation-enable-kv-checksum"]
-    extra_decode_args = NPU_PD_ARGS + [
+    extra_prefill_args = NPU_PD_LAUNCH_ARGS + ["--disaggregation-enable-kv-checksum"]
+    extra_decode_args = NPU_PD_LAUNCH_ARGS + [
         "--disaggregation-enable-kv-checksum",
         "--num-reserved-decode-tokens",
         "64",

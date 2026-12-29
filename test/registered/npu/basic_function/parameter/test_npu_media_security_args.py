@@ -13,20 +13,24 @@ Rejected requests answer HTTP 400 with a sanitized body, so the assertions only
 look at the status code and the presence of an ``error`` field.
 """
 
+import io
 import os
 import pathlib
 import shutil
 import tempfile
+import threading
 import time
 import unittest
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from sglang.test.ascend.npu_new_args_test_utils import (
-    NPU_SERVER_ENV,
-    NPU_VLM_ARGS,
-    QWEN2_5_VL_3B,
-    LocalMediaServer,
+from PIL import Image
+
+from sglang.test.ascend.test_ascend_utils import (
+    NPU_SERVER_LAUNCH_ENV,
+    NPU_VLM_LAUNCH_ARGS,
+    QWEN2_5_VL_3B_MODEL_PATH,
     chat_with_image,
-    png_bytes,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
@@ -36,11 +40,101 @@ register_npu_ci(est_time=1500, suite="full-test-1-npu-a3", nightly=True)
 CLOUD_METADATA_URL = "http://169.254.169.254/latest/meta-data/"
 
 
+def valid_png_bytes(color=(255, 0, 0), size=(64, 64)):
+    """A small PNG that downloads and decodes without tripping any media limit."""
+    buffer = io.BytesIO()
+    Image.new("RGB", size, color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+@lru_cache(maxsize=1)
+def oversized_png_bytes(size=(1024, 1024)):
+    """A noise PNG that stays above 1 MiB, since noise does not compress."""
+    image = Image.frombytes("RGB", size, os.urandom(size[0] * size[1] * 3))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class _LoopbackMediaHandler(BaseHTTPRequestHandler):
+    """Serves the images this file fetches over a loopback URL.
+
+    Each path exists for one limit: `/valid.png` is the baseline every policy
+    check uses, `/oversized.png` exceeds `--media-url-max-file-size-mb`,
+    `/stalled.png` never finishes inside any download budget, and
+    `/two-second.png` finishes between the 1 s and the default 3 s budget.
+    """
+
+    body = valid_png_bytes()
+
+    def do_GET(self):
+        if self.path.startswith("/valid.png"):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(self.body)))
+            self.end_headers()
+            self.wfile.write(self.body)
+        elif self.path.startswith("/oversized.png"):
+            body = oversized_png_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/stalled.png"):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(self.body)))
+            self.end_headers()
+            for index in range(len(self.body)):
+                self.wfile.write(self.body[index : index + 1])
+                self.wfile.flush()
+                time.sleep(0.2)
+        elif self.path.startswith("/two-second.png"):
+            # Complete the body in about 2 s: inside the 3 s default image
+            # download budget, outside a 1 s --media-url-timeout budget, so it
+            # tells the two apart.
+            step = max(1, len(self.body) // 10)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(self.body)))
+            self.end_headers()
+            for start in range(0, len(self.body), step):
+                self.wfile.write(self.body[start : start + step])
+                self.wfile.flush()
+                time.sleep(0.2)
+        else:
+            self.send_error(404)
+
+    def log_message(self, *args):
+        pass
+
+
+class LoopbackMediaServer:
+    """Loopback HTTP server for the media-policy tests.
+
+    It is reached over a URL, so it exercises the remote-download path even
+    though it runs on the test host.
+    """
+
+    def __init__(self):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackMediaHandler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return f"http://127.0.0.1:{self.httpd.server_port}"
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
 class _MediaCase(DefaultServerBase):
     """VLM server plus a loopback HTTP server and two local PNG files."""
 
-    model = QWEN2_5_VL_3B
-    server_env = NPU_SERVER_ENV
+    model = QWEN2_5_VL_3B_MODEL_PATH
+    server_env = NPU_SERVER_LAUNCH_ENV
 
     @classmethod
     def build_media_args(cls):
@@ -48,7 +142,7 @@ class _MediaCase(DefaultServerBase):
 
     @classmethod
     def setUpClass(cls):
-        cls.media_server = LocalMediaServer()
+        cls.media_server = LoopbackMediaServer()
         cls.media_base_url = cls.media_server.start()
         cls.allowed_dir = tempfile.mkdtemp(prefix="sglang-media-allowed-")
         cls.outside_dir = tempfile.mkdtemp(prefix="sglang-media-outside-")
@@ -56,8 +150,8 @@ class _MediaCase(DefaultServerBase):
         cls.outside_png = os.path.join(cls.outside_dir, "outside.png")
         for path in (cls.allowed_png, cls.outside_png):
             with open(path, "wb") as handle:
-                handle.write(png_bytes())
-        cls.other_args = NPU_VLM_ARGS + cls.build_media_args()
+                handle.write(valid_png_bytes())
+        cls.other_args = NPU_VLM_LAUNCH_ARGS + cls.build_media_args()
         super().setUpClass()
 
     @classmethod
@@ -83,7 +177,7 @@ class TestNpuMediaDefaultPolicy(_MediaCase):
     """Defaults: private hosts blocked, local files allowed."""
 
     def test_private_host_url_rejected(self):
-        self._assert_rejected(self._ask(f"{self.media_base_url}/fast.png"))
+        self._assert_rejected(self._ask(f"{self.media_base_url}/valid.png"))
 
     def test_cloud_metadata_url_rejected(self):
         start = time.monotonic()
@@ -104,22 +198,22 @@ class TestNpuMediaPrivateHostsAndTimeout(_MediaCase):
         return ["--allow-private-media-hosts", "--media-url-timeout", "1"]
 
     def test_private_host_url_allowed(self):
-        self._assert_accepted(self._ask(f"{self.media_base_url}/fast.png"))
+        self._assert_accepted(self._ask(f"{self.media_base_url}/valid.png"))
 
-    def test_slow_download_times_out(self):
+    def test_stalled_download_times_out(self):
         start = time.monotonic()
-        response = self._ask(f"{self.media_base_url}/slow.png")
+        response = self._ask(f"{self.media_base_url}/stalled.png")
         elapsed = time.monotonic() - start
         self._assert_rejected(response)
         # The 1 s budget must cut the download off well before the handler
         # finishes dripping its body.
         self.assertLess(elapsed, 30)
 
-    def test_medium_download_times_out(self):
+    def test_two_second_download_times_out(self):
         # The body completes in about 2 s, which the default image download
         # budget accepts, so only --media-url-timeout 1 can reject it. The
         # default-budget control is TestNpuMediaPrivateHostsDefaultTimeout.
-        self._assert_rejected(self._ask(f"{self.media_base_url}/medium.png"))
+        self._assert_rejected(self._ask(f"{self.media_base_url}/two-second.png"))
 
 
 class TestNpuMediaPrivateHostsDefaultTimeout(_MediaCase):
@@ -130,10 +224,10 @@ class TestNpuMediaPrivateHostsDefaultTimeout(_MediaCase):
         return ["--allow-private-media-hosts"]
 
     def test_private_host_url_allowed(self):
-        self._assert_accepted(self._ask(f"{self.media_base_url}/fast.png"))
+        self._assert_accepted(self._ask(f"{self.media_base_url}/valid.png"))
 
-    def test_medium_download_accepted_by_default_timeout(self):
-        self._assert_accepted(self._ask(f"{self.media_base_url}/medium.png"))
+    def test_two_second_download_accepted_by_default_timeout(self):
+        self._assert_accepted(self._ask(f"{self.media_base_url}/two-second.png"))
 
 
 class TestNpuMediaDisallowLocalFiles(_MediaCase):
@@ -179,12 +273,12 @@ class TestNpuMediaAllowedDomains(_MediaCase):
     def test_allowlisted_host_accepted(self):
         # Allowlisting a host is the operator opting in to fetch from it, so no
         # --allow-private-media-hosts is needed for this loopback URL.
-        self._assert_accepted(self._ask(f"{self.media_base_url}/fast.png"))
+        self._assert_accepted(self._ask(f"{self.media_base_url}/valid.png"))
 
     def test_other_host_rejected(self):
         # `localhost` reaches the same server, but only 127.0.0.1 is allowlisted.
         other_host_url = self.media_base_url.replace("127.0.0.1", "localhost")
-        self._assert_rejected(self._ask(f"{other_host_url}/fast.png"))
+        self._assert_rejected(self._ask(f"{other_host_url}/valid.png"))
 
     def test_cloud_metadata_url_rejected(self):
         self._assert_rejected(self._ask(CLOUD_METADATA_URL))
@@ -205,11 +299,11 @@ class TestNpuMediaUrlMaxFileSize(_MediaCase):
             "1",
         ]
 
-    def test_small_download_accepted(self):
-        self._assert_accepted(self._ask(f"{self.media_base_url}/fast.png"))
+    def test_download_within_size_limit_accepted(self):
+        self._assert_accepted(self._ask(f"{self.media_base_url}/valid.png"))
 
-    def test_large_download_rejected(self):
-        self._assert_rejected(self._ask(f"{self.media_base_url}/large.png"))
+    def test_oversized_download_rejected(self):
+        self._assert_rejected(self._ask(f"{self.media_base_url}/oversized.png"))
 
 
 if __name__ == "__main__":
