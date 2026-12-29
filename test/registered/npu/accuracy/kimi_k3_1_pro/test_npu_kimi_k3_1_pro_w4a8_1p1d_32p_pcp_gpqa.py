@@ -66,8 +66,9 @@ KIMI_K3_1_PRO_PD_SEP_PREFILL_ENVS = {
 KIMI_K3_1_PRO_PD_SEP_DECODE_ENVS = {
     **KIMI_K3_1_PRO_PD_SEP_COMMON_ENVS,
     "DEEPEP_HCCL_BUFFSIZE": "256",
-    # Decode runs low-latency dispatch with capacity 16 per rank.
-    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
+    # Decode runs low-latency dispatch; capacity must cover the 32-request
+    # decode batch plus CUDA-graph padding.
+    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "64",
 }
 
 KIMI_K3_1_PRO_PD_SEP_PREFILL_ARGS = [
@@ -111,7 +112,7 @@ KIMI_K3_1_PRO_PD_SEP_PREFILL_ARGS = [
     "--max-total-tokens",
     262400,
     "--max-running-requests",
-    8,
+    32,
     "--mem-fraction-static",
     0.97,
     "--chunked-prefill-size",
@@ -120,7 +121,6 @@ KIMI_K3_1_PRO_PD_SEP_PREFILL_ARGS = [
     16384,
     "--page-size",
     128,
-    "--disable-radix-cache",
     # The historical --disable-cuda-graph maps to these two flags.
     "--disable-decode-cuda-graph",
     "--disable-prefill-cuda-graph",
@@ -172,19 +172,26 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--context-length",
     262272,
     "--max-total-tokens",
-    262400,
+    # Sized for 32 concurrent requests at the 32768 max_tokens cap plus prompt
+    # headroom; the configurator still clamps this to the profiled KV capacity.
+    1056768,
     "--max-running-requests",
-    8,
+    32,
+    # Leave room for decode CUDA graph capture and activations.
     "--mem-fraction-static",
-    0.97,
+    0.90,
     "--chunked-prefill-size",
     16384,
     "--max-prefill-tokens",
     16384,
     "--page-size",
     128,
-    "--disable-radix-cache",
-    "--disable-decode-cuda-graph",
+    "--cuda-graph-bs-decode",
+    1,
+    4,
+    8,
+    16,
+    32,
     "--disable-prefill-cuda-graph",
     "--disable-shared-experts-fusion",
     "--random-seed",
@@ -224,8 +231,10 @@ class TestNPUKimiK3_1ProW4A8_1P1D_32P_PCP_GPQA(
     """Test NPU accuracy for Kimi-K3.1-Pro-w4a8 PD separation 1p1d with PCP
     on gpqa_diamond.
 
-    Eval settings ported from run_acc.sh: 198 GPQA examples, 16 threads,
-    max_tokens=32768, temperature=0, n_repeats=1.
+    Eval settings ported from run_acc.sh: 198 GPQA examples, max_tokens=32768,
+    n_repeats=1. Sampling and batching follow the Kimi-K3 GPQA accuracy case
+    (temperature=1.0, top_p=0.95, batch 32) so the reasoning traces terminate
+    instead of looping to the token cap at temperature 0.
     """
 
     model_config = KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG
@@ -239,10 +248,11 @@ class TestNPUKimiK3_1ProW4A8_1P1D_32P_PCP_GPQA(
         "gsm8k": 0.92,
     }
     limit = 198
-    eval_batch_size = 16
+    eval_batch_size = 32
     generation_config = {
         "max_tokens": 32768,
-        "temperature": 0.0,
+        "temperature": 1.0,
+        "top_p": 0.95,
     }
 
     @classmethod
