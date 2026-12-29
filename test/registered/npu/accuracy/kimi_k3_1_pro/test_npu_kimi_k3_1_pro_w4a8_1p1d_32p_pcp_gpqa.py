@@ -172,9 +172,9 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--context-length",
     262272,
     "--max-total-tokens",
-    # Sized for 32 concurrent requests at the 32768 max_tokens cap plus prompt
+    # Sized for 32 concurrent requests at the 16384 max_tokens cap plus prompt
     # headroom; the configurator still clamps this to the profiled KV capacity.
-    1056768,
+    557056,
     "--max-running-requests",
     32,
     # Leave room for decode CUDA graph capture and activations.
@@ -231,10 +231,11 @@ class TestNPUKimiK3_1ProW4A8_1P1D_32P_PCP_GPQA(
     """Test NPU accuracy for Kimi-K3.1-Pro-w4a8 PD separation 1p1d with PCP
     on gpqa_diamond.
 
-    Eval settings ported from run_acc.sh: 198 GPQA examples, max_tokens=32768,
-    n_repeats=1. Sampling and batching follow the Kimi-K3 GPQA accuracy case
+    Eval settings ported from run_acc.sh: 198 GPQA examples, n_repeats=1.
+    Sampling and batching follow the Kimi-K3 GPQA accuracy case
     (temperature=1.0, top_p=0.95, batch 32) so the reasoning traces terminate
-    instead of looping to the token cap at temperature 0.
+    instead of looping to the token cap at temperature 0. max_tokens is capped
+    at 16384 to bound the decode work per GPQA question.
     """
 
     model_config = KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG
@@ -250,7 +251,7 @@ class TestNPUKimiK3_1ProW4A8_1P1D_32P_PCP_GPQA(
     limit = 198
     eval_batch_size = 32
     generation_config = {
-        "max_tokens": 32768,
+        "max_tokens": 16384,
         "temperature": 1.0,
         "top_p": 0.95,
     }
