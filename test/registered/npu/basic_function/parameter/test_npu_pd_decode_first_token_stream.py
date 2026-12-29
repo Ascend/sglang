@@ -27,7 +27,11 @@ PROMPT = "Explain in two sentences why the sky is blue. " * 8
 
 
 class _FirstTokenStreamBase(NpuPDServerMixin, PDDisaggregationServerBase):
-    """Shared request helpers; subclasses own the mode under test."""
+    """Shared request helpers; subclasses own the mode under test.
+
+    unittest also collects this base class, so it must not define ``test_*``
+    methods itself; the assertions live here and each subclass wraps them.
+    """
 
     mode: str
     extra_prefill_args = NPU_PD_ARGS
@@ -78,10 +82,6 @@ class _FirstTokenStreamBase(NpuPDServerMixin, PDDisaggregationServerBase):
                     meta_info = out["meta_info"]
         return chunks, meta_info
 
-    def test_mode_reported_by_decode(self):
-        info = self.get_server_info(self.decode_url)
-        self.assertEqual(info["disaggregation_decode_first_token_stream"], self.mode)
-
     def _reassemble(self, chunks):
         """Rebuild the full text from the streamed frames.
 
@@ -98,7 +98,11 @@ class _FirstTokenStreamBase(NpuPDServerMixin, PDDisaggregationServerBase):
             )
         return chunks[-1]
 
-    def test_streamed_output_matches_non_streamed(self):
+    def _assert_mode_reported_by_decode(self):
+        info = self.get_server_info(self.decode_url)
+        self.assertEqual(info["disaggregation_decode_first_token_stream"], self.mode)
+
+    def _assert_streamed_output_matches_non_streamed(self):
         response = self.generate(PROMPT)
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
@@ -112,7 +116,7 @@ class _FirstTokenStreamBase(NpuPDServerMixin, PDDisaggregationServerBase):
         )
         self.assert_engines_healthy()
 
-    def test_request_finishing_at_admission_is_streamed(self):
+    def _assert_request_finishing_at_admission_is_streamed(self):
         # A request that finishes at admission is sent there in both modes.
         chunks, meta_info = self._stream(PROMPT, max_new_tokens=1)
         self.assertTrue(self._reassemble(chunks), "the stream carried no text")
@@ -123,9 +127,27 @@ class _FirstTokenStreamBase(NpuPDServerMixin, PDDisaggregationServerBase):
 class TestNpuPdFirstTokenStreamAdmission(_FirstTokenStreamBase):
     mode = "admission"
 
+    def test_mode_reported_by_decode(self):
+        self._assert_mode_reported_by_decode()
+
+    def test_streamed_output_matches_non_streamed(self):
+        self._assert_streamed_output_matches_non_streamed()
+
+    def test_request_finishing_at_admission_is_streamed(self):
+        self._assert_request_finishing_at_admission_is_streamed()
+
 
 class TestNpuPdFirstTokenStreamFirstDecode(_FirstTokenStreamBase):
     mode = "first_decode"
+
+    def test_mode_reported_by_decode(self):
+        self._assert_mode_reported_by_decode()
+
+    def test_streamed_output_matches_non_streamed(self):
+        self._assert_streamed_output_matches_non_streamed()
+
+    def test_request_finishing_at_admission_is_streamed(self):
+        self._assert_request_finishing_at_admission_is_streamed()
 
 
 if __name__ == "__main__":
