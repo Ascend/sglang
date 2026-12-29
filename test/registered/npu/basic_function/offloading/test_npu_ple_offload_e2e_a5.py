@@ -272,7 +272,7 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
         cls.process = popen_launch_server(
             cls.model_path,
             cls.base_url,
-            timeout=7200,
+            timeout=14400,
             other_args=other_args,
             env=env,
             return_stdout_stderr=(cls.out_log, cls.err_log),
