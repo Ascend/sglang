@@ -200,6 +200,8 @@ KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG = {
     "router_args": [
         "--request-timeout-secs",
         7200,
+        "--stream-idle-timeout-secs",
+        7200,
         "--disable-circuit-breaker",
     ],
     "router_envs": {},
