@@ -359,7 +359,6 @@ jobs:
 #          fi
 #          echo "All nightly test jobs passed"
 #
-
   full-test-8-npu-a3-var:
     name: full-test-8-npu-a3-var
     if: ${{ (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-8-npu-a3,')) }}
