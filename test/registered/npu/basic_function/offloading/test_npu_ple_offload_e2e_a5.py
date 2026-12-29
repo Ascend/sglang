@@ -56,6 +56,7 @@ MODEL_DOWNLOAD_CANDIDATES = [
 MODEL_MIN_FREE_BYTES = 360 * 1024**3
 PLE_MIN_FREE_BYTES = 120 * 1024**3
 PLE_ROUTE_LOG = "NPU PLE lookup route: uva (backend=file)"
+TP_SIZE = int(os.environ.get("PLE_E2E_TP_SIZE", "8"))
 
 
 def _has_config(path):
@@ -231,7 +232,7 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
             "--attention-backend",
             "ascend",
             "--tp-size",
-            "8",
+            str(TP_SIZE),
             "--mamba-ssm-dtype",
             "bfloat16",
             "--mem-fraction-static",
@@ -320,13 +321,13 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
 
             deadline = time.time() + 120
             log_content = self._read_logs()
-            while log_content.count(PLE_ROUTE_LOG) < 8 and time.time() < deadline:
+            while log_content.count(PLE_ROUTE_LOG) < TP_SIZE and time.time() < deadline:
                 time.sleep(5)
                 log_content = self._read_logs()
             self.assertGreaterEqual(
                 log_content.count(PLE_ROUTE_LOG),
-                8,
-                f"Expected UVA route logs on all 8 TP ranks, got "
+                TP_SIZE,
+                f"Expected UVA route logs on all {TP_SIZE} TP ranks, got "
                 f"{log_content.count(PLE_ROUTE_LOG)}. Log tail:\n{log_content[-2000:]}",
             )
 

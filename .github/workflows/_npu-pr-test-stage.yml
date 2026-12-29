@@ -94,6 +94,10 @@ on:
         description: 'TEMP (PR validation only): pass PLE_E2E_DISABLE_PLE to the PLE e2e test.'
         type: string
         default: 'false'
+      ple_e2e_tp_size:
+        description: 'TEMP (PR validation only): pass PLE_E2E_TP_SIZE to the PLE e2e test.'
+        type: string
+        default: '8'
 
 env:
   SKIP_PR_TEST_HEALTH_CHECK: ${{ inputs.skip_pr_test_health_check }}
@@ -327,6 +331,8 @@ jobs:
           set -x
           id
           df -h / /tmp /dev/shm /root/.cache /root/.cache/modelscope /root/.cache/modelscope/hub /root/.cache/.cache 2>&1 || true
+          ls -l /dev/davinci* 2>&1 || true
+          npu-smi info 2>&1 | head -80 || true
           mount | grep -Ei 'cache|modelscope|shm|tmp|weights' || true
           ls -ld /root/.cache /root/.cache/modelscope /root/.cache/modelscope/hub /root/.cache/modelscope/hub/models 2>&1 || true
           ls /root/.cache/modelscope/hub/models/Qwen 2>&1 | head -80 || true
@@ -342,6 +348,7 @@ jobs:
           ONLY_TESTS: ${{ inputs.only_tests }}
           PLE_E2E_DISABLE_DECODE_GRAPH: ${{ inputs.ple_e2e_disable_decode_graph }}
           PLE_E2E_DISABLE_PLE: ${{ inputs.ple_e2e_disable_ple }}
+          PLE_E2E_TP_SIZE: ${{ inputs.ple_e2e_tp_size }}
         shell: bash
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.
@@ -441,6 +448,7 @@ jobs:
           ONLY_TESTS: ${{ inputs.only_tests }}
           PLE_E2E_DISABLE_DECODE_GRAPH: ${{ inputs.ple_e2e_disable_decode_graph }}
           PLE_E2E_DISABLE_PLE: ${{ inputs.ple_e2e_disable_ple }}
+          PLE_E2E_TP_SIZE: ${{ inputs.ple_e2e_tp_size }}
         shell: bash
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.

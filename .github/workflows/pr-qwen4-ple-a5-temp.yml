@@ -29,8 +29,9 @@ jobs:
       use_image_sglang: false
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
-      ple_e2e_disable_decode_graph: '1'
+      ple_e2e_disable_decode_graph: '0'
       ple_e2e_disable_ple: '0'
+      ple_e2e_tp_size: '4'
       only_tests: |
         test/registered/npu/basic_function/offloading/test_npu_ple_offload_e2e_a5.py
     secrets: inherit
