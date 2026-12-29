@@ -78,9 +78,8 @@ def _launch_npu_server(collector, extra_args, env=None):
 def _service_names_for_trace(collector, trace_id):
     """Read the resource-level service.name for spans of one trace.
 
-    otel_collector.Span does not expose resource attributes on this branch yet
-    (PR #61241 adds Span.resource_attributes on main), so parse the raw OTLP
-    payload stored by the collector.
+    otel_collector.Span does not extract resource-level attributes, so parse
+    the raw OTLP payload stored by the collector.
     """
     with collector._lock:
         raw_traces = list(collector._raw_traces)
