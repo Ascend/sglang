@@ -245,8 +245,8 @@ class _GrpcServerTestBase(CustomTestCase):
 
 
 class TestGrpcResponseTimeoutLarge(_GrpcServerTestBase):
-    """Testcase: Verify --grpc-response-timeout-secs accepts a streamed
-    generation that completes within the configured timeout.
+    """Testcase: Verify --grpc-response-timeout-secs accepts streamed and
+    non-streaming generations that complete within the configured timeout.
 
     [Test Category] Parameter
     [Test Target] --grpc-response-timeout-secs
@@ -255,6 +255,26 @@ class TestGrpcResponseTimeoutLarge(_GrpcServerTestBase):
     response_timeout_secs = 60
 
     def test_stream_generate_completes(self):
+        request = _make_generate_request(
+            text="The capital of France is",
+            max_new_tokens=32,
+            ignore_eos=True,
+            stream=True,
+        )
+        frames = _call_generate(self.grpc_port, request, timeout=60)
+        # A streamed call delivers one frame per chunk plus a terminal frame;
+        # a regression that stops delivering after the first chunk would drop
+        # frames.
+        self.assertGreater(
+            len(frames), 1, f"expected multiple streamed frames, got {len(frames)}"
+        )
+        for frame in frames:
+            self.assertGreater(len(frame), 0)
+
+        health = requests.get(f"{self.base_url}/health", timeout=10)
+        self.assertEqual(health.status_code, 200)
+
+    def test_non_stream_generate_completes(self):
         request = _make_generate_request(
             text="The capital of France is",
             max_new_tokens=8,
