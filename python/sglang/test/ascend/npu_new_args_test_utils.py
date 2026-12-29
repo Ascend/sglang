@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
@@ -175,6 +176,15 @@ def png_data_url(color=(0, 0, 255), size=(448, 448)):
     return "data:image/png;base64," + base64.b64encode(png_bytes(color, size)).decode()
 
 
+@lru_cache(maxsize=1)
+def large_png_bytes(size=(1024, 1024)):
+    """A noise PNG that stays above 1 MiB, since noise does not compress."""
+    image = Image.frombytes("RGB", size, os.urandom(size[0] * size[1] * 3))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 class _MediaHandler(BaseHTTPRequestHandler):
     png = png_bytes()
 
@@ -185,6 +195,13 @@ class _MediaHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(self.png)))
             self.end_headers()
             self.wfile.write(self.png)
+        elif self.path.startswith("/large.png"):
+            body = large_png_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path.startswith("/slow.png"):
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
@@ -202,7 +219,7 @@ class _MediaHandler(BaseHTTPRequestHandler):
 
 
 class LocalMediaServer:
-    """Loopback HTTP server serving `/fast.png` and a slow `/slow.png`."""
+    """Loopback HTTP server serving `/fast.png`, `/large.png` and a slow `/slow.png`."""
 
     def __init__(self):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _MediaHandler)

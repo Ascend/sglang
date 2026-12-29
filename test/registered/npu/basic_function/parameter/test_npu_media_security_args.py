@@ -3,7 +3,9 @@
 Args under test (all consumed by ``sglang/srt/multimodal/media_io.py``):
 
 * ``--allow-private-media-hosts``
+* ``--allowed-media-domains``
 * ``--allowed-local-media-paths``
+* ``--media-url-max-file-size-mb``
 * ``--media-url-timeout``
 * ``--allow-local-media-files`` / ``--no-allow-local-media-files``
 
@@ -144,6 +146,50 @@ class TestNpuMediaAllowedLocalPaths(_MediaCase):
             self._assert_rejected(self._ask(pathlib.Path(link).as_uri()))
         finally:
             os.remove(link)
+
+
+class TestNpuMediaAllowedDomains(_MediaCase):
+    """An allowlisted host is fetched even though it resolves to a private IP;
+    every other host is rejected, and local files are disabled."""
+
+    @classmethod
+    def build_media_args(cls):
+        return ["--allowed-media-domains", "127.0.0.1"]
+
+    def test_allowlisted_host_accepted(self):
+        # Allowlisting a host is the operator opting in to fetch from it, so no
+        # --allow-private-media-hosts is needed for this loopback URL.
+        self._assert_accepted(self._ask(f"{self.media_base_url}/fast.png"))
+
+    def test_other_host_rejected(self):
+        # `localhost` reaches the same server, but only 127.0.0.1 is allowlisted.
+        other_host_url = self.media_base_url.replace("127.0.0.1", "localhost")
+        self._assert_rejected(self._ask(f"{other_host_url}/fast.png"))
+
+    def test_cloud_metadata_url_rejected(self):
+        self._assert_rejected(self._ask(CLOUD_METADATA_URL))
+
+    def test_local_file_disabled(self):
+        # Local media access is disabled once a domain allowlist is configured.
+        self._assert_rejected(self._ask(pathlib.Path(self.allowed_png).as_uri()))
+
+
+class TestNpuMediaUrlMaxFileSize(_MediaCase):
+    """One remote download may not exceed --media-url-max-file-size-mb."""
+
+    @classmethod
+    def build_media_args(cls):
+        return [
+            "--allow-private-media-hosts",
+            "--media-url-max-file-size-mb",
+            "1",
+        ]
+
+    def test_small_download_accepted(self):
+        self._assert_accepted(self._ask(f"{self.media_base_url}/fast.png"))
+
+    def test_large_download_rejected(self):
+        self._assert_rejected(self._ask(f"{self.media_base_url}/large.png"))
 
 
 if __name__ == "__main__":
