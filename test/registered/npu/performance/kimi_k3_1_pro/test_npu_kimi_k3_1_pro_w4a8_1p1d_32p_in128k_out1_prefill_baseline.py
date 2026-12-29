@@ -224,6 +224,7 @@ class TestNPUKimiK3_1ProW4A8_1P1D_32P_In128k_Out1_Prefill(
     num_prompts = 16
     random_range_ratio = 1
     expected_successful_requests = 16
+    disable_flush_cache = True
 
     @classmethod
     def setUpClass(cls):
