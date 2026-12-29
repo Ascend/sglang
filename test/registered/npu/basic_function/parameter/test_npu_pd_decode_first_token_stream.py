@@ -82,6 +82,22 @@ class _FirstTokenStreamBase(NpuPDServerMixin, PDDisaggregationServerBase):
         info = self.get_server_info(self.decode_url)
         self.assertEqual(info["disaggregation_decode_first_token_stream"], self.mode)
 
+    def _reassemble(self, chunks):
+        """Rebuild the full text from the streamed frames.
+
+        Each frame carries the whole text so far unless the server runs with
+        ``--incremental-streaming-output``, where a frame only carries the new
+        text.
+        """
+        if self.get_server_info(self.decode_url)["incremental_streaming_output"]:
+            return "".join(chunks)
+        for previous, current in zip(chunks, chunks[1:]):
+            self.assertTrue(
+                current.startswith(previous),
+                "a streamed frame went backwards, so a token was lost or repeated",
+            )
+        return chunks[-1]
+
     def test_streamed_output_matches_non_streamed(self):
         response = self.generate(PROMPT)
         self.assertEqual(response.status_code, 200, response.text)
@@ -89,18 +105,17 @@ class _FirstTokenStreamBase(NpuPDServerMixin, PDDisaggregationServerBase):
         chunks, meta_info = self._stream(PROMPT)
         # Holding the prefill token back must not drop or duplicate it.
         self.assertTrue(chunks, "the stream carried no text")
-        self.assertEqual("".join(chunks), body["text"])
+        self.assertEqual(self._reassemble(chunks), body["text"])
         self.assertEqual(
             meta_info.get("completion_tokens"),
             body["meta_info"]["completion_tokens"],
         )
-        self.assertTrue(body["text"].startswith(chunks[0]))
         self.assert_engines_healthy()
 
     def test_request_finishing_at_admission_is_streamed(self):
         # A request that finishes at admission is sent there in both modes.
         chunks, meta_info = self._stream(PROMPT, max_new_tokens=1)
-        self.assertTrue("".join(chunks), "the stream carried no text")
+        self.assertTrue(self._reassemble(chunks), "the stream carried no text")
         self.assertEqual(meta_info.get("completion_tokens"), 1)
         self.assert_engines_healthy()
 
