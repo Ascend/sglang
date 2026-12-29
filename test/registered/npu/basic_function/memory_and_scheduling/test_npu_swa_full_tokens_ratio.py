@@ -42,9 +42,8 @@ _MIMO_BASE_ARGS = [
     4,
     8,
     16,
-    "--dp-size",
+    "--attn-dp-size",
     4,
-    "--enable-dp-attention",
     "--enable-dp-lm-head",
     "--quantization",
     "modelslim",
@@ -86,6 +85,7 @@ _MIMO_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_DEEPEP_BF16_DISPATCH": "0",
     "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
+    "DEEPEP_HYBRID_DEPLOYMENT": "1",
 }
 
 _POOL_LOG_PATTERN = re.compile(
