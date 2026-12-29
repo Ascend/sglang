@@ -220,6 +220,7 @@ class TestNPUKimiK3_1ProW4A8_1P1D_32P_In128k_Out1_Prefill(
     num_prompts = 16
     random_range_ratio = 1
     expected_successful_requests = 16
+    disable_flush_cache = True
 
     def test_npu_kimi_k3_1_pro_w4a8_1p1d_32p_in128k_out1_prefill(self):
         """Run NPU performance test for Kimi-K3.1-Pro-w4a8 PD separation 1p1d 32p"""

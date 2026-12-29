@@ -1255,6 +1255,7 @@ class TestNpuPerformanceTestCaseBase(CustomTestCase):
     dp = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
+    disable_flush_cache = False
 
     @classmethod
     def _get_tc_name(cls):
@@ -1472,7 +1473,7 @@ class TestNpuPerformanceTestCaseBase(CustomTestCase):
             if (
                 self.dataset_name == "generated-shared-prefix"
                 and self.pop_sglang_is_in_ci_for_gsp
-            ):
+            ) or self.disable_flush_cache:
                 bench_env = os.environ.copy()
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
@@ -1513,6 +1514,7 @@ class TestNpuPerfMultiNodePdMixTestCaseBase(PdMixNodeMixin, CustomTestCase):
     dp = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
+    disable_flush_cache = False
 
     @retry()
     @check_role(allowed_roles=["master", "worker"])
@@ -1563,7 +1565,7 @@ class TestNpuPerfMultiNodePdMixTestCaseBase(PdMixNodeMixin, CustomTestCase):
             if (
                 self.dataset_name == "generated-shared-prefix"
                 and self.pop_sglang_is_in_ci_for_gsp
-            ):
+            ) or self.disable_flush_cache:
                 bench_env = os.environ.copy()
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
@@ -1604,6 +1606,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
     prefix_num = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
+    disable_flush_cache = False
 
     @retry()
     @check_role(allowed_roles=["router"])
@@ -1655,7 +1658,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
             if (
                 self.dataset_name == "generated-shared-prefix"
                 and self.pop_sglang_is_in_ci_for_gsp
-            ):
+            ) or self.disable_flush_cache:
                 bench_env = os.environ.copy()
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
