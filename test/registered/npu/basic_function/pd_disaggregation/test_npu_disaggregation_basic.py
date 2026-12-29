@@ -647,7 +647,7 @@ class TestDisaggregationPauseResumePrefillLeak(DisaggregationTestBase):
                     pass
                 seq += 1
 
-        async def _post(session,url,json_data,admin=False):
+        async def _post(session, url, json_data, admin=False):
             headers = dict(ADMIN_HEADERS_FOR_TEST) if admin else None
             async with session.post(
                 url,

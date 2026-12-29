@@ -46,7 +46,7 @@ class TestEnableMixedChunk(CustomTestCase):
             "ascend",
             "--chunked-prefill-size",
             "4096",
-            "--disable-radix-cache"
+            "--disable-radix-cache",
         ]
         if enable_mixed_chunk:
             other_args.append("--enable-mixed-chunk")
