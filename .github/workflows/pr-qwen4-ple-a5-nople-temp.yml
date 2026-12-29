@@ -4,16 +4,8 @@ name: PR Qwen4 PLE A5 no-PLE (TEMP)
 # isolate whether the HCCL/stream timeout is PLE-specific. Removed before merge.
 
 on:
-  pull_request:
-    branches:
-      - testcases-261230
-    paths:
-      - ".github/workflows/pr-qwen4-ple-a5-nople-temp.yml"
-      - "test/registered/npu/basic_function/offloading/test_npu_ple_offload_e2e_a5.py"
-
-concurrency:
-  group: pr-qwen4-ple-a5-nople-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # TEMP: dispatch-only; no-PLE diagnostic already completed.
+  workflow_dispatch:
 
 jobs:
   pr-qwen4-ple-a5-nople:
