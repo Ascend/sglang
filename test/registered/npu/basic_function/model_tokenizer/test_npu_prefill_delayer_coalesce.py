@@ -54,9 +54,18 @@ _WAIT_LE5_RE = re.compile(
     r"[^}]*\}\s+(\S+)$",
     re.M,
 )
+_WAIT_LE0_RE = re.compile(
+    r"^sglang:prefill_delayer_wait_forward_passes_bucket\{[^}]*le=\"0(?:\.0)?\""
+    r"[^}]*\}\s+(\S+)$",
+    re.M,
+)
 _WAIT_COUNT_RE = re.compile(
     r"^sglang:prefill_delayer_wait_forward_passes_count(?:\{[^}]*\})?\s+(\S+)$",
     re.M,
+)
+_OUTCOME_RE_TEMPLATE = (
+    r'^sglang:prefill_delayer_outcomes_total\{[^}]*output_reason="%s"[^}]*\}'
+    r"\s+(\S+)$"
 )
 
 
@@ -133,21 +142,44 @@ class _CoalesceServerTestBase(CustomTestCase):
     def _wait_forward_passes_counts(self):
         metrics = self._metrics()
         within = sum(float(v) for v in _WAIT_LE5_RE.findall(metrics))
+        zero = sum(float(v) for v in _WAIT_LE0_RE.findall(metrics))
         total = sum(float(v) for v in _WAIT_COUNT_RE.findall(metrics))
-        return within, total
+        return within, zero, total
+
+    def _outcome_count(self, reason: str) -> float:
+        pattern = re.compile(_OUTCOME_RE_TEMPLATE % re.escape(reason), re.M)
+        return sum(float(v) for v in pattern.findall(self._metrics()))
+
+    def _assert_reason_delta(self, reason: str, baseline: float, timeout: float = 10.0):
+        """At least one new release with `reason` must happen during the burst."""
+        deadline = time.time() + timeout
+        delta = 0.0
+        while time.time() < deadline:
+            delta = self._outcome_count(reason) - baseline
+            if delta > 0:
+                break
+            time.sleep(0.5)
+        self.assertGreater(
+            delta,
+            0,
+            f'expected new output_reason="{reason}" releases during the burst, '
+            "but the counter did not grow",
+        )
 
     def _assert_wait_forward_passes_within_five(self, baseline):
-        """At least one burst prefill must have been released within 5 forward
-        passes. Default stall_ticks=10 cannot release within <=5 passes, while
-        stall_ticks=1 typically does; use deltas against `baseline` so warmup/
-        probe samples (wait=0) are excluded, and tolerate straggling request
-        arrivals causing some releases to accumulate more hold ticks."""
+        """At least one burst prefill must be released within 5 forward passes,
+        excluding zero-wait samples (e.g. a `no_decode` release). Default
+        stall_ticks=10 cannot release the burst within <=5 passes, while
+        stall_ticks=1 releases it after 1; use deltas against `baseline` so
+        warmup samples are excluded, and subtract the le=0 delta so zero-wait
+        samples cannot satisfy the short-wait assertion."""
         deadline = time.time() + 10.0
-        base_within, base_total = baseline
-        within = total = 0.0
+        base_within, base_zero, base_total = baseline
+        within = zero = total = 0.0
         while time.time() < deadline:
-            cur_within, cur_total = self._wait_forward_passes_counts()
+            cur_within, cur_zero, cur_total = self._wait_forward_passes_counts()
             within = cur_within - base_within
+            zero = cur_zero - base_zero
             total = cur_total - base_total
             if total > 0:
                 break
@@ -156,10 +188,10 @@ class _CoalesceServerTestBase(CustomTestCase):
             total, 0, "no burst prefill wait_forward_passes samples observed"
         )
         self.assertGreater(
-            within,
+            within - zero,
             0,
             "no burst prefill was released within <=5 forward passes "
-            f"(delta within le=5={within}, total={total}); "
+            f"(delta le=5={within}, le=0={zero}, total={total}); "
             "default stall_ticks=10 would cause this",
         )
 
@@ -173,6 +205,7 @@ class _CoalesceServerTestBase(CustomTestCase):
         decode_prompt: str = LONG_PROMPT,
         decode_tokens: int = 512,
         decode_lead_sleep: float = 0.5,
+        on_decode_started=None,
     ):
         """Prime running decode work, then submit a burst of prefill requests."""
         workers = decode_count + prefill_count
@@ -191,7 +224,11 @@ class _CoalesceServerTestBase(CustomTestCase):
                 )
                 for _ in range(decode_count)
             ]
+            # The decode requests' initial prefills (released as `no_decode`,
+            # wait=0) are done by now and they are actively decoding.
             time.sleep(decode_lead_sleep)
+            if on_decode_started is not None:
+                on_decode_started()
             prefill_futures = [
                 executor.submit(send_prefill, prefill_prompt, prefill_tokens)
                 for _ in range(prefill_count)
@@ -325,16 +362,25 @@ class TestPrefillDelayerCoalesceStallTicks(_CoalesceServerTestBase):
     def test_stall_release_reason(self):
         # Long decode window so the default stall_ticks=10 would also fire; the
         # wait histogram delta assertion below checks at least one release
-        # waited <= 5 passes, which default stall_ticks=10 cannot produce.
-        baseline = self._wait_forward_passes_counts()
+        # waited 1..5 passes, which default stall_ticks=10 cannot produce.
+        # Baselines are captured once the decode requests are actively decoding,
+        # so their initial prefills (released as `no_decode`, wait=0) are not
+        # counted as burst samples.
+        baselines = {}
+
+        def capture_baselines():
+            baselines["wait"] = self._wait_forward_passes_counts()
+            baselines["stall"] = self._outcome_count("stall")
+
         self._run_decode_then_prefills(
             decode_count=4,
             prefill_count=6,
             decode_prompt=DECODE_PROMPT,
+            on_decode_started=capture_baselines,
         )
 
-        self._assert_reason_in_metrics("stall")
-        self._assert_wait_forward_passes_within_five(baseline)
+        self._assert_reason_delta("stall", baselines["stall"])
+        self._assert_wait_forward_passes_within_five(baselines["wait"])
 
 
 class TestPrefillDelayerCoalesceTtftTicks(_CoalesceServerTestBase):
