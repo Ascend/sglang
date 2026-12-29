@@ -1,14 +1,11 @@
 name: Full Test (NPU)
 
 on:
-  # TEMP (PR validation only): rerun the reviewed server-arg tests inside the
-  # real full-test-1/4-npu-a3 jobs on a PR to testcases-261230.
-  pull_request:
-    branches:
-      - testcases-261230
-    paths:
-      - ".github/workflows/full-test-npu.yml"
-      - "test/registered/npu/**"
+#  pull_request:
+#    branches:
+#      - main
+#    paths:
+#      - ".github/workflows/full-test-npu.yml"
   workflow_dispatch:
     inputs:
       ref:
@@ -64,11 +61,6 @@ jobs:
           fi
 
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
-          # TEMP (PR validation only): pull_request carries no dispatch inputs,
-          # so run only the two suites the reviewed server-arg tests register to.
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            JOB_FILTER="full-test-1-npu-a3,full-test-4-npu-a3"
-          fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
 
           # Validate job_filter tokens: "full-*" ids must exist here; "nightly-*"
@@ -96,8 +88,7 @@ jobs:
           echo "nightly_job_filter=${NIGHTLY_JOB_FILTER}" | tee -a $GITHUB_OUTPUT
 
           if [ -z "${{ inputs.image_a3 }}" ]; then
-            # TEMP (PR validation only): the image the server-arg tests were last verified on.
-            echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-20261222" >> $GITHUB_OUTPUT
+            echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3" >> $GITHUB_OUTPUT
           else
             echo "image_a3=${{ inputs.image_a3 }}" >> $GITHUB_OUTPUT
           fi
@@ -135,8 +126,7 @@ jobs:
 
   full-test-1-npu-a3:
     name: full-test-1-npu-a3
-    # TEMP (PR validation only): also allow pull_request on Ascend testcases-261230.
-    if: ${{ (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-1-npu-a3,')) }}
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-1-npu-a3,')) }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -146,14 +136,9 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
-      # TEMP (PR validation only): pull_request has no dispatch inputs, so pin
-      # the image's sglang (the checkout's python/sglang/test is still overlaid).
-      use_image_sglang: true
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
-      # TEMP (PR validation only): only the reviewed media test.
-      only_tests: |
-        test/registered/npu/basic_function/parameter/test_npu_media_security_args.py
     secrets: inherit
 
   full-test-2-npu-a3:
@@ -175,8 +160,7 @@ jobs:
 
   full-test-4-npu-a3:
     name: full-test-4-npu-a3
-    # TEMP (PR validation only): also allow pull_request on Ascend testcases-261230.
-    if: ${{ (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-4-npu-a3,')) }}
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-4-npu-a3,')) }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -186,15 +170,9 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
-      # TEMP (PR validation only): pull_request has no dispatch inputs, so pin
-      # the image's sglang (the checkout's python/sglang/test is still overlaid).
-      use_image_sglang: true
+      use_image_sglang: ${{ inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
-      # TEMP (PR validation only): only the reviewed PD decode tests.
-      only_tests: |
-        test/registered/npu/basic_function/parameter/test_npu_pd_decode_radix_prompt_only.py
-        test/registered/npu/basic_function/parameter/test_npu_pd_decode_retraction_backup.py
     secrets: inherit
 
   full-test-8-npu-a3:
