@@ -211,6 +211,19 @@ class _MediaHandler(BaseHTTPRequestHandler):
                 self.wfile.write(self.png[index : index + 1])
                 self.wfile.flush()
                 time.sleep(0.2)
+        elif self.path.startswith("/medium.png"):
+            # Complete the body in about 2 s: inside the 3 s default image
+            # download budget, outside a 1 s --media-url-timeout budget, so it
+            # tells the two apart.
+            step = max(1, len(self.png) // 10)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(self.png)))
+            self.end_headers()
+            for start in range(0, len(self.png), step):
+                self.wfile.write(self.png[start : start + step])
+                self.wfile.flush()
+                time.sleep(0.2)
         else:
             self.send_error(404)
 
@@ -219,7 +232,7 @@ class _MediaHandler(BaseHTTPRequestHandler):
 
 
 class LocalMediaServer:
-    """Loopback HTTP server serving `/fast.png`, `/large.png` and a slow `/slow.png`."""
+    """Loopback HTTP server serving `/fast.png`, `/large.png`, `/slow.png` and `/medium.png`."""
 
     def __init__(self):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _MediaHandler)

@@ -31,7 +31,7 @@ from sglang.test.ascend.npu_new_args_test_utils import (
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 
-register_npu_ci(est_time=1200, suite="full-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=1500, suite="full-test-1-npu-a3", nightly=True)
 
 CLOUD_METADATA_URL = "http://169.254.169.254/latest/meta-data/"
 
@@ -114,6 +114,26 @@ class TestNpuMediaPrivateHostsAndTimeout(_MediaCase):
         # The 1 s budget must cut the download off well before the handler
         # finishes dripping its body.
         self.assertLess(elapsed, 30)
+
+    def test_medium_download_times_out(self):
+        # The body completes in about 2 s, which the default image download
+        # budget accepts, so only --media-url-timeout 1 can reject it. The
+        # default-budget control is TestNpuMediaPrivateHostsDefaultTimeout.
+        self._assert_rejected(self._ask(f"{self.media_base_url}/medium.png"))
+
+
+class TestNpuMediaPrivateHostsDefaultTimeout(_MediaCase):
+    """Control for the class above: same URLs on the default download budget."""
+
+    @classmethod
+    def build_media_args(cls):
+        return ["--allow-private-media-hosts"]
+
+    def test_private_host_url_allowed(self):
+        self._assert_accepted(self._ask(f"{self.media_base_url}/fast.png"))
+
+    def test_medium_download_accepted_by_default_timeout(self):
+        self._assert_accepted(self._ask(f"{self.media_base_url}/medium.png"))
 
 
 class TestNpuMediaDisallowLocalFiles(_MediaCase):

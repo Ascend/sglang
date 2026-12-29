@@ -7,6 +7,8 @@ with a backup the retracted request is restored and still finishes, with
 without a KV backup. Retry later.").
 """
 
+import re
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
@@ -24,8 +26,13 @@ RETRACT_ENV = {
     "SGLANG_TEST_RETRACT_INTERVAL": "8",
 }
 
-# Logged by the decode scheduler whenever the forced retraction fires.
+# Logged by the decode scheduler whenever the forced retraction fires. The
+# scheduler also logs it when nothing was retracted: `retract_decode` always
+# keeps one request, so a batch that holds a single request retracts none.
 FORCED_RETRACTION_MARKER = "Testing retraction."
+RETRACTED_REQUESTS_PATTERN = re.compile(
+    r"Testing retraction\. #retracted_reqs: [1-9]\d*"
+)
 
 NO_BACKUP_MESSAGE = "without a KV backup"
 
@@ -40,16 +47,33 @@ class _RetractionBackupBase(NpuPDServerMixin, PDDisaggregationServerBase):
     # Capture the decode log so tests can prove the forced retraction ran.
     capture_per_side_logs = True
 
+    def _decode_log(self):
+        return self._decode_stdout_buf.getvalue() + self._decode_stderr_buf.getvalue()
+
     def _assert_forced_retraction_happened(self):
-        log = self._decode_stdout_buf.getvalue() + self._decode_stderr_buf.getvalue()
         self.assertIn(
             FORCED_RETRACTION_MARKER,
-            log,
+            self._decode_log(),
             "SGLANG_TEST_RETRACT never forced a decode retraction",
         )
 
+    def _assert_requests_were_retracted(self):
+        # Only for the backup classes: with `none` the victim is aborted
+        # instead of retracted, so the scheduler still reports 0 retracted.
+        self.assertRegex(
+            self._decode_log(),
+            RETRACTED_REQUESTS_PATTERN,
+            "no decode request was actually retracted, so the backup path never ran",
+        )
+
     def _run_requests(self, count=4):
+        # Release every request at once: a decode batch holding a single
+        # request is never retracted, which would leave the backup path
+        # untested.
+        barrier = threading.Barrier(count)
+
         def send(index):
+            barrier.wait(timeout=60)
             return self.generate(
                 f"Request {index}: explain why the sky is blue in detail. " * 4,
                 max_new_tokens=96,
@@ -82,8 +106,10 @@ class TestNpuPdRetractionBackupCpuTensor(_RetractionBackupBase):
         for status, text in self._run_requests():
             self.assertEqual(status, 200, text)
         # Without this marker the 200s above could come from a run in which
-        # the forced retraction never actually happened.
+        # the forced retraction never actually happened, and without the
+        # retracted count they could come from a batch that retracted nothing.
         self._assert_forced_retraction_happened()
+        self._assert_requests_were_retracted()
         self.assert_engines_healthy()
 
 
@@ -103,8 +129,10 @@ class TestNpuPdRetractionBackupHostPool(_RetractionBackupBase):
         for status, text in self._run_requests():
             self.assertEqual(status, 200, text)
         # Without this marker the 200s above could come from a run in which
-        # the forced retraction never actually happened.
+        # the forced retraction never actually happened, and without the
+        # retracted count they could come from a batch that retracted nothing.
         self._assert_forced_retraction_happened()
+        self._assert_requests_were_retracted()
         self.assert_engines_healthy()
 
 
