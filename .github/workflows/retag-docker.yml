@@ -64,7 +64,7 @@ jobs:
         run: |
           # 源镜像（仅拉取）
           if [ "${{ inputs.source_platform }}" = "swr" ]; then
-            SOURCE_IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:${{ inputs.source_tag }}"
+            SOURCE_IMAGE="ascend-gy-4bm1ft.swr-pro.myhuaweicloud.com/base_image/ascend-ci/sglang:${{ inputs.source_tag }}"
           elif [ "${{ inputs.source_platform }}" = "quay" ]; then
             SOURCE_IMAGE="quay.io/ascend/sglang:${{ inputs.source_tag }}"
           elif [ "${{ inputs.source_platform }}" = "dockerhub" ]; then
@@ -73,7 +73,7 @@ jobs:
 
           # 目标镜像（推送）
           if [ "${{ inputs.target_platform }}" = "swr" ]; then
-            TARGET_IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:${{ inputs.target_tag }}"
+            TARGET_IMAGE="ascend-gy-4bm1ft.swr-pro.myhuaweicloud.com/base_image/ascend-ci/sglang:${{ inputs.target_tag }}"
           elif [ "${{ inputs.target_platform }}" = "quay" ]; then
             TARGET_IMAGE="quay.io/ascend/sglang:${{ inputs.target_tag }}"
           elif [ "${{ inputs.target_platform }}" = "dockerhub" ]; then
