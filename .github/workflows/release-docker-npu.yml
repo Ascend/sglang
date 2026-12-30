@@ -50,7 +50,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ascend-gy-4bm1ft.swr-pro.myhuaweicloud.com/base_image/base_image/ascend-ci/sglang
+          images: ascend-gy-4bm1ft.swr-pro.myhuaweicloud.com/base_image/ascend-ci/sglang
           tags: type=raw,value=${{ env.FULL_TAG }}
 
       - name: Log into SWR
@@ -98,7 +98,7 @@ jobs:
 
       - name: Create multi-arch manifest
         env:
-          IMAGE: ascend-gy-4bm1ft.swr-pro.myhuaweicloud.com/base_image/base_image/ascend-ci/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
+          IMAGE: ascend-gy-4bm1ft.swr-pro.myhuaweicloud.com/base_image/ascend-ci/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
         run: |
           docker buildx imagetools create \
             -t "${IMAGE}" \
@@ -119,7 +119,7 @@ jobs:
           - device_type: a3
           - device_type: 950
     with:
-      image: ascend-gy-4bm1ft.swr-pro.myhuaweicloud.com/base_image/base_image/ascend-ci/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
+      image: ascend-gy-4bm1ft.swr-pro.myhuaweicloud.com/base_image/ascend-ci/sglang:cann9.2.0-${{ matrix.device_type }}-${{ github.event.inputs.tag_suffix || 'main' }}
       dockerfile: docker/npu_cann9.2.0.Dockerfile
       build_args: |
         SGLANG_KERNEL_NPU_TAG=2026.12.0.post12
