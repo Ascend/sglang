@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_suffix:
-        description: 'tag后缀，如 B021, release20260810'
+        description: 'tag后缀，如 int-B060, ent-B060'
         required: false
         type: string
         default: 'nightly'
