@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 from sglang.test.ascend.test_ascend_utils import LLAMA_3_2_1B_INSTRUCT_WEIGHTS_PATH
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import (
@@ -92,11 +93,15 @@ class TestNpuMinFreeSlotsDelay(CustomTestCase):
             "--decode-log-interval",
             "1",
         ]
+        # flash_attention_qlens and paged_attention only ship arch22 kernels,
+        # so A5 (arch35) runs non-MLA attention through FIA.
+        env = {"ASCEND_USE_FIA": "1"} if is_ascend_950() else None
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=other_args,
+            env=env,
             return_stdout_stderr=(cls._out_log_file, cls._err_log_file),
         )
 

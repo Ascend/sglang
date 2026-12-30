@@ -203,9 +203,6 @@ KIMI_K3_DSPARK_MODEL_PATH = "/root/.cache/modelscope/hub/models/RadixArk/Kimi-K3
 KIMI_K3_1_PRO_W4A8_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/Eco-Tech/Kimi-K3.1-Pro-w4a8"
 )
-KIMI_K3_1_PRO_DFLASH_MODEL_PATH = (
-    "/root/.cache/modelscope/hub/models/RadixArk/Kimi-K3.1-Dflash2-Preview-v2"
-)
 GLM_4_6V_FLASH_MODEL_PATH = "/root/.cache/modelscope/hub/models/ZhipuAI/GLM-4.6V-Flash"
 QWEN3_VL_8B_THINKING_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/Qwen/Qwen3-VL-8B-Thinking"

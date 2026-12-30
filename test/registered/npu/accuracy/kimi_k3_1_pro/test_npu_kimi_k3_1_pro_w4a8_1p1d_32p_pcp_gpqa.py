@@ -6,7 +6,6 @@ from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
 )
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
-    KIMI_K3_1_PRO_DFLASH_MODEL_PATH,
     KIMI_K3_1_PRO_W4A8_MODEL_PATH,
 )
 from sglang.test.ascend.test_ascend_utils import (
@@ -49,18 +48,16 @@ KIMI_K3_1_PRO_PD_SEP_COMMON_ENVS = {
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "900",
     # P has CP but D has none: KV transfer must involve all CP ranks.
     "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
-    # DFLASH speculative decoding.
-    "SGLANG_RAGGED_VERIFY_MODE": "static",
     # Mooncake + TENT + MemFabric.
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
     "MF_TRANSFER_TIMEOUT": "10000",
     "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
+    "SGLANG_PP_LAYER_PARTITION": "24,23,23,23",
 }
 
 KIMI_K3_1_PRO_PD_SEP_PREFILL_ENVS = {
     **KIMI_K3_1_PRO_PD_SEP_COMMON_ENVS,
-    "SGLANG_PP_LAYER_PARTITION": "24,23,23,23",
     "DEEPEP_HCCL_BUFFSIZE": "2048",
     # Prefill uses normal dispatch; 0 disables the low-latency capacity check.
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "0",
@@ -69,30 +66,9 @@ KIMI_K3_1_PRO_PD_SEP_PREFILL_ENVS = {
 KIMI_K3_1_PRO_PD_SEP_DECODE_ENVS = {
     **KIMI_K3_1_PRO_PD_SEP_COMMON_ENVS,
     "DEEPEP_HCCL_BUFFSIZE": "256",
-    # Decode runs low-latency dispatch; capacity must cover the 8-request
-    # decode batch times the 8 verify tokens of DFLASH.
-    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
+    # Decode runs low-latency dispatch with capacity 16 per rank.
+    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
 }
-
-# DFLASH speculative decoding arguments shared by the prefill and decode
-# nodes. DFLASH is the only speculative algorithm supported by Kimi-K3.1
-# CP-TP group sharing on the PCP prefill node.
-KIMI_K3_1_PRO_PD_SEP_SPECULATIVE_ARGS = [
-    "--speculative-algorithm",
-    "DFLASH",
-    "--speculative-draft-model-path",
-    KIMI_K3_1_PRO_DFLASH_MODEL_PATH,
-    "--speculative-draft-model-quantization",
-    "unquant",
-    "--speculative-draft-attention-backend",
-    "ascend",
-    "--speculative-dflash-block-size",
-    8,
-    "--speculative-eagle-topk",
-    1,
-    "--linear-attn-verify-backend",
-    "triton",
-]
 
 KIMI_K3_1_PRO_PD_SEP_PREFILL_ARGS = [
     "--trust-remote-code",
@@ -161,7 +137,6 @@ KIMI_K3_1_PRO_PD_SEP_PREFILL_ARGS = [
     "--model-loader-extra-config",
     '{"enable_multithread_load": true}',
     "--enable-metrics",
-    *KIMI_K3_1_PRO_PD_SEP_SPECULATIVE_ARGS,
 ]
 
 KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
@@ -177,11 +152,11 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--quantization",
     "modelslim",
     "--tp-size",
-    32,
+    8,
     "--ep-size",
-    32,
+    8,
     "--pp-size",
-    1,
+    4,
     "--nnodes",
     2,
     "--disaggregation-mode",
@@ -189,7 +164,7 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--disaggregation-transfer-backend",
     "mooncake",
     "--shared-experts-tp-size",
-    32,
+    8,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
@@ -228,7 +203,6 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--model-loader-extra-config",
     '{"enable_multithread_load": true}',
     "--enable-metrics",
-    *KIMI_K3_1_PRO_PD_SEP_SPECULATIVE_ARGS,
 ]
 
 KIMI_K3_1_PRO_PD_SEP_MODEL_CONFIG = {

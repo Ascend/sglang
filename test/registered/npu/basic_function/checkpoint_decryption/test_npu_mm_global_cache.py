@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import openai
 import requests
 
+from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 from sglang.test.ascend.test_ascend_utils import (
     IMAGES_023_PATH,
     IMAGES_LOGO_PATH,
@@ -236,6 +237,10 @@ class TestNpuMmGlobalCache(CustomTestCase):
         # ASCEND_MF_STORE_URL; point it at the environment-provided MemFabric
         # ConfigStore so the store_url is not null when initializing the C++ engine.
         cls.test_env["ASCEND_MF_STORE_URL"] = "tcp://127.0.0.1:24667"
+        if is_ascend_950():
+            # paged_attention_mla only ships arch22 kernels; A5 (arch35) runs
+            # the MLA decode path through FIA.
+            cls.test_env["ASCEND_USE_FIA"] = "1"
 
         cls.encode_stdout = io.StringIO()
         cls.encode_stderr = io.StringIO()
