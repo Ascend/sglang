@@ -56,11 +56,11 @@ KIMI_K3_1_PRO_PD_SEP_COMMON_ENVS = {
     "MF_PROTOCOL": "device_sdma",
     "MF_TRANSFER_TIMEOUT": "10000",
     "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
-    "SGLANG_PP_LAYER_PARTITION": "24,23,23,23",
 }
 
 KIMI_K3_1_PRO_PD_SEP_PREFILL_ENVS = {
     **KIMI_K3_1_PRO_PD_SEP_COMMON_ENVS,
+    "SGLANG_PP_LAYER_PARTITION": "24,23,23,23",
     "DEEPEP_HCCL_BUFFSIZE": "2048",
     # Prefill uses normal dispatch; 0 disables the low-latency capacity check.
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "0",
@@ -177,11 +177,11 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--quantization",
     "modelslim",
     "--tp-size",
-    8,
+    32,
     "--ep-size",
-    8,
+    32,
     "--pp-size",
-    4,
+    1,
     "--nnodes",
     2,
     "--disaggregation-mode",
@@ -189,7 +189,7 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--disaggregation-transfer-backend",
     "mooncake",
     "--shared-experts-tp-size",
-    8,
+    32,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
