@@ -143,8 +143,16 @@ RUN set -eux; \
         --index-url "${TORCH_NPU_INDEX_URL}"
 
 ### Install MemFabric
-RUN ${PIP_INSTALL} memfabric-hybrid==1.5.0
-    TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
+RUN set -eux; \
+    case "${DEVICE_TYPE}" in \
+      950) MF_SOC_VERSION="A5" ;; \
+      a3)  MF_SOC_VERSION="A3" ;; \
+      *)   echo "Unsupported DEVICE_TYPE for mfcli kernel install: ${DEVICE_TYPE}" >&2; \
+           exit 1 ;; \
+    esac; \
+    ${PIP_INSTALL} "memfabric-hybrid==1.5.0"; \
+    command -v mfcli; \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "${MF_SOC_VERSION}"
 
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
 
