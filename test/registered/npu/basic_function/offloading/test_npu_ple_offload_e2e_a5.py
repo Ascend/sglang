@@ -1,4 +1,4 @@
-"""End-to-end NPU test for Qwen3.8-Flash-Next PLE offload parameters (A5, TP8).
+"""End-to-end NPU test for Qwen3.8-Flash-Next PLE offload parameters (A5, TP4).
 
 Covers:
 - --ple-offload-embedding
@@ -6,7 +6,9 @@ Covers:
 - --ple-offload-dir
 
 The launch recipe follows the developer-validated A5 configuration
-(Qwen3.8-Flash-Next BF16, TP=8, file-backed PLE table).
+(Qwen3.8-Flash-Next BF16, file-backed PLE table). TP4 is used on the A5
+runner because TP8 hits host-side graph-capture OOM with the ~95 GiB PLE
+table page cache, while TP4 passes with decode graph and PLE enabled.
 """
 
 import glob
@@ -56,7 +58,7 @@ MODEL_DOWNLOAD_CANDIDATES = [
 MODEL_MIN_FREE_BYTES = 360 * 1024**3
 PLE_MIN_FREE_BYTES = 120 * 1024**3
 PLE_ROUTE_LOG = "NPU PLE lookup route: uva (backend=file)"
-TP_SIZE = int(os.environ.get("PLE_E2E_TP_SIZE", "8"))
+TP_SIZE = 4
 
 
 def _has_config(path):
@@ -202,11 +204,9 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
     out_log = None
     err_log = None
     process = None
-    disable_ple = False
 
     @classmethod
     def setUpClass(cls):
-        cls.disable_ple = os.environ.get("PLE_E2E_DISABLE_PLE") == "1"
         cls.model_path = _ensure_model_path()
         _raise_memlock_limit()
         cls.ple_dir = _pick_ple_dir()
@@ -217,16 +217,6 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
         cls.err_log = open(
             os.path.join(cls.log_dir, "stderr.log"), "w+", encoding="utf-8"
         )
-        if os.environ.get("PLE_E2E_DISABLE_DECODE_GRAPH") == "1":
-            graph_args = ["--cuda-graph-backend-decode", "disabled"]
-        else:
-            graph_args = [
-                "--cuda-graph-max-bs-decode",
-                "4",
-                "--cuda-graph-bs-decode",
-                "2",
-                "4",
-            ]
         other_args = [
             "--trust-remote-code",
             "--attention-backend",
@@ -237,7 +227,11 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
             "bfloat16",
             "--mem-fraction-static",
             "0.85",
-            *graph_args,
+            "--cuda-graph-max-bs-decode",
+            "4",
+            "--cuda-graph-bs-decode",
+            "2",
+            "4",
             "--decode-log-interval",
             "1",
             "--disable-radix-cache",
@@ -253,15 +247,12 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
             "8192",
             "--max-prefill-tokens",
             "8192",
+            "--ple-offload-embedding",
+            "--ple-offload-backend",
+            "file",
+            "--ple-offload-dir",
+            cls.ple_dir,
         ]
-        if not cls.disable_ple:
-            other_args += [
-                "--ple-offload-embedding",
-                "--ple-offload-backend",
-                "file",
-                "--ple-offload-dir",
-                cls.ple_dir,
-            ]
         env = {
             **os.environ,
             "HCCL_BUFFSIZE": "200",
@@ -299,49 +290,48 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
         return cls.out_log.read() + "\n" + cls.err_log.read()
 
     def test_ple_offload_file_e2e(self):
-        if not self.disable_ple:
-            info = requests.get(f"{self.base_url}/server_info", timeout=60).json()
+        info = requests.get(f"{self.base_url}/server_info", timeout=60).json()
 
-            def _get_arg(name):
-                if name in info:
-                    return info[name]
-                for nest_key in ("server_args", "args", "launch_args"):
-                    nested = info.get(nest_key)
-                    if isinstance(nested, dict) and name in nested:
-                        return nested[name]
-                return None
+        def _get_arg(name):
+            if name in info:
+                return info[name]
+            for nest_key in ("server_args", "args", "launch_args"):
+                nested = info.get(nest_key)
+                if isinstance(nested, dict) and name in nested:
+                    return nested[name]
+            return None
 
-            self.assertIs(_get_arg("ple_offload_embedding"), True)
-            self.assertEqual(_get_arg("ple_offload_backend"), "file")
-            actual_ple_dir = _get_arg("ple_offload_dir")
-            self.assertIsNotNone(actual_ple_dir)
-            self.assertEqual(
-                os.path.realpath(str(actual_ple_dir)), os.path.realpath(self.ple_dir)
-            )
+        self.assertIs(_get_arg("ple_offload_embedding"), True)
+        self.assertEqual(_get_arg("ple_offload_backend"), "file")
+        actual_ple_dir = _get_arg("ple_offload_dir")
+        self.assertIsNotNone(actual_ple_dir)
+        self.assertEqual(
+            os.path.realpath(str(actual_ple_dir)), os.path.realpath(self.ple_dir)
+        )
 
-            deadline = time.time() + 120
+        deadline = time.time() + 120
+        log_content = self._read_logs()
+        while log_content.count(PLE_ROUTE_LOG) < TP_SIZE and time.time() < deadline:
+            time.sleep(5)
             log_content = self._read_logs()
-            while log_content.count(PLE_ROUTE_LOG) < TP_SIZE and time.time() < deadline:
-                time.sleep(5)
-                log_content = self._read_logs()
-            self.assertGreaterEqual(
-                log_content.count(PLE_ROUTE_LOG),
-                TP_SIZE,
-                f"Expected UVA route logs on all {TP_SIZE} TP ranks, got "
-                f"{log_content.count(PLE_ROUTE_LOG)}. Log tail:\n{log_content[-2000:]}",
-            )
+        self.assertGreaterEqual(
+            log_content.count(PLE_ROUTE_LOG),
+            TP_SIZE,
+            f"Expected UVA route logs on all {TP_SIZE} TP ranks, got "
+            f"{log_content.count(PLE_ROUTE_LOG)}. Log tail:\n{log_content[-2000:]}",
+        )
 
-            table_files = sorted(Path(self.ple_dir).glob("ple_table_*.bin"))
-            self.assertTrue(
-                table_files,
-                f"No ple_table_*.bin files generated under {self.ple_dir}",
-            )
-            self.assertTrue(
-                all(p.stat().st_size > 0 for p in table_files),
-                f"Empty ple_table_*.bin file found: {table_files}",
-            )
-            total_bytes = sum(p.stat().st_size for p in table_files)
-            print(f"PLE table files: {len(table_files)}, total bytes: {total_bytes}")
+        table_files = sorted(Path(self.ple_dir).glob("ple_table_*.bin"))
+        self.assertTrue(
+            table_files,
+            f"No ple_table_*.bin files generated under {self.ple_dir}",
+        )
+        self.assertTrue(
+            all(p.stat().st_size > 0 for p in table_files),
+            f"Empty ple_table_*.bin file found: {table_files}",
+        )
+        total_bytes = sum(p.stat().st_size for p in table_files)
+        print(f"PLE table files: {len(table_files)}, total bytes: {total_bytes}")
 
         response = requests.post(
             f"{self.base_url}/generate",
@@ -364,8 +354,6 @@ class TestNpuPleOffloadE2EA5(CustomTestCase):
         print(f"Generated text: {text[:200]}")
 
     def test_gsm8k_accuracy(self):
-        if self.disable_ple:
-            self.skipTest("PLE disabled diagnostic run")
         from sglang.test.run_eval import run_eval
 
         args = SimpleNamespace(

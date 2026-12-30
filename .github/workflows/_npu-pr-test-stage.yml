@@ -86,18 +86,6 @@ on:
         description: "The marker of this run's line in that reply comment."
         type: string
         default: ''
-      ple_e2e_disable_decode_graph:
-        description: 'TEMP (PR validation only): pass PLE_E2E_DISABLE_DECODE_GRAPH to the PLE e2e test.'
-        type: string
-        default: 'false'
-      ple_e2e_disable_ple:
-        description: 'TEMP (PR validation only): pass PLE_E2E_DISABLE_PLE to the PLE e2e test.'
-        type: string
-        default: 'false'
-      ple_e2e_tp_size:
-        description: 'TEMP (PR validation only): pass PLE_E2E_TP_SIZE to the PLE e2e test.'
-        type: string
-        default: '8'
 
 env:
   SKIP_PR_TEST_HEALTH_CHECK: ${{ inputs.skip_pr_test_health_check }}
@@ -118,10 +106,7 @@ jobs:
     runs-on: ${{ inputs.runner_config }}
     container:
       image: ${{ inputs.image }}
-      # TEMP (PR validation only): PLE file-backed table / UVA mapping needs
-      # large shared memory and unlimited memlock, matching the developer recipe.
-      options: --shm-size=160g --ulimit memlock=-1:-1
-    timeout-minutes: 600
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -288,8 +273,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp ~/.cache/modelscope/hub/datasets/otavia/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json /tmp || true
-          cp ~/.cache/modelscope/hub/datasets/tmp/test.jsonl /tmp || true
+          cp ~/.cache/modelscope/hub/datasets/otavia/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json /tmp
+          cp ~/.cache/modelscope/hub/datasets/tmp/test.jsonl /tmp
 
           USE_IMAGE_SGLANG="${{ inputs.use_image_sglang }}"
 
@@ -329,35 +314,15 @@ jobs:
           # The hicache_hash_cpp JIT build includes <openssl/sha.h>.
           apt-get install -y libssl-dev
 
-      - name: TEMP PLE env diagnostics
-        shell: bash
-        run: |
-          set -x
-          id
-          df -h / /tmp /dev/shm /root/.cache /root/.cache/modelscope /root/.cache/modelscope/hub /root/.cache/.cache 2>&1 || true
-          ls -l /dev/davinci* 2>&1 || true
-          npu-smi info 2>&1 | head -80 || true
-          mount | grep -Ei 'cache|modelscope|shm|tmp|weights' || true
-          ls -ld /root/.cache /root/.cache/modelscope /root/.cache/modelscope/hub /root/.cache/modelscope/hub/models 2>&1 || true
-          ls /root/.cache/modelscope/hub/models/Qwen 2>&1 | head -80 || true
-          ls -ld /mnt/paas/weights /home/weights 2>&1 || true
-          which modelscope || true
-          python3 -c "import modelscope; print('modelscope', modelscope.__version__)" 2>&1 || true
-          ulimit -a || true
-
       - name: Run test
         timeout-minutes: ${{ fromJson(inputs.run_timeout_minutes) }}
         env:
           TEST_LOG_DIR: /tmp/test-logs
           ONLY_TESTS: ${{ inputs.only_tests }}
-          PLE_E2E_DISABLE_DECODE_GRAPH: ${{ inputs.ple_e2e_disable_decode_graph }}
-          PLE_E2E_DISABLE_PLE: ${{ inputs.ple_e2e_disable_ple }}
-          PLE_E2E_TP_SIZE: ${{ inputs.ple_e2e_tp_size }}
         shell: bash
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.
           set -euo pipefail
-          ulimit -l unlimited || true
           mkdir -p "${TEST_LOG_DIR}"
 
           # Install missing python deps (skip if already importable).
@@ -380,13 +345,6 @@ jobs:
             ${PYTHON_FOR_SGLANG} -c "import ${pkg}" 2>/dev/null && { echo "${pkg}: available, skip"; continue; }
             install_pkg "${pkg}"
           done
-
-          # TEMP (PR validation only): B091 image predates pyproject_npu.toml
-          # dependencies meteorjson / opentelemetry-exporter-otlp.
-          ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null \
-            || install_pkg "meteorjson>=3.13.0,<4"
-          ${PYTHON_FOR_SGLANG} -c "import opentelemetry.exporter.otlp.proto.grpc.trace_exporter, opentelemetry.exporter.otlp.proto.http.trace_exporter" 2>/dev/null \
-            || install_pkg "opentelemetry-exporter-otlp"
 
           # Fallback for images that predate the pin in pyproject_npu.toml. Checking
           # the version, not the command, so a stale wheel is replaced rather than kept.
@@ -450,14 +408,10 @@ jobs:
         env:
           TEST_LOG_DIR: /tmp/test-logs
           ONLY_TESTS: ${{ inputs.only_tests }}
-          PLE_E2E_DISABLE_DECODE_GRAPH: ${{ inputs.ple_e2e_disable_decode_graph }}
-          PLE_E2E_DISABLE_PLE: ${{ inputs.ple_e2e_disable_ple }}
-          PLE_E2E_TP_SIZE: ${{ inputs.ple_e2e_tp_size }}
         shell: bash
         run: |
           # Fail fast on any command error, undefined variable, or pipe failure.
           set -euo pipefail
-          ulimit -l unlimited || true
           mkdir -p "${TEST_LOG_DIR}"
 
           # The key-path pass installs these when it runs; this step also runs
