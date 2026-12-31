@@ -200,7 +200,7 @@ def test_mla_kernel(
                 pack_gqa=pack_gqa,
                 qhead_per_kvhead=qhead_per_kvhead,
                 nheads_kv=nheads_kv,
-                has_cu_seqlens_q=varlen_q,
+                is_varlen_q=varlen_q,
                 disable_bitmask=disable_bitmask,
                 has_qk=has_qk,
             ),
@@ -215,9 +215,7 @@ def test_mla_kernel(
             mRowMax,
             **compile_kwargs,
             stream=stream,
-            # The interface compiles this kernel with its ptxas options; do the same.
-            options="--keep-ptx --keep-cubin --generate-line-info "
-            f"--ptxas-options '{FlashAttentionMLAForwardSm100.ptxas_options}'",
+            options="--keep-ptx --keep-cubin --generate-line-info",
         )
         dump_kernel_attributes(kernel)
         compile_cache[compile_key] = kernel
@@ -616,7 +614,6 @@ def benchmark_mla_kernel(
             mP=mP,
             mIndexTopk=mIndexTopk,
             stream=stream,
-            options=f"--ptxas-options '{FlashAttentionMLAForwardSm100.ptxas_options}'",
         )
         compile_cache[compile_key] = kernel
 

@@ -139,7 +139,7 @@ export const config = (() => {
       cmd += 'SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 ';
     }
 
-    cmd += 'sglang serve \\\n';
+    cmd += 'python -m sglang.launch_server \\\n';
 
     cmd += `  --model ${modelName}`;
 

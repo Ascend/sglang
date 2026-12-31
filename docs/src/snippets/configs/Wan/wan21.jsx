@@ -66,6 +66,7 @@ export const config = (() => {
       { id: "a3", label: "Ascend A3", vram: "2 NPUs / card", vendor: "npu" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
+    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

@@ -36,6 +36,7 @@ export const config = (() => {
     modelName: "SANA-WM",
     supportedHardware: ["cuda"],
     hardware: [{ id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" }],
+    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

@@ -2,15 +2,8 @@ import itertools
 import sys
 
 import pytest
-import sgl_kernel
 import torch
-
-if not hasattr(sgl_kernel, "topk_sigmoid"):
-    pytest.skip(
-        "This wheel does not build native topk_sigmoid", allow_module_level=True
-    )
-
-topk_sigmoid = sgl_kernel.topk_sigmoid
+from sgl_kernel import topk_sigmoid
 
 
 @pytest.fixture(autouse=True)

@@ -14,13 +14,12 @@ use bytes::Bytes;
 use crate::message::request::SchedulerRequest;
 
 /// ToSchedulerTx: TokenizerManager → scheduler `recv_requests`.
-/// Intake is the sole producer and the Python thread the sole consumer.
+/// Producers are Rust TM workers; the single consumer is the Python thread.
 /// Carries [`SchedulerRequest`] (scalar msgpack header + named buffers), not a
 /// single msgpack blob, so no tensor ever goes through msgpack or gets copied.
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub struct ToSchedulerTx {
     tx: flume::Sender<SchedulerRequest>,
-    cap: usize,
     priority_tx: flume::Sender<SchedulerRequest>,
     pushed: Arc<PushedCounters>,
 }
@@ -116,25 +115,9 @@ pub struct ToSchedulerRx {
     /// [`drain`]: ToSchedulerRx::drain
     stash: Mutex<Option<SchedulerRequest>>,
     /// Wakes a parked [`wait`](ToSchedulerRx::wait) without a request (see
-    /// [`ToSchedulerRx::waker`]); one slot, so wakes before a wait coalesce.
+    /// [`ToSchedulerRx::waker`]).
     wake_tx: flume::Sender<()>,
     wake_rx: flume::Receiver<()>,
-}
-
-/// Ends the scheduler's parked wait for requests at once, without a request
-/// to drain: for a state change, or work queued outside the request ring,
-/// that the scheduler must act on now rather than at its next idle wake-up.
-/// Wakes sent while the scheduler is not parked coalesce into one.
-#[derive(Clone)]
-pub struct SchedulerWaker(flume::Sender<()>);
-
-impl SchedulerWaker {
-    /// End the scheduler's parked wait, or its next one if it is not parked.
-    pub fn wake(&self) {
-        // Full: a wake is already pending. Disconnected: the scheduler side
-        // is gone, and there is nothing to wake.
-        let _ = self.0.try_send(());
-    }
 }
 
 impl ToSchedulerTx {
@@ -142,15 +125,7 @@ impl ToSchedulerTx {
     /// caller can fail the request rather than block a worker thread.
     #[inline]
     pub fn try_push(&self, msg: SchedulerRequest) -> bool {
-        (self.cap == 0 || self.tx.len() < self.cap) && self.tx.try_send(msg).is_ok()
-    }
-
-    pub fn push_ordered_abort(&self, msg: SchedulerRequest) -> bool {
-        if self.cap == 0 || self.tx.is_empty() {
-            self.push_priority(msg)
-        } else {
-            self.tx.send(msg).is_ok()
-        }
+        self.tx.try_send(msg).is_ok()
     }
 
     /// [`try_push`](Self::try_push) for a generation request of
@@ -258,10 +233,9 @@ impl ToSchedulerRx {
 
     /// A handle that ends a parked [`wait`](Self::wait) at once (returning
     /// `true`), for a state change the scheduler must act on without a request:
-    /// the listeners closing at the end of a drain, or an embedding package's
-    /// own queue for the scheduler.
-    pub fn waker(&self) -> SchedulerWaker {
-        SchedulerWaker(self.wake_tx.clone())
+    /// the listeners closing at the end of a drain.
+    pub fn waker(&self) -> flume::Sender<()> {
+        self.wake_tx.clone()
     }
 }
 
@@ -302,20 +276,14 @@ impl FromSchedulerRx {
     }
 }
 
-/// Intake enforces the ring limit for ordinary requests so ordered aborts
-/// can always join the same FIFO. Zero capacity remains a rendezvous.
+/// Build both halves of a bounded ring.
 pub fn to_scheduler(cap: usize) -> (ToSchedulerTx, ToSchedulerRx) {
-    let (tx, rx) = if cap == 0 {
-        flume::bounded(0)
-    } else {
-        flume::unbounded()
-    };
+    let (tx, rx) = flume::bounded(cap);
     let (priority_tx, priority_rx) = flume::unbounded();
-    let (wake_tx, wake_rx) = flume::bounded(1);
+    let (wake_tx, wake_rx) = flume::unbounded();
     (
         ToSchedulerTx {
             tx,
-            cap,
             priority_tx,
             pushed: Arc::default(),
         },
@@ -398,17 +366,6 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_bypasses_capacity_but_preserves_order_across_drains() {
-        let (tx, rx) = to_scheduler(1);
-        assert!(tx.try_push(msg(b"request")));
-        assert!(tx.push_ordered_abort(msg(b"abort")));
-        assert!(!tx.try_push(msg(b"full")));
-        assert_eq!(rx.drain(1)[0].header, b"request"[..]);
-        assert_eq!(rx.drain(1)[0].header, b"abort"[..]);
-        assert!(tx.try_push(msg(b"next")));
-    }
-
-    #[test]
     fn priority_lane_bypasses_full_request_ring() {
         let (tx, rx) = to_scheduler(1);
         assert!(tx.try_push(msg(b"request")));
@@ -432,26 +389,19 @@ mod tests {
         assert_eq!(rx.drain(1)[0].header, Bytes::from_static(b"abort"));
     }
 
-    /// The waker ends a parked `wait` without a message to drain; wakes sent
-    /// while nothing waits end only the next wait.
+    /// The waker ends a parked `wait` without a message to drain.
     #[test]
     fn waker_ends_a_parked_wait() {
         let (_tx, rx) = to_scheduler(8);
         let waker = rx.waker();
-        let parked = waker.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            parked.wake();
+            let _ = waker.send(());
         });
         let started = std::time::Instant::now();
         assert!(rx.wait(Duration::from_secs(5)));
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(rx.drain(16).is_empty());
-        for _ in 0..3 {
-            waker.wake();
-        }
-        assert!(rx.wait(Duration::from_secs(5)));
-        assert!(!rx.wait(Duration::from_millis(20)), "the wakes coalesced");
     }
 
     /// A full from_scheduler channel parks the producer until the consumer drains — the

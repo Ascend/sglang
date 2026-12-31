@@ -324,10 +324,9 @@ class GrammarManager:
         cacheable_invalid_idxs: set[int] = set()
 
         if self.pp_rank == 0:
-            # Poll for ready requests (always scan at least once so OS preemption
-            # or a zero interval cannot skip polling and return an empty set).
+            # Poll for ready requests
             start_time = time.perf_counter()
-            while True:
+            while time.perf_counter() - start_time < self.SGLANG_GRAMMAR_POLL_INTERVAL:
                 for i, req in enumerate(grammar_queue):
                     if i in ready_req_idxs:
                         continue
@@ -350,11 +349,7 @@ class GrammarManager:
                                 else:
                                     failed_req_idxs.add(i)
 
-                if (
-                    len(ready_req_idxs) == len(grammar_queue)
-                    or time.perf_counter() - start_time
-                    >= self.SGLANG_GRAMMAR_POLL_INTERVAL
-                ):
+                if len(ready_req_idxs) == len(grammar_queue):
                     break
 
                 # Sleep a bit to avoid busy waiting

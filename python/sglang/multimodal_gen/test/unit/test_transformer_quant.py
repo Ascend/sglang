@@ -48,14 +48,13 @@ sys.modules.setdefault("partial_json_parser.core.options", partial_json_parser_o
 
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
-    MergedColumnParallelLinear,
     ReplicatedLinear,
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.auto_round import (
     AutoRoundConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
     ComfyFp8Config,
     ComfyFullPrecisionFp8LinearMethod,
 )
@@ -71,7 +70,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_conf
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
     NunchakuConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
     ConvRotInt8ComfyKitchenLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
@@ -82,18 +81,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
     PrecisionRule,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     ModelOptFp8Config,
     ModelOptFp8LinearMethod,
     _prepare_nvfp4_weight_bytes,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
-    ModelOptFp8Config as FlatModelOptFp8Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
-    ModelOptFp8LinearMethod as FlatModelOptFp8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import (
     ComfyMXFP8LinearMethod,
@@ -134,7 +127,6 @@ from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weights.source import (
     filter_duplicate_precision_variant_safetensors,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits.flux import FluxSingleTransformerBlock
 from sglang.multimodal_gen.runtime.models.dits.flux_2 import (
     Flux2Transformer2DModel,
@@ -156,7 +148,6 @@ from sglang.srt.layers.quantization.bitsandbytes import (
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config as SRTFp8Config
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod as SRTFp8LinearMethod
-from sglang.srt.runtime_context import override_platform
 
 # convrot_int8 picks its kernel backend from the GPU; pin comfy_kitchen so these
 # cases do not depend on the runner.
@@ -195,7 +186,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
                 self.subTest(fnuz=fnuz),
                 patch(
                     "sglang.multimodal_gen.runtime.layers.quantization."
-                    "modelopt.config.is_fp8_fnuz",
+                    "modelopt_quant.is_fp8_fnuz",
                     return_value=fnuz,
                 ),
             ):
@@ -267,7 +258,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         )
 
         with patch(
-            "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config."
+            "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant."
             "requantize_with_max_scale",
             return_value=(torch.tensor(0.3), weight.clone()),
         ) as requantize:
@@ -278,234 +269,6 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         torch.testing.assert_close(
             layer.weight_scale, torch.full((6, 1), 0.3), rtol=0, atol=0
         )
-
-    def test_flat_modelopt_fp8_preserves_distinct_shard_scales(self):
-        """Fused flat ModelOpt FP8 keeps per-shard scales and rejects invalid ones."""
-        widths = [4, 1, 1]
-        weight = (
-            torch.arange(24, dtype=torch.float32).reshape(6, 4).to(torch.float8_e4m3fn)
-        )
-        scales = torch.tensor([0.125, 0.25, 0.5])
-        row_scales = scales.repeat_interleave(torch.tensor(widths)).view(-1, 1)
-        method = FlatModelOptFp8LinearMethod(FlatModelOptFp8Config())
-
-        for cutlass in (True, False):
-            with self.subTest(cutlass=cutlass):
-                method.cutlass_fp8_supported = cutlass
-                layer = torch.nn.Module()
-                method.create_weights(layer, 4, widths, 4, 6, torch.bfloat16)
-                layer.weight.data.copy_(weight)
-                layer.weight_scale.data.copy_(scales)
-                layer.input_scale.data.fill_(1.0)
-                method.process_weights_after_loading(layer)
-
-                torch.testing.assert_close(
-                    layer.weight.t().float() * layer.weight_scale,
-                    weight.float() * row_scales,
-                    rtol=0,
-                    atol=0,
-                )
-                torch.testing.assert_close(
-                    layer.weight_scale,
-                    row_scales if cutlass else torch.tensor(0.5),
-                    rtol=0,
-                    atol=0,
-                )
-                if cutlass:
-                    self.assertTrue(
-                        torch.equal(
-                            layer.weight.t().view(torch.uint8), weight.view(torch.uint8)
-                        )
-                    )
-
-        sentinel = torch.finfo(torch.float32).min
-        for bad_scales, pattern in (
-            ([0.125, sentinel, 0.5], "Missing FP8 weight_scale"),
-            ([0.125, 0.0, 0.5], "finite and positive"),
-            ([0.125, float("inf"), 0.5], "finite and positive"),
-            ([0.125, 0.5], "Expected 1 or 3"),
-        ):
-            with self.subTest(bad_scales=bad_scales):
-                layer.weight_scale = torch.nn.Parameter(
-                    torch.tensor(bad_scales, dtype=torch.float32), requires_grad=False
-                )
-                with self.assertRaisesRegex(ValueError, pattern):
-                    method.process_weights_after_loading(layer)
-
-    @staticmethod
-    def _make_fp8_layer(method, widths, k, w_s=None, in_s=None, dtype=torch.bfloat16):
-        method.cutlass_fp8_supported = True
-        if isinstance(method, Fp8LinearMethod):
-            method.use_marlin = False
-        layer = torch.nn.Module()
-        layer.output_sizes, layer.tp_size, layer.params_dtype = widths, 1, dtype
-        method.create_weights(layer, k, widths, k, sum(widths), dtype)
-        layer.weight.data.fill_(1.0)
-        if w_s is not None:
-            layer.weight_scale.data.copy_(torch.tensor(w_s, dtype=torch.float32))
-        if in_s is not None and layer.input_scale is not None:
-            layer.input_scale.data.copy_(torch.tensor(in_s, dtype=torch.float32))
-        return layer
-
-    def test_pertensor_fp8_bmm_routing_guards_shard_scales_and_alignment(self):
-        """BMM enables only on SM120 for aligned finite shared scales and valid
-        static activation scales across all three FP8 loaders, keeping [N, 1] scales."""
-        quant_pkg = "sglang.multimodal_gen.runtime.layers.quantization"
-        hf_cfg = ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
-        static_cfg = Fp8Config(
-            is_checkpoint_fp8_serialized=True, activation_scheme="static"
-        )
-        with (
-            override_platform(is_sm120=True),
-            patch(f"{quant_pkg}.modelopt.config.is_fp8_fnuz", return_value=False),
-            patch(f"{quant_pkg}.fp8._is_fp8_fnuz", False),
-            patch(
-                f"{quant_pkg}.modelopt.fp8.flashinfer_per_tensor_fp8_supported",
-                return_value=True,
-            ),
-        ):
-            for label, widths, k, w_s, in_s, expect_bmm in (
-                ("distinct_in", [16, 16], 32, [0.25, 0.25], [0.5, 0.75], True),
-                ("distinct_w", [16, 32], 32, [0.25, 0.5], [0.5, 0.5], False),
-                ("zero_in", [16, 16], 32, [0.25, 0.25], [0.5, 0.0], False),
-                ("unaligned_n", [150], 80, [0.25], [0.5], False),
-                ("unaligned_k", [32], 24, [0.25], [0.5], False),
-            ):
-                with self.subTest(case=label):
-                    method = ModelOptFp8LinearMethod(hf_cfg)
-                    layer = self._make_fp8_layer(method, widths, k, w_s, in_s)
-                    method.process_weights_after_loading(layer)
-                    self.assertIs(layer.use_flashinfer_bmm, expect_bmm)
-                    self.assertEqual(tuple(layer.weight_scale.shape), (sum(widths), 1))
-                    if label == "distinct_in":
-                        torch.testing.assert_close(
-                            layer.input_scale, torch.tensor(0.75), rtol=0, atol=0
-                        )
-
-            for platform_kw in (
-                {"is_sm90": True, "is_sm120": False},
-                {"is_sm100": True, "is_sm120": False},
-            ):
-                with (
-                    self.subTest(platform=platform_kw),
-                    override_platform(**platform_kw),
-                ):
-                    method = ModelOptFp8LinearMethod(hf_cfg)
-                    non_sm120 = self._make_fp8_layer(
-                        method, [32], 32, w_s=[0.25], in_s=[0.5]
-                    )
-                    method.process_weights_after_loading(non_sm120)
-                    self.assertFalse(non_sm120.use_flashinfer_bmm)
-
-            for cls, cfg in (
-                (ModelOptFp8LinearMethod, hf_cfg),
-                (FlatModelOptFp8LinearMethod, FlatModelOptFp8Config()),
-                (Fp8LinearMethod, static_cfg),
-            ):
-                for shard_id, expect_bmm in ((None, True), (0, False)):
-                    with self.subTest(cls=cls.__module__, shard_id=shard_id):
-                        method = cls(cfg)
-                        layer = self._make_fp8_layer(
-                            method, [16, 32], 32, in_s=[0.5, 0.5]
-                        )
-                        MergedColumnParallelLinear.weight_loader_v2(
-                            layer,
-                            layer.weight_scale,
-                            torch.tensor([0.25]),
-                            loaded_shard_id=shard_id,
-                        )
-                        if shard_id == 0 and cls is FlatModelOptFp8LinearMethod:
-                            with self.assertRaisesRegex(
-                                ValueError, "Missing FP8 weight_scale"
-                            ):
-                                method.process_weights_after_loading(layer)
-                        else:
-                            method.process_weights_after_loading(layer)
-                            self.assertIs(layer.use_flashinfer_bmm, expect_bmm)
-
-            dyn = Fp8LinearMethod(
-                Fp8Config(
-                    is_checkpoint_fp8_serialized=True, activation_scheme="dynamic"
-                )
-            )
-            dyn_layer = self._make_fp8_layer(dyn, [16, 32], 32, w_s=[0.25, 0.5])
-            dyn.process_weights_after_loading(dyn_layer)
-            self.assertFalse(dyn_layer.use_flashinfer_bmm)
-            torch.testing.assert_close(
-                dyn_layer.weight_scale,
-                torch.cat([torch.full((16, 1), 0.25), torch.full((32, 1), 0.5)]),
-                rtol=0,
-                atol=0,
-            )
-
-    def test_pertensor_fp8_apply_quality_tier_and_unwrap_contract(self):
-        """Only lossless requests dispatch to BMM with unwrapped plain tensors and
-        0-D weight_scale across ModelOpt and static FP8 loaders; exact keeps apply_fp8_linear."""
-        quant_pkg = "sglang.multimodal_gen.runtime.layers.quantization"
-        x = torch.zeros((2, 16), dtype=torch.float8_e4m3fn)
-
-        def _bmm_stub(
-            *, weight, weight_scale, input_scale, pre_quant_output_dtype, **_
-        ):
-            self.assertEqual(weight_scale.ndim, 0)
-            self.assertIs(pre_quant_output_dtype, torch.float16)
-            for t in (weight, weight_scale, input_scale):
-                self.assertIs(type(t), torch.Tensor)
-            return torch.ones(2, 32, dtype=torch.float16)
-
-        def _ref_stub(*, weight_scale, pre_quant_output_dtype, **_):
-            self.assertEqual(tuple(weight_scale.shape), (32, 1))
-            self.assertIs(pre_quant_output_dtype, torch.float16)
-            return torch.zeros(2, 32, dtype=torch.float16)
-
-        with (
-            override_platform(is_sm120=True),
-            patch(f"{quant_pkg}.modelopt.config.is_fp8_fnuz", return_value=False),
-            patch(f"{quant_pkg}.fp8._is_fp8_fnuz", False),
-            patch(
-                f"{quant_pkg}.modelopt.fp8.flashinfer_per_tensor_fp8_supported",
-                return_value=True,
-            ),
-            patch(
-                f"{quant_pkg}.modelopt.fp8.apply_fp8_linear_bmm_flashinfer",
-                side_effect=_bmm_stub,
-            ),
-        ):
-            for cls, cfg, ref_mod in (
-                (
-                    ModelOptFp8LinearMethod,
-                    ModelOptFp8Config(is_checkpoint_fp8_serialized=True),
-                    "modelopt.fp8",
-                ),
-                (
-                    Fp8LinearMethod,
-                    Fp8Config(
-                        is_checkpoint_fp8_serialized=True, activation_scheme="static"
-                    ),
-                    "fp8",
-                ),
-            ):
-                method = cls(cfg)
-                layer = self._make_fp8_layer(
-                    method, [32], 16, w_s=[0.25], in_s=[0.5], dtype=torch.float16
-                )
-                method.process_weights_after_loading(layer)
-                with (
-                    self.subTest(mod=ref_mod),
-                    torch.no_grad(),
-                    patch(
-                        f"{quant_pkg}.{ref_mod}.apply_fp8_linear", side_effect=_ref_stub
-                    ),
-                ):
-                    self.assertEqual(method.apply(layer, x).sum().item(), 0)
-                    batch = SimpleNamespace(
-                        sampling_params=SimpleNamespace(quality="lossless")
-                    )
-                    with set_forward_context(0, None, forward_batch=batch):
-                        self.assertEqual(method.apply(layer, x).sum().item(), 64)
-                    batch.sampling_params.quality = "exact"
-                    with set_forward_context(0, None, forward_batch=batch):
-                        self.assertEqual(method.apply(layer, x).sum().item(), 0)
 
     def test_modelopt_packed_layer_requires_consistent_shard_precision(self):
         prefix = "blocks.0.attn.to_qkv"
@@ -580,57 +343,20 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             ["to_q", "to_k", "to_v"],
         )
 
-    def test_qwen_fp4_merges_weights_and_scales_in_qkv_order(self):
-        mapping = get_param_names_mapping(
-            QwenImageTransformer2DModel.get_param_names_mapping_for_quant_config(
-                ModelOptFp4Config()
-            )
-        )
-        prefix = "transformer_blocks.2.attn"
-        projections = {
-            "to_qkv": ("to_q", "to_k", "to_v"),
-            "to_added_qkv": ("add_q_proj", "add_k_proj", "add_v_proj"),
-        }
-        source = {}
-        for group, names in enumerate(projections.values()):
-            for value, proj in enumerate(names, 1 + 3 * group):
-                name = f"{prefix}.{proj}"
-                source[f"{name}.weight"] = torch.full((2, 4), value, dtype=torch.uint8)
-                source[f"{name}.bias"] = torch.full((2,), value, dtype=torch.bfloat16)
-                source[f"{name}.weight_scale"] = torch.full(
-                    (2, 1), value, dtype=torch.float8_e4m3fn
-                )
-                source[f"{name}.weight_scale_2"] = torch.tensor(0.1 * value)
-                source[f"{name}.input_scale"] = torch.tensor(0.2 * value)
-
-        merged, _ = hf_to_custom_state_dict(source, mapping)
-        for target, names in projections.items():
-            for key in (
-                "weight",
-                "bias",
-                "weight_scale",
-                "weight_scale_2",
-                "input_scale",
-            ):
-                with self.subTest(target=target, key=key):
-                    parts = [source[f"{prefix}.{name}.{key}"] for name in names]
-                    expected = (
-                        torch.stack(parts) if parts[0].ndim == 0 else torch.cat(parts)
-                    )
-                    actual = merged[f"{prefix}.{target}.{key}"]
-                    self.assertEqual(actual.dtype, expected.dtype)
-                    self.assertTrue(torch.equal(actual.float(), expected.float()))
-
-    def test_qwen_unquantized_qkv_checkpoint_tensors_are_not_merged(self):
+    def test_qwen_non_fp8_qkv_checkpoint_tensors_are_not_merged(self):
         prefix = "transformer_blocks.0.attn"
         source_name = f"{prefix}.to_q.weight"
-        mapping = get_param_names_mapping(
-            QwenImageTransformer2DModel.get_param_names_mapping_for_quant_config(None)
-        )
-        target_name, merge_index, total_shards = mapping(source_name)
-        self.assertEqual(target_name, source_name)
-        self.assertIsNone(merge_index)
-        self.assertIsNone(total_shards)
+        for quant_config in (None, ModelOptFp4Config()):
+            with self.subTest(quant_config=quant_config):
+                mapping = get_param_names_mapping(
+                    QwenImageTransformer2DModel.get_param_names_mapping_for_quant_config(
+                        quant_config
+                    )
+                )
+                target_name, merge_index, total_shards = mapping(source_name)
+                self.assertEqual(target_name, source_name)
+                self.assertIsNone(merge_index)
+                self.assertIsNone(total_shards)
 
     def test_flux2_modelopt_fp8_qkv_checkpoint_tensors_are_merged(self):
         mapping = get_param_names_mapping(Flux2Transformer2DModel.param_names_mapping)
@@ -1017,7 +743,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         return_value=True,
     )
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen."
+        "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen."
         "_load_comfy_kitchen"
     )
     def test_inspect_minimax_h3_safetensors_detects_curve_and_comfy_format(
@@ -1248,7 +974,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         )
 
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a8."
+        "sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a8."
         "w4a8_int8_linear",
         new=object(),
     )
@@ -1311,7 +1037,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertFalse(_needs_device_weight_postprocess(config))
 
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a4."
+        "sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a4."
         "convrot_w4a4_linear",
         new=object(),
     )
@@ -1353,12 +1079,12 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         }
         with (
             patch(
-                "sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a4."
+                "sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a4."
                 "convrot_w4a4_linear",
                 new=object(),
             ),
             patch(
-                "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen."
+                "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen."
                 "_load_comfy_kitchen"
             ),
             patch(_CONVROT_JIT_AVAILABLE, return_value=False),
@@ -1388,7 +1114,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
 
     @patch(_CONVROT_JIT_AVAILABLE, return_value=False)
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen."
+        "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen."
         "_load_comfy_kitchen"
     )
     def test_serialized_kitchen_constructs_int8_weight_and_row_scale(self, _load, _jit):
@@ -2177,7 +1903,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertIsInstance(config, ModelOptFp4Config)
         with patch(
             "sglang.multimodal_gen.runtime.layers.quantization."
-            "modelopt.config.current_platform.get_device_capability",
+            "modelopt_quant.current_platform.get_device_capability",
             return_value=DeviceCapability(10, 0),
         ):
             self.assertIsInstance(
@@ -2190,7 +1916,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         with (
             patch(
                 "sglang.multimodal_gen.runtime.layers.quantization."
-                "convrot.kitchen._load_comfy_kitchen"
+                "convrot_int8_comfy_kitchen._load_comfy_kitchen"
             ),
             patch(_CONVROT_JIT_AVAILABLE, return_value=False),
         ):
@@ -2381,7 +2107,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         )
 
         with patch(
-            "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
+            "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant.current_platform.get_device_capability",
             return_value=DeviceCapability(10, 0),
         ):
             block = FluxSingleTransformerBlock(

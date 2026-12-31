@@ -144,7 +144,7 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 
 export ASCEND_USE_FIA=1
 
-sglang serve \
+python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \
@@ -220,7 +220,7 @@ For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend
 A quick performance benchmark with random input/output lengths:
 
 ```shell
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \

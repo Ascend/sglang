@@ -19,7 +19,6 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import dspark_quarot
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -124,12 +123,19 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         model_config=SimpleNamespace(hf_config=draft_hf),
         device=torch.device("cpu"),
         model=draft,
-        draft_attention_backend="ascend",
         capture_tail_hooks=[],
+    )
+    draft_worker = SimpleNamespace(
+        alloc_memory_pool=Mock(),
         init_attention_backends=Mock(),
         init_cuda_graphs=Mock(),
     )
-    alloc_pool = Mock()
+    bundle = SimpleNamespace(
+        draft_worker=draft_worker,
+        draft_model_runner=draft_runner,
+        draft_model=draft,
+        resolved_attention_backend="ascend",
+    )
     plan = (
         dspark_quarot.GlmDSparkQuaRotConfig("unused", 8, "unused") if quarot else None
     )
@@ -139,7 +145,7 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         # Check that worker startup keeps the plan scoped to draft building.
         assert dspark_quarot.get_glm_dspark_quarot_config() is plan
         draft._glm_dspark_quarot_config = plan
-        return draft_runner
+        return bundle
 
     config = CudaGraphConfig(
         decode=PhaseConfig(
@@ -186,8 +192,7 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
             dspark_worker_v2, "draft_tp_context", side_effect=lambda *_: nullcontext()
         ),
         patch.object(dspark_worker_v2, "get_dp_tp_group", return_value=group),
-        patch.object(dspark_worker_v2, "build_draft_model_runner", side_effect=build),
-        patch.object(dspark_worker_v2, "alloc_draft_runner_memory_pool", alloc_pool),
+        patch.object(dspark_worker_v2, "build_draft_tp_worker", side_effect=build),
         patch.object(
             dspark_quarot, "build_glm_dspark_quarot_config", return_value=plan
         ),
@@ -198,20 +203,17 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         assert worker.gamma == 3 and worker.verify_num_draft_tokens == 4
         assert not hasattr(target_runner, "attn_backend")
         assert not worker._compact_attention_dp
-        assert (worker._verify_epilogue is not None) == (
-            graph and mode in ("compact", "static")
-        )
+        assert (worker._verify_epilogue is not None) == (graph and mode == "compact")
         # Match the scheduler: memory pools precede backend initialization.
         worker.alloc_memory_pool()
-        alloc_pool.assert_called_once()
+        draft_worker.alloc_memory_pool.assert_called_once()
         draft_runner.token_to_kv_pool = SimpleNamespace()
-        target_runner.attn_backend = AttentionBackend()
-        target_runner.attn_backend.supports_ragged_verify_graph = True
+        target_runner.attn_backend = SimpleNamespace(supports_ragged_verify_graph=True)
         compact_dp = mode == "compact" and attn_dp_size > 1
         if compact_dp and graph and not profile:
             with pytest.raises(ValueError, match="dense-draft compact verify"):
                 worker.init_attention_backends()
-            draft_runner.init_attention_backends.assert_not_called()
+            draft_worker.init_attention_backends.assert_not_called()
         target_runner.attn_backend.dspark_dsa_ragged_verify = True
         draft_runner.attn_backend = SimpleNamespace(dspark_dsa_ragged_verify=False)
         worker.init_attention_backends()
@@ -220,7 +222,7 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
             table=SamplingParamsTable(4, "cpu")
         )
         worker.init_cuda_graphs()
-        draft_runner.init_cuda_graphs.assert_called_once_with(
+        draft_worker.init_cuda_graphs.assert_called_once_with(
             capture_decode_cuda_graph=graph
         )
         if graph:

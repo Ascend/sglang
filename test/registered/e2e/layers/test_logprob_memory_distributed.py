@@ -89,9 +89,10 @@ def _run_rank(rank, rendezvous):
         )
         for fast in (False, True):
             processor.enable_fast_input_logprobs = fast
-            processor.logprobs_chunk_size = 0
+            processor.enable_logprobs_chunk = False
             reference, reference_sampled = processor.forward(**args)
             reference_logprobs = reference.token_logprobs.cpu()
+            processor.enable_logprobs_chunk = True
             for chunk_size, disabled_rank, borrowing in (
                 (128, None, True),
                 (256, None, False),

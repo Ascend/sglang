@@ -33,7 +33,14 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_decode_parallel_world_size,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.layers import nomas_ops
+from sglang.multimodal_gen.runtime.layers.kvcache.nomas_segment_cache import (
+    _block_mask_builder,
+    _flex_kernel,
+)
+from sglang.multimodal_gen.runtime.models.dits.nomas_layers import (
+    _compile_exact,
+    _fused_ok,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -163,13 +170,33 @@ def _qk_norm_mrope(x, ms_t, ms_hw, eps, w_t, w_hw, cos, sin, sections, dtype):
     return apply_mrope(normalized, cos, sin, sections).to(dtype)
 
 
+@lru_cache(maxsize=1)
+def _compiled_square():
+    return _compile_exact(_square)
+
+
+@lru_cache(maxsize=1)
+def _compiled_rms_scale():
+    return _compile_exact(_rms_scale)
+
+
+@lru_cache(maxsize=1)
+def _compiled_qk_norm_mrope():
+    return _compile_exact(_qk_norm_mrope)
+
+
 def _silu_mul(gate, up):
     return F.silu(gate) * up
 
 
+@lru_cache(maxsize=1)
+def _compiled_silu_mul():
+    return _compile_exact(_silu_mul)
+
+
 def _mean_square(x):
     def reference():
-        return nomas_ops.compiled_exact(_square)(x).mean(-1, keepdim=True)
+        return _compiled_square()(x).mean(-1, keepdim=True)
 
     if can_use_rmsnorm_mean_square(x):
         return _MEAN_SQUARE_FUSION.run(
@@ -219,7 +246,7 @@ def _cached_local_layout(grid, tile, device):
     on_cuda = torch.device(device).type == "cuda"
     if not on_cuda and count * count > 16_777_216:
         raise ValueError("PixelUMM CPU reference mask is too large; use CUDA")
-    builder = nomas_ops.compiled_block_mask() if on_cuda else create_block_mask
+    builder = _block_mask_builder() if on_cuda else create_block_mask
     block_mask = builder(mask_mod, None, None, count, count, device=device)
     return perm, torch.argsort(perm), block_mask
 
@@ -235,9 +262,7 @@ def _flex_attention(
 
     if q.device.type != "cuda" or torch.compiler.is_compiling():
         return flex_attention(q, k, v, block_mask=block_mask, enable_gqa=True)
-    return nomas_ops.compiled_flex_attention()(
-        q, k, v, block_mask=block_mask, enable_gqa=True
-    )
+    return _flex_kernel()(q, k, v, block_mask=block_mask, enable_gqa=True)
 
 
 class RMSNorm(nn.Module):
@@ -250,13 +275,13 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
-        if not nomas_ops.can_fuse(x):
+        if not _fused_ok(x):
             x = x.float()
             x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
             return self.weight * x.to(dtype)
 
         def reference():
-            return nomas_ops.compiled_exact(_rms_scale)(
+            return _compiled_rms_scale()(
                 x, _mean_square(x), self.eps, self.weight, dtype
             )
 
@@ -304,7 +329,7 @@ class GenAttention(nn.Module):
         return torch.cat((norm_t(t_part), norm_hw(hw_part)), dim=-1)
 
     def _prepare_qk(self, x, cos, sin, norm_t, norm_hw, dtype):
-        if nomas_ops.can_fuse(x):
+        if _fused_ok(x):
             return self._prepare_qk_fused(x, cos, sin, norm_t, norm_hw, dtype)
         # CPU / autograd reference: FP32 QK norm, MRoPE, then the cast.
         normalized = self._split_norm(x.float(), norm_t, norm_hw)
@@ -343,7 +368,7 @@ class GenAttention(nn.Module):
                 cos[:, first : first + chunk],
                 sin[:, first : first + chunk],
             )
-            reference = lambda: nomas_ops.compiled_exact(_qk_norm_mrope)(
+            reference = lambda: _compiled_qk_norm_mrope()(
                 *args, self.arch.rope_sections, dtype
             )
             if use_fused:
@@ -401,9 +426,7 @@ class GenMLP(nn.Module):
             gate, up = self.gate_proj(x), self.up_proj(x)
         else:
             gate, up = project_pair(x, self.up_proj)
-        fused = (
-            nomas_ops.compiled_exact(_silu_mul) if nomas_ops.can_fuse(x) else _silu_mul
-        )
+        fused = _compiled_silu_mul() if _fused_ok(x) else _silu_mul
         return self.down_proj(fused(gate, up))
 
 

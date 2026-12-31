@@ -11,7 +11,6 @@
 //! The thin Tonic-service structure, streamed response approach.
 
 pub(crate) mod app;
-pub(crate) mod health;
 mod info;
 pub(crate) mod kv_events;
 mod native_api;

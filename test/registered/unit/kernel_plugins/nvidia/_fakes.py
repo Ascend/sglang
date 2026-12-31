@@ -1,7 +1,6 @@
 """Shared fakes for the megakernel unit tests: one spec, one model, server arguments."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 from msgspec.structs import replace
@@ -115,14 +114,6 @@ class Lm(torch.nn.Module):
 
 def batch(rows):
     return SimpleNamespace(batch_size=rows, input_ids=torch.zeros(rows))
-
-
-def use_cuda_binding(test):
-    from sglang.srt.kernel_plugins.nvidia import binding
-
-    test.enterContext(
-        patch.object(binding, "current_platform", SimpleNamespace(is_cuda=lambda: True))
-    )
 
 
 def server_args(**kw):

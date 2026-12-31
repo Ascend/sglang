@@ -285,18 +285,16 @@ class C_SchedulerRequestReceiver(BaseHook):
 
     # Set by the owning scheduler after the native worker establishes its context.
     output_length_policy = None
-    context_len = None
 
     @classmethod
     def hook(cls, target):
         pull_raw = target._pull_raw_reqs
 
         def pull_and_sample(self):
-            raw = pull_raw(self)
-            requests = raw[0] if isinstance(raw, tuple) else raw
+            requests = pull_raw(self)
             policy = cls.output_length_policy
             if not requests or policy is None:
-                return raw
+                return requests
             from sglang.srt.managers.io_struct import (
                 BatchTokenizedGenerateReqInput,
                 TokenizedGenerateReqInput,
@@ -316,10 +314,10 @@ class C_SchedulerRequestReceiver(BaseHook):
                     ):
                         params = copy(req.sampling_params)
                         params.max_new_tokens = policy.sample(
-                            max_length=cls.context_len
+                            max_length=self.model_config.context_len
                         )
                         req.sampling_params = params
-            return raw
+            return requests
 
         target._pull_raw_reqs = pull_and_sample
         if Envs.simulation_mode() == "BLOCKING":
@@ -390,7 +388,6 @@ class C_SchedulerHook(BaseHook):
 
             parallel = get_parallel()
             self.sim_shared_length = parallel.pp_size > 1 or parallel.attn_tp_size > 1
-            C_SchedulerRequestReceiver.context_len = self.model_config.context_len
             C_SchedulerRequestReceiver.output_length_policy = (
                 self.sim_output_length
                 if self.sim_shared_length

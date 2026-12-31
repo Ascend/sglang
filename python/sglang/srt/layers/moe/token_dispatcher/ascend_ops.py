@@ -12,7 +12,6 @@ from typing import Any, NamedTuple, Optional
 import torch
 import torch.distributed as dist
 
-from sglang.srt.distributed.utils import reduce_scatter_single
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.routing import (
     INT8_QUANT_MODE,
@@ -690,7 +689,7 @@ class AscendOpsDispatcher(BaseDispatcher):
                 )
                 offset += rows
         output = contributions.new_empty((max_rows, self.hidden_size))
-        reduce_scatter_single(output, padded, group=group)
+        dist.reduce_scatter_tensor(output, padded, group=group)
         output = output[: sizes[dist.get_rank(group)]].to(state.input_dtype)
         return output
 

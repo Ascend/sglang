@@ -1,7 +1,6 @@
 from collections.abc import Mapping
 from types import MappingProxyType
 
-import numpy as np
 import torch
 from transformers import BatchFeature
 
@@ -34,16 +33,12 @@ def concat_media_features(item_features):
     }
 
 
-def _to_contiguous_spans(positions: np.ndarray) -> list[tuple[int, int]]:
+def _to_contiguous_spans(positions: torch.Tensor) -> list[tuple[int, int]]:
     """[start, end) of each stretch of consecutive positions."""
-    if not positions.size:
-        return []
-    start, end = int(positions[0]), int(positions[-1]) + 1
-    if end - start == positions.size:
-        return [(start, end)]
-    # Timestamped video frames can split one item into several runs.
-    breaks = np.flatnonzero(np.diff(positions) != 1) + 1
-    return [(int(run[0]), int(run[-1]) + 1) for run in np.split(positions, breaks)]
+    breaks = (positions[1:] - positions[:-1] != 1).nonzero().squeeze(1) + 1
+    starts = torch.cat([positions[:1], positions[breaks]])
+    ends = torch.cat([positions[breaks - 1], positions[-1:]]) + 1
+    return list(zip(starts.tolist(), ends.tolist()))
 
 
 class TokenSpaceProcessStrategy:
@@ -73,9 +68,6 @@ class TokenSpaceProcessStrategy:
     # Media loading options; None keeps the loader's 16 kHz audio default.
     audio_sample_rate: int | None = None
     discard_alpha_channel: bool = True
-    smart_rgb_conversion: bool = False
-    # Add HF token types only to the BatchFeature returned directly to trainers.
-    trainer_mm_token_type_ids: bool = False
 
     def __init__(self, hf_config, processor, *, mm_process_config=None):
         # `processor` is the shared original; read config from it here, never keep it.
@@ -215,7 +207,7 @@ class TokenSpaceProcessStrategy:
         raise NotImplementedError
 
     def locate_media(
-        self, input_ids: list[int] | torch.Tensor, media_items, mm_token_expansion_spec
+        self, input_ids: list[int], media_items, mm_token_expansion_spec
     ) -> list[list[tuple[int, int]]]:
         """Return each media's tower output positions in the expanded input_ids.
 
@@ -224,12 +216,7 @@ class TokenSpaceProcessStrategy:
         mm_token_expansion_params "<modality>_token_id", in list order, as many as
         their expansions hold, so a partial expansion's prefix needs its media too.
         """
-        # Use a view of the output tensor instead of converting the full prompt twice.
-        ids = (
-            input_ids.cpu().numpy()
-            if isinstance(input_ids, torch.Tensor)
-            else np.asarray(input_ids, dtype=np.int64)
-        )
+        ids = torch.as_tensor(input_ids, dtype=torch.long)
         indices_by_modality = {}
         for index, (modality, *_) in enumerate(media_items):
             indices_by_modality.setdefault(modality, []).append(index)
@@ -242,17 +229,15 @@ class TokenSpaceProcessStrategy:
                 expansion.count(token_id)
                 for expansion in mm_token_expansion_spec[token_id]
             ]
-            positions = np.flatnonzero(ids == token_id)
-            if positions.size != sum(counts):
+            positions = (ids == token_id).nonzero().squeeze(1)
+            if positions.numel() != sum(counts):
                 raise ValueError(
-                    f"{modality.name}: {positions.size} placeholder tokens in "
+                    f"{modality.name}: {positions.numel()} placeholder tokens in "
                     f"input_ids for {len(indices)} media expanding to {sum(counts)}; "
                     "a partial expansion needs every media of its prefix"
                 )
-            start = 0
-            for index, count in zip(indices, counts):
-                spans[index] = _to_contiguous_spans(positions[start : start + count])
-                start += count
+            for index, media_positions in zip(indices, torch.split(positions, counts)):
+                spans[index] = _to_contiguous_spans(media_positions)
         return spans
 
     def compute_mrope_positions(self, output: Mapping):

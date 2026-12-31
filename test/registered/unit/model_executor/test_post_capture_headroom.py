@@ -6,16 +6,14 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.managers.scheduler_components import post_capture_transient
-from sglang.srt.mem_cache import post_capture_kv_resize
-from sglang.srt.mem_cache.kv_cache_configurator import (
-    KVCacheConfigurator,
-    MemoryPoolConfig,
-)
+from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
+from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
+from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -47,14 +45,10 @@ class TestPostCaptureHeadroom(CustomTestCase):
     ):
         config = MemoryPoolConfig(max_total_num_tokens=1024)
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
-        configurator = Mock()
-        configurator.config_from_budget.return_value = config
-        configurator.resolve_max_num_reqs.return_value = 16
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
             device="cuda",
             gpu_id=0,
-            model=None,
             pre_model_load_memory=32,
             mem_fraction_static=0.99,
             post_capture_transient_bytes=int(transient_gb * _GIB),
@@ -64,10 +58,13 @@ class TestPostCaptureHeadroom(CustomTestCase):
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=0),
             canary_manager=None,
+            kv_cache_configurator=Mock(),
             max_total_num_tokens=1_000_000,
             token_to_kv_pool_allocator=Mock(),
             req_to_token_pool=Mock(),
         )
+        runner.kv_cache_configurator.config_from_budget.return_value = config
+        runner.kv_cache_configurator.resolve_max_num_reqs.return_value = 16
         with (
             get_context().override_server_args(
                 disaggregation_mode=disaggregation_mode,
@@ -76,44 +73,40 @@ class TestPostCaptureHeadroom(CustomTestCase):
                     prefill=PhaseConfig(backend=prefill_backend, max_bs=16384),
                 ),
             ),
-            patch.object(post_capture_kv_resize.torch.cuda, "synchronize"),
+            patch.object(kv_pool_runtime.torch.cuda, "synchronize"),
             get_parallel().override(
                 world_group=SimpleNamespace(world_size=1, cpu_group=None)
             ),
             patch.object(
-                post_capture_kv_resize,
-                "get_available_gpu_memory",
-                return_value=_FREE_GB,
+                kv_pool_runtime, "get_available_gpu_memory", return_value=_FREE_GB
             ),
             patch.object(
-                post_capture_kv_resize,
+                kv_pool_runtime,
                 "mambaish_config",
                 return_value=object() if mamba else None,
             ),
             patch.object(
-                post_capture_kv_resize, "get_device_memory_capacity", return_value=32
+                kv_pool_runtime, "get_device_memory_capacity", return_value=32
             ),
             patch.object(
-                post_capture_kv_resize,
+                kv_pool_runtime,
                 "pre_capture_activation_reserve_mb",
                 return_value=_ACTIVATION_RESERVE_GB * 1024,
             ),
             patch.object(
-                post_capture_kv_resize, "graph_pool_borrow_enabled", return_value=True
+                kv_pool_runtime, "graph_pool_borrow_enabled", return_value=True
             ),
             patch.object(
-                post_capture_kv_resize, "mm_runtime_reservation_gb", return_value=_MM_GB
+                kv_pool_runtime, "mm_runtime_reservation_gb", return_value=_MM_GB
             ),
             patch.object(
-                post_capture_kv_resize,
+                kv_pool_runtime,
                 "_dsa_indexer_logits_reserve_bytes",
                 return_value=int(indexer_logits_gb * _GIB),
             ),
         ):
-            post_capture_kv_resize.compute_post_capture_kv_resize(
-                runner, kv_cache_configurator=configurator
-            )
-        args, _ = configurator.config_from_budget.call_args
+            kv_pool_runtime.compute_post_capture_kv_resize(runner)
+        args, _ = runner.kv_cache_configurator.config_from_budget.call_args
         return args[0]
 
     def _expected(self, headroom_gb):
@@ -125,15 +118,14 @@ class TestPostCaptureHeadroom(CustomTestCase):
                 self.assertEqual(
                     self._budget(transient_gb=transient_gb),
                     self._expected(
-                        transient_gb
-                        + post_capture_kv_resize.POST_CAPTURE_FIXED_MARGIN_GB
+                        transient_gb + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB
                     ),
                 )
 
     def test_hybrid_linear_breakable_prefill_uses_measured_headroom(self):
         self.assertEqual(
             self._budget(mamba=True, transient_gb=1),
-            self._expected(1 + post_capture_kv_resize.POST_CAPTURE_FIXED_MARGIN_GB),
+            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
         )
 
     def test_hybrid_linear_full_prefill_keeps_activation_reserve(self):
@@ -151,7 +143,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
                 transient_gb=1,
                 disaggregation_mode="decode",
             ),
-            self._expected(1 + post_capture_kv_resize.POST_CAPTURE_FIXED_MARGIN_GB),
+            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
         )
 
     def test_unreplayable_worst_shape_keeps_activation_reserve(self):
@@ -165,8 +157,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
     def test_dsa_indexer_logits_scratch_is_reserved(self):
         self.assertEqual(
             self._budget(transient_gb=1, indexer_logits_gb=2),
-            self._expected(1 + post_capture_kv_resize.POST_CAPTURE_FIXED_MARGIN_GB)
-            - 2 * _GIB,
+            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB) - 2 * _GIB,
         )
 
     def test_eager_decode_gap_keeps_activation_reserve(self):
@@ -184,7 +175,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
         )
         self.assertEqual(
             self._budget(running_requests=8, captured_decode_max_bs=8, transient_gb=1),
-            self._expected(1 + post_capture_kv_resize.POST_CAPTURE_FIXED_MARGIN_GB),
+            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
         )
 
 
@@ -204,7 +195,7 @@ class TestExpandableSegmentsHint(CustomTestCase):
             with self.subTest(env=env):
                 with patch.dict(os.environ, env, clear=True):
                     self.assertIs(
-                        post_capture_kv_resize.allocator_expandable_segments(), expected
+                        kv_pool_runtime.allocator_expandable_segments(), expected
                     )
 
     def test_hint_is_logged_only_without_expandable_segments(self):
@@ -213,11 +204,11 @@ class TestExpandableSegmentsHint(CustomTestCase):
             with self.subTest(enabled=enabled):
                 with (
                     patch.object(
-                        post_capture_kv_resize,
+                        kv_pool_runtime,
                         "allocator_expandable_segments",
                         return_value=enabled,
                     ),
-                    self.assertLogs(post_capture_kv_resize.logger, "INFO") as logs,
+                    self.assertLogs(kv_pool_runtime.logger, "INFO") as logs,
                 ):
                     headroom._budget(transient_gb=1)
                 hinted = any(
@@ -272,7 +263,6 @@ class TestPostCaptureTransient(CustomTestCase):
         )
         runner = SimpleNamespace(
             replay_post_capture_shape=_replay,
-            token_to_kv_pool=None,
             prefill_cuda_graph_runner=prefill_runner,
             decode_cuda_graph_runner=None,
             post_capture_transient_bytes=0,
@@ -280,7 +270,7 @@ class TestPostCaptureTransient(CustomTestCase):
         )
         scheduler = SimpleNamespace(
             tp_worker=SimpleNamespace(model_runner=runner),
-            spec_worker=object() if draft else None,
+            draft_worker=object() if draft else None,
         )
         growth = {
             ("prefill", True): 3 * _GIB,
@@ -307,9 +297,7 @@ class TestPostCaptureTransient(CustomTestCase):
             patch.object(
                 post_capture_transient, "_speculative_step", return_value=5 * _GIB
             ),
-            patch.object(
-                post_capture_transient, "all_reduce_launch_ranks", all_ranks_fn
-            ),
+            patch.object(post_capture_transient, "_all_ranks", all_ranks_fn),
         ):
             post_capture_transient.measure_post_capture_transient(scheduler)
         return replays, runner.post_capture_transient_bytes
@@ -373,8 +361,8 @@ class TestSpeculativeStepBacking(CustomTestCase):
             tp_worker=SimpleNamespace(
                 model_runner=SimpleNamespace(token_to_kv_pool=target)
             ),
-            spec_worker=SimpleNamespace(
-                draft_model_runners=lambda: [
+            draft_worker=SimpleNamespace(
+                _draft_model_runners=lambda: [
                     SimpleNamespace(token_to_kv_pool=draft),
                     SimpleNamespace(token_to_kv_pool=eager),
                 ]
@@ -412,6 +400,21 @@ class TestSpeculativeStepBacking(CustomTestCase):
         self.assertGreaterEqual(
             self._backed(decode_step=False, ahead=0), (self._REQS + 1) * self._PAGE
         )
+
+    def test_composite_pools_back_every_sub_pool(self):
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        swa = SWAKVPool.__new__(SWAKVPool)
+        swa.full_kv_pool, swa.swa_kv_pool = Mock(), Mock()
+        swa.ensure_backed_tokens(4096)
+        swa.full_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
+        swa.swa_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
+
+        hybrid = HybridLinearKVPool.__new__(HybridLinearKVPool)
+        hybrid.full_kv_pool = Mock()
+        hybrid.ensure_backed_tokens(4096)
+        hybrid.full_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
 
 
 if __name__ == "__main__":

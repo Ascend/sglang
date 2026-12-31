@@ -30,12 +30,19 @@ def _capability():
     return torch.cuda.get_device_capability() if torch.cuda.is_available() else None
 
 
-def _kernel():
+def _kernel(state_dtype):
+    from flashinfer.gdn_decode import gated_delta_rule_mtp
+
     from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
         FlashInferGDNKernel,
     )
 
-    return FlashInferGDNKernel()
+    kernel = FlashInferGDNKernel()
+    if state_dtype == torch.float32:
+        # The float32-state entry SM90 runs; SM100 routes verify to the BF16
+        # one, which this exercises on SM100 hardware as well.
+        kernel._mtp_fn = gated_delta_rule_mtp
+    return kernel
 
 
 class _Arena:
@@ -253,8 +260,11 @@ class TestFlashInferGDNArenaVerify(CustomTestCase):
             )
 
     def test_matches_batch_positional_verify(self):
-        for state_dtype in (torch.float32, torch.bfloat16):
-            kernel = _kernel()
+        dtypes = [torch.float32]
+        if _capability()[0] == 10:
+            dtypes.append(torch.bfloat16)
+        for state_dtype in dtypes:
+            kernel = _kernel(state_dtype)
             arena = _Arena(state_dtype)
             for (bs, T), prebuilt in zip(
                 itertools.product((1, 32, MAX_BS), (1, 2, 4, 8)),

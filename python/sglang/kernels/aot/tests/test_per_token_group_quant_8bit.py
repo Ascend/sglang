@@ -190,11 +190,7 @@ def test_int8_oracle_rejects_magnitude_error():
         assert_all_close_or_tiny_diff(a, magnitude_error)
 
 
-@pytest.mark.skipif(
-    not hasattr(sgl_kernel, "sgl_per_token_group_quant_8bit"),
-    reason="This wheel does not build native sgl_per_token_group_quant_8bit",
-)
-def test_group_quant_empty_batch_and_unaligned_offset_view():
+def test_empty_batch_and_unaligned_offset_view():
     """Verify empty batch and unaligned offset-view guards (#56568)."""
     dev = "cuda"
     bf16 = torch.bfloat16
@@ -226,17 +222,15 @@ def test_group_quant_empty_batch_and_unaligned_offset_view():
             enable_v2=False,
         )
 
-    assert (torch.ones(16, device=dev) * 2).sum().item() == 32.0
-    torch.cuda.synchronize()
-
-
-def test_moe_sum_empty_batch():
-    """An empty batch must return without a sticky CUDA error (#56568)."""
-    dev = "cuda"
-    bf16 = torch.bfloat16
+    # moe_sum & sgl_per_token_quant_fp8: empty batch
     sgl_kernel.moe_sum(
         torch.empty((0, 2, 256), device=dev, dtype=bf16),
         torch.empty((0, 256), device=dev, dtype=bf16),
+    )
+    sgl_kernel.sgl_per_token_quant_fp8(
+        torch.empty((0, 128), device=dev, dtype=bf16),
+        torch.empty((0, 128), device=dev, dtype=torch.float8_e4m3fn),
+        torch.empty((0, 1), device=dev, dtype=torch.float32),
     )
 
     assert (torch.ones(16, device=dev) * 2).sum().item() == 32.0

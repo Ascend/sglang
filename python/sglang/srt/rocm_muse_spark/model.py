@@ -99,6 +99,8 @@ from sglang.srt.rocm_muse_spark import (
     tlx_decode_moe,
 )
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
+    FUSED_QKV_CACHE,
+    QK_ROPE_CACHE,
     qk_norm_rope_kv_write,
     qkv_proj_norm_rope_kv_write,
 )
@@ -115,6 +117,7 @@ from sglang.srt.rocm_muse_spark.layers import (
 )
 from sglang.srt.rocm_muse_spark.muse_qk_norm import fused_qk_norm, qk_norm_supported
 from sglang.srt.rocm_muse_spark.sequence_parallel import (
+    PREFILL_FP8_HIPBLASLT,
     SPShape,
     prepare_ulysses,
     sp_gather,
@@ -173,7 +176,11 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
         return logits
 
 
-_IS_ROCM = getattr(torch.version, "hip", None) is not None
+_FINALIZE_AR_PUSH = envs.SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH.get()
+
+
+def _is_rocm() -> bool:
+    return getattr(torch.version, "hip", None) is not None
 
 
 def _moe_backend() -> str:
@@ -184,7 +191,7 @@ def _moe_backend() -> str:
             f"got {backend!r}"
         )
     if backend == "auto":
-        return "triton" if _IS_ROCM else "native"
+        return "triton" if _is_rocm() else "native"
     return backend
 
 
@@ -399,6 +406,10 @@ def _compute_sliding_window(config, layer_idx: int) -> int | None:
     return config.sliding_window - 1
 
 
+# One-launch per-head q/k RMSNorm (+ query scale) on ROCm; MUSE_FUSE_QK_NORM=0 restores the eager path.
+_USE_FUSED_QK_NORM = (
+    os.environ.get("MUSE_FUSE_QK_NORM", "1") == "1" and torch.version.hip is not None
+)
 # Unquantized linear layers on the row-major small-M GEMM: the TP4 attention O projection. (The QKV projection
 # shares the joint router-pooler shape [4608, 8192] and stays on hipBLASLt.)
 _ROWMAJOR_LINEAR_SHAPES = ((8192, 2048), (8192, 1024))  # O-proj at TP4 / TP8
@@ -454,21 +465,39 @@ _EXPERT_PLACEMENT = (
 )
 # gfx950 MXFP4 experts at TP = EP: the same re-placement, from the SP prefill rows and the compact A4 verify blocks.
 _GFX950_EXPERT_PLACEMENT = envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT.get()
+# Target verify: the attention partials' split-KV merge runs inside the output norm-gate kernel.
+_VERIFY_REDUCE_NORM_GATE = envs.SGLANG_ROCM_MUSE_VERIFY_REDUCE_NORM_GATE.get()
 # Decode: the attention output's norm-gate can run inside tlx.ops.paged_attention_decode's reduce.
 _TLX_PAGED_DECODE_NORM_GATE = envs.SGLANG_USE_TLX_PAGED_DECODE.get()
 if _TLX_PAGED_DECODE_NORM_GATE:
     from sglang.kernels.ops.attention.tlx import NORM_GATE as TLX_PAGED_DECODE_NORM_GATE
+# Decode-sized fp32 router as one split-K Triton GEMV (+reduce); MUSE_ROUTER_GEMV=0 restores torch.mm.
+_USE_ROUTER_GEMV = (
+    os.environ.get("MUSE_ROUTER_GEMV", "1") == "1" and torch.version.hip is not None
+)
 
 # Replicated pre_expert_proj/post_expert_proj GEMMs at decode-sized M stay on nn.Linear (hipBLASLt). aiter's tuned
 # GEMM is opt-in via MUSE_AITER_DENSE=1: with the pinned aiter its table resolves these shapes to kernels that are
 # slower than hipBLASLt on MI355X (pre_expert_proj M=1..32: 21 us vs 15-19 us; post_expert_proj M<=64: 42 us vs
 # 14-18 us).
-_USE_AITER_DENSE = _IS_ROCM and os.environ.get("MUSE_AITER_DENSE", "0") == "1"
+_USE_AITER_DENSE = (
+    os.environ.get("MUSE_AITER_DENSE", "0") == "1" and torch.version.hip is not None
+)
 _tgemm = None
 
+# MI355X AgentX fast paths (switches in sglang.srt.environ, all on by default).
+# Pooler / unpooler at the verify widths aiter's Muse table tunes go through aiter's
+# tuned BF16 GEMM (searched hipBLASLt solutions); the FP32 router runs a tuned
+# split-K GEMM (configs in kernels/ops/gemm/configs).
+_DENSE_TUNED = envs.SGLANG_ROCM_MUSE_DENSE_TUNED.get()
+# Tiled 17..64-row GEMMs: the pooler here, unquantized linear layers through
+# register_gfx950_unquantized_gemm_shapes (the O projection, the DFlash draft MLP).
+_DENSE_TILED = envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
 # The DFlash draft's gate/up and down GEMMs at the measured M = 24 (TP8) on the
 # aiter Triton a16w16 kernel instead of the tuned table's padded-M pick.
 _DRAFT_TRITON_A16W16_GEMMS = ((24, 7168, 8192), (24, 8192, 3584))
+# Unpooler GEMM fused with the next FFN boundary's norms at decode / verify widths.
+_FUSED_UNPOOL_BOUNDARY = envs.SGLANG_ROCM_MUSE_FUSED_UNPOOL_BOUNDARY.get()
 # The fused unpooler + FFN boundary on the TLX mm and norm_residual_norm (gfx950).
 _TLX_BOUNDARY_NORM = envs.SGLANG_USE_TLX_BOUNDARY_NORM.get()
 # FP32 router logits on tlx.ops.router_gemm, ahead of the GEMV / tuned / torch paths it beats at every M.
@@ -563,7 +592,9 @@ def fold_unpool_applies(ffn_boundary, sp, prefill_fp8: bool) -> bool:
 
 def _dense_rowmajor(x: torch.Tensor, linear: nn.Linear) -> bool:
     """Whether ``_dense_linear`` runs ``linear(x)`` on ``rowmajor_gemm`` (outside the prefill FP8 GEMMs)."""
-    return linear.bias is None and rowmajor_gemm_applies(x, linear.weight)
+    return (
+        _DENSE_TILED and linear.bias is None and rowmajor_gemm_applies(x, linear.weight)
+    )
 
 
 def _stage_fp8_weight(linear):
@@ -592,14 +623,17 @@ def _dense_linear(
     (per-row FP8 copy of ``x``, scales) when a boundary kernel produced it."""
     if prefill_fp8 and fp8_prefill_gemm_applies(x, linear.small_m_fp8_weight):
         xq, xs = x_fp8 if x_fp8 is not None else quantize_rows_fp8(x)
-        return fp8_prefill_gemm(xq, xs, linear.small_m_fp8_weight)
+        return fp8_prefill_gemm(
+            xq, xs, linear.small_m_fp8_weight, PREFILL_FP8_HIPBLASLT
+        )
     if _dense_rowmajor(x, linear):
         return rowmajor_gemm(x, linear.weight)
     tiled = getattr(linear, "small_m_tiled_weight", None)
     if tiled is not None and linear.bias is None and tiled_gemm_applies(x, tiled):
         return tiled_gemm(x, tiled, *linear.weight.shape)
     if (
-        linear.bias is None
+        _DENSE_TUNED
+        and linear.bias is None
         and x.dim() == 2
         and x.dtype == torch.bfloat16
         and linear.weight.dtype == torch.bfloat16
@@ -779,7 +813,7 @@ class MuseSpark1xAttention(nn.Module):
         self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.use_qk_norm:
-            if _IS_ROCM and qk_norm_supported(q, k, self.head_dim):
+            if _USE_FUSED_QK_NORM and qk_norm_supported(q, k, self.head_dim):
                 rope = self._fused_rope(positions)
                 q, k = fused_qk_norm(
                     q, k, self.head_dim, self.norm_eps, self.scale_query_by, rope
@@ -819,7 +853,7 @@ class MuseSpark1xAttention(nn.Module):
         # the FP8 cache, so the attention layer must not store them again.
         projected = (
             qkv_proj_norm_rope_kv_write(self, positions, hidden_states, forward_batch)
-            if _IS_ROCM
+            if FUSED_QKV_CACHE and QK_ROPE_CACHE and _USE_FUSED_QK_NORM
             else None
         )
         if projected is not None:
@@ -841,7 +875,7 @@ class MuseSpark1xAttention(nn.Module):
                 xq, xs = (
                     x_fp8 if x_fp8 is not None else quantize_rows_fp8(hidden_states)
                 )
-                qkv = fp8_prefill_gemm(xq, xs, qkv_fp8)
+                qkv = fp8_prefill_gemm(xq, xs, qkv_fp8, PREFILL_FP8_HIPBLASLT)
             else:
                 qkv, _ = self.qkv_proj(hidden_states)
             split_sizes = [self.q_size, self.kv_size, self.kv_size]
@@ -852,15 +886,19 @@ class MuseSpark1xAttention(nn.Module):
                 o_gate = None
             fused_qk = (
                 qk_norm_rope_kv_write(self, positions, q, k, v, forward_batch)
-                if _IS_ROCM
+                if QK_ROPE_CACHE and _USE_FUSED_QK_NORM
                 else None
             )
             kv_written = fused_qk is not None
             q, k = fused_qk if kv_written else self.qk_norm_rope(positions, q, k)
         defer = (
-            forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_decode()
-        ) and self._fused_o_norm_gate.merges_verify_partials()
+            _VERIFY_REDUCE_NORM_GATE
+            and (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_decode()
+            )
+            and self._fused_o_norm_gate.merges_verify_partials()
+        )
         offer_gate = (
             _TLX_PAGED_DECODE_NORM_GATE
             and forward_batch.forward_mode.is_decode()
@@ -893,7 +931,7 @@ class MuseSpark1xAttention(nn.Module):
         o_fp8 = _stage_fp8_weight(self.o_proj) if prefill_fp8 else None
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
-            output = fp8_prefill_gemm(xq, xs, o_fp8)
+            output = fp8_prefill_gemm(xq, xs, o_fp8, PREFILL_FP8_HIPBLASLT)
             # RowParallelLinear's reduction for this attention-TP layer (no symmetric memory, no DP attention here).
             if reduce and self.tp_size > 1:
                 output = tensor_model_parallel_all_reduce(output)
@@ -1228,7 +1266,8 @@ class MuseSpark1xMoE(nn.Module):
                 get_parallel().tp_group.cpu_group,
                 torch.device("cuda", torch.cuda.current_device()),
             )
-            if _IS_ROCM
+            if _FINALIZE_AR_PUSH
+            and _is_rocm()
             and mxfp4_moe.COMPACT_A4_ENABLED
             and self.mxfp4_checkpoint
             and self.tp_size == self.ep_size
@@ -1281,6 +1320,7 @@ class MuseSpark1xMoE(nn.Module):
             and self.pre_expert_norm is not None
             and getattr(self.experts, "gfx1250_a8w4", None) is not None
             and self.uses_a4w4(sp.padded, target_verify)
+            and mxfp4_moe.GFX1250_SP_MX_GATHER
         )
         topk_scores, topk_ids, expert_input, quantized = self.route(
             hidden_states,
@@ -1293,7 +1333,11 @@ class MuseSpark1xMoE(nn.Module):
         use_a4w4 = self.uses_a4w4(rows, target_verify)
         routed_mx = None
         if sp is not None and sp.verify:
-            if use_a4w4 and getattr(self.experts, "gfx1250_a8w4", None) is not None:
+            if (
+                use_a4w4
+                and getattr(self.experts, "gfx1250_a8w4", None) is not None
+                and mxfp4_moe.GFX1250_SP_MX_GATHER
+            ):
                 # The rows stay packed (aiter's pre-quantized input, scattered straight from them) and the gather
                 # also hands back this rank's local expert ids for aiter's small-batch route.
                 routed_mx, topk_ids, topk_scores = sp_gather_routed_mx(
@@ -1307,7 +1351,11 @@ class MuseSpark1xMoE(nn.Module):
                 )
         elif sp is not None:
             counted = False
-            if use_a4w4 and getattr(self.experts, "gfx1250_a8w4", None) is not None:
+            if (
+                use_a4w4
+                and getattr(self.experts, "gfx1250_a8w4", None) is not None
+                and mxfp4_moe.GFX1250_SP_MX_GATHER
+            ):
                 # MXFP8 rows travel (half the BF16 bytes) with their routing and stay packed: aiter takes them as its
                 # pre-quantized input (the values its own input quant makes of these rows, so no re-quant pass) and
                 # scatters them into its grouped rows straight from the gathered buffer.
@@ -1408,13 +1456,13 @@ class MuseSpark1xMoE(nn.Module):
         ):
             return router_gemm_tlx(hidden_states, self.router_weight_ek)
         if (
-            _IS_ROCM
+            _USE_ROUTER_GEMV
             and self.router_in_fp32
             and router_gemv_fp32_supported(hidden_states, self.router.weight)
         ):
             # bf16 -> fp32 conversion happens inside the kernel (exact), IEEE fp32 accumulate
             return router_gemv_fp32(hidden_states, self.router.weight)
-        if self.router_in_fp32:
+        if _DENSE_TUNED and self.router_in_fp32:
             router_logits = router_gemm_tuned(hidden_states, self.router.weight)
             if router_logits is not None:
                 _log_dense_tuned("router", hidden_states.shape[0])
@@ -1468,7 +1516,8 @@ class MuseSpark1xMoE(nn.Module):
         the shared epilogue runs, that input's compact A4 MXFP4 form (else None). ``x_fp8`` / ``prefill_fp8`` as in
         ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it)."""
         if (
-            _IS_ROCM
+            router_pooler.SHARED_ROUTER_POOLER
+            and _USE_ROUTER_GEMV
             and not defer_norm
             and (
                 router_pooler.can_share_router_pooler(self, hidden_states)
@@ -1815,7 +1864,11 @@ class MuseSpark1xDecoderLayer(nn.Module):
             return tlx_decode_moe.forward_tp_moe(
                 self, stream, ffn_input, ffn_input_fp8, ffn_boundary, pre_norm_dtype
             )
-        if sp is None and self._can_fuse_unpool_boundary(ffn_input, ffn_boundary):
+        if (
+            sp is None
+            and _FUSED_UNPOOL_BOUNDARY
+            and self._can_fuse_unpool_boundary(ffn_input, ffn_boundary)
+        ):
             # The MoE keeps its per-expert norm / combine and TP reduction; only the
             # unpooler moves into the next boundary's norm-residual kernel.
             expert_output = self.mlp(
@@ -2015,23 +2068,25 @@ class MuseSpark1xModel(nn.Module):
             output_norm_gain_center_type="zero",
             residual_id=-1,
         )
-        self._ffn_boundaries = self._build_ffn_boundaries()
-
-    def _build_ffn_boundaries(self) -> list[FusedPostNormResidualPreNorm] | None:
-        """Fuse each FFN's post-norm and residual gate with the next layer's pre-norm."""
-        if not self.layers:
-            return None
-        pre_norms = [layer.self_attn.pre_attn_norm for layer in self.layers[1:]] + [
-            self.norm
-        ]
-        return [
-            FusedPostNormResidualPreNorm(
-                layer.post_feedforward_layernorm,
-                layer.post_feedforward_residual_gate,
-                pre_norm,
-            )
-            for layer, pre_norm in zip(self.layers, pre_norms)
-        ]
+        # Cross-layer FFN boundaries: layer i's post_feedforward_layernorm + post_feedforward_residual_gate + layer i+1's
+        # pre_attn_norm (the final norm for the last layer) as one fused kernel each.
+        # MUSE_FUSE_FFN_BOUNDARY=0 restores the per-module eager path.
+        self._ffn_boundaries = None
+        if (
+            os.environ.get("MUSE_FUSE_FFN_BOUNDARY", "1") == "1"
+            and len(self.layers) > 0
+        ):
+            pre_norms = [layer.self_attn.pre_attn_norm for layer in self.layers[1:]] + [
+                self.norm
+            ]
+            self._ffn_boundaries = [
+                FusedPostNormResidualPreNorm(
+                    layer.post_feedforward_layernorm,
+                    layer.post_feedforward_residual_gate,
+                    pre_norm,
+                )
+                for layer, pre_norm in zip(self.layers, pre_norms)
+            ]
 
     def forward(
         self,
@@ -2662,8 +2717,9 @@ class MuseSparkTextForCausalLM(nn.Module):
             for layer in self.model.layers
             if isinstance(layer.mlp, MuseSpark1xMoE)
         ]
-        for moe in moe_layers:
-            router_pooler.prepare_joint_router_pooler(moe)
+        if router_pooler.JOINT_ROUTER_POOLER:
+            for moe in moe_layers:
+                router_pooler.prepare_joint_router_pooler(moe)
         # Before the A4W4 copies replace the stored expert layout, which the TP expert slices are cut from.
         tlx_decode_moe.prepare(self)
         if _TLX_ROUTER_GEMM or _TLX_MOE_ROUTING:
@@ -2723,10 +2779,13 @@ class MuseSparkTextForCausalLM(nn.Module):
                         "Muse MXFP4 experts: gfx950 expert placement on (%d layers)",
                         len(placed),
                     )
-        for moe in moe_layers:
-            for proj in (moe.pre_expert_proj, moe.post_expert_proj):
-                if proj is not None:
-                    proj.small_m_tiled_weight = prepare_tiled_weight(proj.weight.data)
+        if _DENSE_TILED:
+            for moe in moe_layers:
+                for proj in (moe.pre_expert_proj, moe.post_expert_proj):
+                    if proj is not None:
+                        proj.small_m_tiled_weight = prepare_tiled_weight(
+                            proj.weight.data
+                        )
         if ulysses_enabled():
             for layer in self.model.layers:
                 prepare_ulysses(layer.self_attn, fp8=_PREFILL_DENSE_FP8)
@@ -2740,7 +2799,7 @@ class MuseSparkTextForCausalLM(nn.Module):
                             proj.small_m_fp8_weight = preshuffle_weight(
                                 proj.small_m_fp8_weight
                             )
-        if _PREFILL_DENSE_FP8:
+        if _PREFILL_DENSE_FP8 and PREFILL_FP8_HIPBLASLT:
             # Every layer's copies have the same shapes: one layer's warm every hipBLASLt width.
             attn = self.model.layers[0].self_attn
             projs = (

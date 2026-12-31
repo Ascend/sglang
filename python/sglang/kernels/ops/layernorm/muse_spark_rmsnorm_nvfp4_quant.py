@@ -156,8 +156,9 @@ class _FusedNormFP4Quant(BaseFusedOp):
     """Backend dispatcher for the Muse Spark fused norm/quant boundary."""
 
     op = "layernorm.muse_spark_rmsnorm_nvfp4_quant"
-    priority = (KernelBackend.JIT,)
+    priority = (KernelBackend.JIT, KernelBackend.HELION)
     capabilities = {
+        KernelBackend.HELION: {CapabilityRequirement.CUDA},
         KernelBackend.JIT: {CapabilityRequirement.CUDA},
     }
 
@@ -182,7 +183,35 @@ class _FusedNormFP4Quant(BaseFusedOp):
             want_normed=want_normed,
         ):
             return False
-        return True
+        if backend is not KernelBackend.HELION:
+            return True
+
+        from sglang.kernels.jit.utils.helion_runtime import (
+            base_package_version,
+            helion_supported,
+            warn_helion_unsupported,
+        )
+
+        if not helion_supported(x):
+            return False
+        flashinfer_version = base_package_version("flashinfer-python")
+        if flashinfer_version != "0.6.17":
+            return warn_helion_unsupported(
+                "NVFP4 quantization requires FlashInfer 0.6.17, found "
+                f"{flashinfer_version or 'not installed'}"
+            )
+        return (
+            x.shape[0] > 0
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and x.is_contiguous()
+            and x.shape[1] == 4096
+            and quantize
+            and not want_normed
+            and weight is not None
+            and weight.dtype == torch.bfloat16
+            and weight.shape == (x.shape[1],)
+        )
 
     def forward_native(
         self,
@@ -224,6 +253,29 @@ class _FusedNormFP4Quant(BaseFusedOp):
         want_normed: bool = False,
     ):
         return _fused_norm_fp4_quant_jit(
+            x,
+            weight,
+            eps,
+            global_scale_inv,
+            quantize=quantize,
+            want_normed=want_normed,
+        )
+
+    def forward_helion(
+        self,
+        x: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        eps: float,
+        global_scale_inv: float,
+        *,
+        quantize: bool = True,
+        want_normed: bool = False,
+    ):
+        from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant_helion import (
+            fused_norm_fp4_quant_helion,
+        )
+
+        return fused_norm_fp4_quant_helion(
             x,
             weight,
             eps,

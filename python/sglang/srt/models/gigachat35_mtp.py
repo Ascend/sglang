@@ -1,7 +1,7 @@
 """GigaChat 3.5 multi-head MTP.
 
 Multiple heads are served Step-3.5 style by sglang's multi-layer EAGLE worker
-(``MultiLayerEagleWorkerV2``): one ``GigaChat35ForCausalLMNextN`` instance per
+(``MultiLayerEagleDraftWorker``): one ``GigaChat35ForCausalLMNextN`` instance per
 speculative step, selected by ``draft_model_idx``, with hidden-state chaining
 (``chain_mtp_hidden_states``) so each head consumes the previous head's output
 hidden state instead of always reusing the target model's.
@@ -41,7 +41,6 @@ from sglang.srt.models.gigachat35 import (
     _remap_gigachat_weight_names,
     build_norm,
 )
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
 
@@ -196,8 +195,9 @@ class GigaChat35ForCausalLMNextN(DeepseekV2WeightLoaderMixin, nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        current_platform.empty_cache()
-        current_platform.synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
 
     def _initialize_nextn_conf(self, is_nextn: bool):
         if not is_nextn:

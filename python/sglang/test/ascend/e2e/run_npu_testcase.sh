@@ -136,9 +136,7 @@ export HCCL_NPU_SOCKET_PORT_RANGE="auto"
 visibe_devices=$ASCEND_VISIBLE_DEVICES
 echo "ASCEND_VISIBLE_DEVICES=$ASCEND_VISIBLE_DEVICES"
 if [ "${visibe_devices}" != "" ];then
-    # -V sorts both numeric IDs and device names (Ascend1980-8 before
-    # Ascend1980-10); -n treats non-numeric names as 0 and shuffles them.
-    ASCEND_RT_VISIBLE_DEVICES=$(echo "$ASCEND_VISIBLE_DEVICES" | tr ',' '\n' | sort -V | tr '\n' ',')
+    ASCEND_RT_VISIBLE_DEVICES=$(echo "$ASCEND_VISIBLE_DEVICES" | tr ',' '\n' | sort -n | tr '\n' ',')
     export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES%,}
     echo "ASCEND_RT_VISIBLE_DEVICES=$ASCEND_RT_VISIBLE_DEVICES"
     export ASCEND_VISIBLE_DEVICES=""

@@ -63,7 +63,7 @@ export const config = (() => {
       : 'meta-llama/Llama-3.3-70B-Instruct';
 
     // Build command
-    let cmd = 'sglang serve \\\n';
+    let cmd = 'python -m sglang.launch_server \\\n';
     cmd += `  --model-path ${modelPath} \\\n`;
     if (hardware === 'xeon') {
       cmd += `  --device cpu \\\n`;

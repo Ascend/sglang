@@ -1780,6 +1780,10 @@ def _fake_kvcr_modules():
     return {"kvcr": kvcr, "kvcr.config": config, "kvcr.types": kvcr_types}
 
 
+def _hint_payload(transport, request_id):
+    return transport.hints[request_id]["actions"][0]["payload"]
+
+
 class TestSharedReplicatedKV(CustomTestCase):
     """share_replicated_kv: one copy of rank-replicated pools, on the writer."""
 

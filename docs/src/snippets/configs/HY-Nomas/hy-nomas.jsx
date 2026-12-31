@@ -22,6 +22,7 @@ export const config = (() => {
     modelName: "HY-Nomas",
     supportedHardware: ["h200"],
     hardware: [],
+    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

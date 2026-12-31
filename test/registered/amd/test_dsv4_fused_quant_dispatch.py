@@ -78,6 +78,13 @@ class TestFusedQuantDispatch(unittest.TestCase):
                         )
                         stack.enter_context(
                             mock.patch.object(
+                                model.envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY,
+                                "get",
+                                return_value=False,
+                            )
+                        )
+                        stack.enter_context(
+                            mock.patch.object(
                                 torch.cuda, "current_stream", return_value=mock.Mock()
                             )
                         )

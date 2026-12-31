@@ -16,12 +16,9 @@ use dynamo_renderer::{RenderedPrompt, RenderedSegment};
 use serde_json::{Map, Value, json};
 use tokenizers::pipeline::{EncodeOptions, Token, Tokenizer};
 
-use super::pydantic_dump::{
-    continues_final_message, validate_tool_declaration, validated_tool_dump_compact,
-};
+use super::pydantic_dump::{continues_final_message, function_dump, pydantic_bool};
 use crate::py::python_json_compact;
-use crate::reasoning::{normalized_request_effort, requested_thinking};
-use crate::render::template::ChatInput;
+use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -93,32 +90,6 @@ impl DeepSeekTokenizer {
         })
     }
 
-    /// Match Python `DeepSeekRecipe.from_hf_tokenizer`: verify the checkpoint
-    /// tokenizer defines DeepSeek-V4's required special tokens in its added
-    /// vocabulary so incompatible overrides do not silently encode them as UNK.
-    pub(crate) fn validate_recipe_tokens(&self) -> Result<(), String> {
-        let added: std::collections::HashSet<String> = self
-            .full
-            .get_added_vocabulary()
-            .get_added_tokens_decoder()
-            .map(|(_, entry)| entry.content)
-            .collect();
-        for token in [
-            "<｜begin▁of▁sentence｜>",
-            "<｜User｜>",
-            ASSISTANT_TOKEN,
-            THINK_START_TOKEN,
-            THINK_END_TOKEN,
-        ] {
-            if !added.contains(token) {
-                return Err(format!(
-                    "special token \"{token}\" is not in the added vocabulary"
-                ));
-            }
-        }
-        Ok(())
-    }
-
     #[cfg(feature = "tokenizer")]
     pub(in crate::render) fn enable_fastokens(&mut self) -> Result<(), String> {
         let FastPlain::Checkpoint(json) = &self.fast_plain else {
@@ -182,21 +153,15 @@ impl std::fmt::Debug for DeepSeekTokenizer {
 
 /// Render an SGLang chat request body for DeepSeek-V4 (`v41` false) or V4.1,
 /// with its image sources in placeholder order.
-pub(in crate::render) fn render(
+pub(crate) fn render(
     v41: bool,
-    input: ChatInput,
-    request: &Value,
+    request: Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(RenderedPrompt, Vec<String>), String> {
-    if let Some(message) =
-        super::template_context::request_chat_template_error(request, Some(defaults))
-    {
-        return Err(message.into());
-    }
-    let thinking = thinking(request, defaults);
-    let (effort, budget) = effort(v41, request, defaults)?;
-    let task = task(request)?;
-    let mut continue_final = continues_final_message(request)?;
+    let thinking = thinking(&request, defaults);
+    let (effort, budget) = effort(v41, &request, defaults)?;
+    let task = task(&request)?;
+    let mut continue_final = continues_final_message(&request)?;
 
     let mut messages = match &request["messages"] {
         Value::Array(messages) => messages.clone(),
@@ -206,14 +171,15 @@ pub(in crate::render) fn render(
     // SGLang's trailing-assistant rule, as `_handle_last_assistant_message`; the
     // turn's tool calls are discarded.
     let mut task_prefix = None;
-    if let Some(last) = messages.last().filter(|last| last["role"] == "assistant")
-        && let Some(content) = last["content"].as_str().map(str::to_owned)
+    if let Some(content) = messages
+        .last()
+        .filter(|last| last["role"] == "assistant")
+        .and_then(|last| last["content"].as_str())
+        .map(str::to_owned)
     {
         if !continue_final {
-            validate_message_tools(last)?;
             *messages.last_mut().unwrap() = json!({"role": "user", "content": content});
         } else if task.is_some() {
-            validate_message_tools(last)?;
             // A task renders its own tail, so the prefix follows it.
             messages.pop();
             task_prefix = Some(content);
@@ -228,13 +194,13 @@ pub(in crate::render) fn render(
     if let Some(response_format) = request.get("response_format").filter(|f| !f.is_null()) {
         body.insert("response_format".into(), response_format.clone());
     }
-    if let Some(tools) = handler_tools(request, input)? {
+    if let Some(tools) = handler_tools(&request)? {
         body.insert("tools".into(), tools.into());
+        if let Some(choice) = request.get("tool_choice").filter(|c| !c.is_null()) {
+            body.insert("tool_choice".into(), choice.clone());
+        }
     }
-    if let Some(choice) = request.get("tool_choice").filter(|c| !c.is_null()) {
-        body.insert("tool_choice".into(), choice.clone());
-    }
-    pre_normalize(&mut body, thinking, continue_final, input)?;
+    pre_normalize(&mut body, thinking, continue_final)?;
     body.insert("model".into(), model_name(v41).into());
     if budget.is_some() {
         body.insert("reasoning_effort".into(), BUDGET_TIER.into());
@@ -301,7 +267,7 @@ pub(crate) fn parse_start(
         "messages".into(),
         json!([{"role": "user", "content": ""}, continued]),
     );
-    pre_normalize(&mut body, true, true, ChatInput::Chat)?;
+    pre_normalize(&mut body, true, true)?;
     body.insert("model".into(), model_name(v41).into());
     Ok(convert(body)?.parsing_options.thinking_initial_stage)
 }
@@ -403,12 +369,11 @@ fn effort(
     request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(Option<String>, Option<u32>), String> {
-    let kwargs_effort = Some(&request["chat_template_kwargs"]["reasoning_effort"])
+    let requested = Some(&request["chat_template_kwargs"]["reasoning_effort"])
         .filter(|effort| !effort.is_null())
-        .map(numeric_effort);
-    let request_effort = normalized_request_effort(request)?;
-    let requested = kwargs_effort
-        .or(request_effort)
+        .map(numeric_effort)
+        // pydantic's `Literal[...] | float` coerces numeric request efforts to floats.
+        .or_else(|| requested_effort(request).map(request_effort_value))
         .or_else(|| {
             defaults
                 .get("reasoning_effort")
@@ -424,6 +389,19 @@ fn effort(
             "DeepSeek-V4 reasoning_effort must be a named tier, got {effort}"
         )),
         Some(effort) => parse_effort_budget(&effort).map(|budget| (None, Some(budget))),
+    }
+}
+
+/// `protocol.py`: request efforts are a tier name or a float.
+fn request_effort_value(effort: &Value) -> Value {
+    match effort {
+        Value::String(text) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|_| !EFFORT_TIERS.contains(&text.as_str()))
+            .map_or_else(|| effort.clone(), |value| json!(value)),
+        Value::Number(number) => number.as_f64().map_or_else(|| effort.clone(), |v| json!(v)),
+        _ => effort.clone(),
     }
 }
 
@@ -477,51 +455,55 @@ fn parse_effort_budget(effort: &Value) -> Result<u32, String> {
     ))
 }
 
-/// Validate and filter top-level tools (`protocol.py::Tool` and `serving_chat.py`).
-fn handler_tools(request: &Value, input: ChatInput) -> Result<Option<Vec<Value>>, String> {
-    let tools = match &request["tools"] {
-        Value::Null => return Ok(None),
-        Value::Array(tools) if tools.is_empty() => return Ok(None),
-        Value::Array(tools) => tools,
-        other => return Err(format!("tools must be an array, got {other}")),
+/// The handler's tool dumps: none when `tool_choice` is `"none"` or the request
+/// has no tools, only the chosen one for a named choice (`serving_chat.py`).
+fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
+    let Some(tools) = request["tools"]
+        .as_array()
+        .filter(|tools| !tools.is_empty())
+    else {
+        return Ok(None);
     };
-    let filtered = dump_and_filter_tools(tools, request.get("tool_choice"), true, input)?;
-    Ok((!filtered.is_empty()).then_some(filtered))
-}
-
-fn validate_message_tools(message: &Value) -> Result<(), String> {
-    match message.get("tools") {
-        Some(Value::Array(tools)) => tools.iter().try_for_each(validate_tool_declaration),
-        Some(Value::Null) | None => Ok(()),
-        Some(other) => Err(format!("message tools must be an array, got {other}")),
-    }
-}
-
-fn dump_and_filter_tools(
-    tools: &[Value],
-    choice: Option<&Value>,
-    keep: bool,
-    input: ChatInput,
-) -> Result<Vec<Value>, String> {
-    let disable_tools = choice.and_then(Value::as_str) == Some("none");
-    let named_choice = choice
-        .filter(|c| c.is_object())
-        .map(|c| &c["function"]["name"]);
-    let retain = keep && !disable_tools;
-    let mut kept = if retain {
-        Vec::with_capacity(tools.len())
-    } else {
-        Vec::new()
-    };
-    for tool in tools {
-        // Validate every declared tool as `protocol.py::Tool` does before filtering.
-        if !retain || named_choice.is_some_and(|name| tool["function"]["name"] != *name) {
-            validate_tool_declaration(tool)?;
-        } else {
-            kept.push(validated_tool_dump_compact(tool, input)?);
+    let tools = match &request["tool_choice"] {
+        Value::String(choice) if choice == "none" => return Ok(None),
+        Value::Object(_) => {
+            let name = &request["tool_choice"]["function"]["name"];
+            let chosen: Vec<Value> = tools
+                .iter()
+                .filter(|tool| &tool["function"]["name"] == name)
+                .cloned()
+                .collect();
+            if chosen.is_empty() {
+                return Ok(None);
+            }
+            chosen
         }
+        _ => tools.clone(),
+    };
+    tools
+        .iter()
+        .map(tool_dump)
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// `Tool.model_dump()`, with the null fields `serving_deepseek_recipe` strips left out.
+fn tool_dump(tool: &Value) -> Result<Value, String> {
+    let mut function = function_dump(tool)?;
+    function.retain(|_, value| !value.is_null());
+    let mut dump = Map::new();
+    dump.insert(
+        "type".into(),
+        tool.get("type")
+            .filter(|t| !t.is_null())
+            .cloned()
+            .unwrap_or_else(|| "function".into()),
+    );
+    dump.insert("function".into(), function.into());
+    if let Some(defer) = tool.get("defer_loading").filter(|value| !value.is_null()) {
+        dump.insert("defer_loading".into(), pydantic_bool(defer)?.into());
     }
-    Ok(kept)
+    Ok(dump.into())
 }
 
 /// `deepseek_recipe_renderer.pre_normalize`: translate SGLang's request for
@@ -530,7 +512,6 @@ fn pre_normalize(
     body: &mut Map<String, Value>,
     thinking: bool,
     continue_final: bool,
-    input: ChatInput,
 ) -> Result<(), String> {
     body.insert(
         "thinking".into(),
@@ -543,13 +524,8 @@ fn pre_normalize(
     {
         body.remove("response_format");
     }
-    let choice = body.get("tool_choice").cloned();
-    let disable_tools = choice.as_ref().and_then(Value::as_str) == Some("none");
-    if !body.contains_key("tools") || disable_tools {
-        body.remove("tools");
-        body.remove("tool_choice");
-    } else {
-        match choice.as_ref() {
+    if body.contains_key("tools") {
+        match body.get("tool_choice") {
             Some(Value::String(choice)) if choice == "required" => {
                 // SGLang enforces the choice with its grammar, which expects the
                 // model to open the calls block itself.
@@ -558,6 +534,8 @@ fn pre_normalize(
             Some(Value::Object(_)) => _ = body.insert("tool_choice".into(), "auto".into()),
             _ => {}
         }
+    } else {
+        body.remove("tool_choice");
     }
     let Some(Value::Array(messages)) = body.get_mut("messages") else {
         return Err("messages must be an array".into());
@@ -565,23 +543,6 @@ fn pre_normalize(
     for message in messages.iter_mut() {
         if message["role"] == "developer" {
             message["role"] = "system".into();
-        }
-        let is_system = message["role"] == "system";
-        let is_user = message["role"] == "user";
-        if let Some(obj) = message.as_object_mut() {
-            let tools = match obj.remove("tools") {
-                Some(Value::Array(tools)) if !is_user => {
-                    dump_and_filter_tools(&tools, choice.as_ref(), is_system, input)?
-                }
-                Some(Value::Null) | None => Vec::new(),
-                Some(other) if !is_user => {
-                    return Err(format!("message tools must be an array, got {other}"));
-                }
-                Some(_) => Vec::new(),
-            };
-            if !tools.is_empty() {
-                obj.insert("tools".into(), Value::Array(tools));
-            }
         }
         let calls = message
             .get_mut("tool_calls")
@@ -668,58 +629,10 @@ fn attach_task(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokenizer"))]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn message_tools_validation_stripping_and_tool_choice_parity() {
-        let defaults = HashMap::new();
-
-        // Trailing assistant `tools` are validated before rewrite/pop on both continuation paths.
-        for (bad_body, want) in [
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "ok", "tools": "bad"}]}),
-                "message tools must be an array",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "ok", "tools": [{"type": null, "function": {"name": "foo"}}]}], "continue_final_message": true, "task": "action"}),
-                "invalid tool definition",
-            ),
-        ] {
-            let err = render(false, ChatInput::Chat, &bad_body, &defaults).unwrap_err();
-            assert!(err.contains(want), "got `{err}`");
-        }
-
-        // User ignores and assistant strips `tools`.
-        let stripped = json!({"messages": [
-            {"role": "user", "content": "Hi", "tools": "ignored"},
-            {"role": "assistant", "content": "ok", "tools": [{"type": "function", "function": {"name": "hidden_tool"}}]},
-            {"role": "user", "content": "next"},
-        ]});
-        let prompt = render(false, ChatInput::Chat, &stripped, &defaults)
-            .unwrap()
-            .0
-            .into_text();
-        assert!(!prompt.contains("hidden_tool"), "{prompt}");
-
-        // Narrowing `tool_choice` to a top-level tool drops developer `msg_tool` so V4 succeeds.
-        let combined = json!({
-            "model": "m",
-            "messages": [
-                {"role": "developer", "content": "SYS", "tools": [{"type": "function", "function": {"name": "msg_tool", "strict": true}}]},
-                {"role": "user", "content": "Hi"},
-            ],
-            "tools": [{"type": "function", "function": {"name": "top_tool", "parameters": {"type": "object"}}}],
-            "tool_choice": {"type": "function", "function": {"name": "top_tool"}},
-        });
-        let (prompt, _) = render(false, ChatInput::Chat, &combined, &defaults).unwrap();
-        assert!(prompt.as_str().contains("\"name\": \"top_tool\""));
-        assert!(!prompt.as_str().contains("\"name\": \"msg_tool\""));
-    }
-
-    #[cfg(feature = "tokenizer")]
     #[test]
     fn fastokens_preserves_byte_level_plain_text() {
         let spec = json!({
@@ -742,7 +655,6 @@ mod tests {
         assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
     }
 
-    #[cfg(feature = "tokenizer")]
     #[test]
     fn fastokens_keeps_recipe_segment_boundaries() {
         // "ab" is added vocabulary. The ordinary segment must still split it

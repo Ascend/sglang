@@ -1,10 +1,15 @@
 name: Full Test (NPU)
 
 on:
+#  pull_request:
+#    branches:
+#      - main
+#    paths:
+#      - ".github/workflows/full-test-npu.yml"
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Git ref (branch, tag, or SHA) to test. If not provided, uses the commit that triggered the workflow. Resolved to a commit SHA at start so all jobs test the same revision.'
+        description: 'Git ref (branch, tag, or SHA) to test. If not provided, uses the default branch.'
         required: false
         type: string
         default: ''
@@ -30,50 +35,38 @@ on:
         default: false
 
 concurrency:
-  group: full-test-npu-${{ inputs.ref || github.ref_name }}-${{ inputs.job_filter }}-${{ inputs.image_a3 }}-${{ inputs.image_a5 }}-${{ inputs.use_image_sglang }}
+  group: full-test-npu-${{ inputs.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
   set-image-config:
     runs-on: ubuntu-latest
     outputs:
-      ref: ${{ steps.resolve-ref.outputs.ref }}
+      ref: ${{ steps.set-vars.outputs.ref }}
       job_filter: ${{ steps.set-vars.outputs.job_filter }}
       nightly_job_filter: ${{ steps.set-vars.outputs.nightly_job_filter }}
       image_a3: ${{ steps.set-vars.outputs.image_a3 }}
       image_a5: ${{ steps.set-vars.outputs.image_a5 }}
       run_start_metadata: ${{ steps.set-vars.outputs.run_start_metadata }}
     steps:
-      # Resolve once so every downstream job checks out the same commit even if
-      # a branch advances mid-run.
-      - name: Resolve ref to commit SHA
-        id: resolve-ref
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_REF: ${{ inputs.ref }}
-        run: |
-          ref="${INPUT_REF:-${GITHUB_SHA}}"
-          if [[ "${ref}" =~ ^[0-9a-f]{40}$ ]]; then
-            sha="${ref}"
-          elif ! sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${ref}" --jq .sha 2>/dev/null)"; then
-            echo "::warning::Could not resolve '${ref}' to a commit SHA in ${GITHUB_REPOSITORY}; using it as-is"
-            sha="${ref}"
-          fi
-          echo "ref=${sha}" >> "$GITHUB_OUTPUT"
-
       - name: Set image config
         id: set-vars
         env:
           JOB_FILTER: ${{ inputs.job_filter }}
         run: |
+          if [ -z "${{ inputs.ref }}" ]; then
+            echo "ref=" >> $GITHUB_OUTPUT
+          else
+            echo "ref=${{ inputs.ref }}" >> $GITHUB_OUTPUT
+          fi
+
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
 
           # Validate job_filter tokens: "full-*" ids must exist here; "nightly-*"
           # ids are forwarded to nightly-test-npu.yml (which validates them). A typo
           # fails here instead of skipping every job and still reporting green.
-          FULL_TEST_JOBS="full-test-1-npu-a3 full-test-2-npu-a3 full-test-4-npu-a3 full-test-8-npu-a3 full-test-16-npu-a3 full-acc-test-2-npu-a3 full-acc-test-4-npu-a3 full-acc-test-8-npu-a3 full-acc-test-16-npu-a3 full-perf-test-2-npu-a3 full-perf-test-4-npu-a3 full-perf-test-8-npu-a3 full-perf-test-16-npu-a3 full-multi-node-tests"
+          FULL_TEST_JOBS="full-test-1-npu-a3 full-test-2-npu-a3 full-test-4-npu-a3 full-test-8-npu-a3 full-test-16-npu-a3 full-acc-test-2-npu-a3 full-acc-test-4-npu-a3 full-acc-test-8-npu-a3 full-acc-test-16-npu-a3 full-perf-test-2-npu-a3 full-perf-test-4-npu-a3 full-perf-test-8-npu-a3 full-perf-test-16-npu-a3 full-poc-multi-node-mix-tests"
           NIGHTLY_JOB_FILTER=""
           if [ -n "${JOB_FILTER}" ] && [ "${JOB_FILTER}" != "all" ]; then
             IFS=',' read -ra FILTER_IDS <<< "${JOB_FILTER}"
@@ -118,30 +111,10 @@ jobs:
           RUN_START_METADATA="$(python3 -c "import json,sys; print(json.dumps({'branch_label':sys.argv[1],'workflow_name':sys.argv[2],'create_time':sys.argv[3]}))" "$BRANCH_LABEL" "${{ github.workflow }}" "${BEIJING_CREATE_TIME}")"
           echo "run_start_metadata=${RUN_START_METADATA}" | tee -a $GITHUB_OUTPUT
 
-  # Stages run in order to limit NPU resource usage:
-  # functional -> accuracy -> perf -> multi-node -> nightly.
-  # Later stages check !cancelled() so a failed earlier stage does not hide the
-  # remaining results, and a job_filter that skips earlier stages still runs
-  # the selected jobs.
   nightly-test-npu:
-    needs:
-      - set-image-config
-      - full-test-1-npu-a3
-      - full-test-2-npu-a3
-      - full-test-4-npu-a3
-      - full-test-8-npu-a3
-      - full-test-16-npu-a3
-      - full-acc-test-2-npu-a3
-      - full-acc-test-4-npu-a3
-      - full-acc-test-8-npu-a3
-      - full-acc-test-16-npu-a3
-      - full-perf-test-2-npu-a3
-      - full-perf-test-4-npu-a3
-      - full-perf-test-8-npu-a3
-      - full-perf-test-16-npu-a3
-      - full-multi-node-tests
+    needs: [set-image-config]
     name: nightly-test-npu
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && needs.set-image-config.outputs.nightly_job_filter != 'none' }}
+    if: ${{ github.repository == 'sgl-project/sglang' && needs.set-image-config.outputs.nightly_job_filter != 'none' }}
     uses: ./.github/workflows/nightly-test-npu.yml
     with:
       ref: ${{ needs.set-image-config.outputs.ref }}
@@ -238,14 +211,13 @@ jobs:
 
   full-acc-test-2-npu-a3:
     name: full-acc-test-2-npu-a3
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-acc-test-2-npu-a3,')) }}
-    needs: [set-image-config, full-test-1-npu-a3, full-test-2-npu-a3, full-test-4-npu-a3, full-test-8-npu-a3, full-test-16-npu-a3]
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-acc-test-2-npu-a3,')) }}
+    needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       runner: linux-aarch64-a3-2-
       test_type: 'accuracy'
       test_suite: full-acc-test-2-npu-a3
-      partitions: '{"size":4,"arr":[0,1,2,3]}'
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       ref: ${{ needs.set-image-config.outputs.ref }}
       use_image_sglang: ${{ inputs.use_image_sglang }}
@@ -258,14 +230,13 @@ jobs:
 
   full-acc-test-4-npu-a3:
     name: full-acc-test-4-npu-a3
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-acc-test-4-npu-a3,')) }}
-    needs: [set-image-config, full-test-1-npu-a3, full-test-2-npu-a3, full-test-4-npu-a3, full-test-8-npu-a3, full-test-16-npu-a3]
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-acc-test-4-npu-a3,')) }}
+    needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       runner: linux-aarch64-a3-4-
       test_type: 'accuracy'
       test_suite: full-acc-test-4-npu-a3
-      partitions: '{"size":2,"arr":[0,1]}'
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       ref: ${{ needs.set-image-config.outputs.ref }}
       use_image_sglang: ${{ inputs.use_image_sglang }}
@@ -278,8 +249,8 @@ jobs:
 
   full-acc-test-8-npu-a3:
     name: full-acc-test-8-npu-a3
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-acc-test-8-npu-a3,')) }}
-    needs: [set-image-config, full-test-1-npu-a3, full-test-2-npu-a3, full-test-4-npu-a3, full-test-8-npu-a3, full-test-16-npu-a3]
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-acc-test-8-npu-a3,')) }}
+    needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       runner: linux-aarch64-a3-8-
@@ -297,14 +268,13 @@ jobs:
 
   full-acc-test-16-npu-a3:
     name: full-acc-test-16-npu-a3
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-acc-test-16-npu-a3,')) }}
-    needs: [set-image-config, full-test-1-npu-a3, full-test-2-npu-a3, full-test-4-npu-a3, full-test-8-npu-a3, full-test-16-npu-a3]
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-acc-test-16-npu-a3,')) }}
+    needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       runner: linux-aarch64-a3-16-
       test_type: 'accuracy'
       test_suite: full-acc-test-16-npu-a3
-      partitions: '{"size":2,"arr":[0,1]}'
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       ref: ${{ needs.set-image-config.outputs.ref }}
       use_image_sglang: ${{ inputs.use_image_sglang }}
@@ -317,8 +287,8 @@ jobs:
 
   full-perf-test-2-npu-a3:
     name: full-perf-test-2-npu-a3
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-perf-test-2-npu-a3,')) }}
-    needs: [set-image-config, full-test-1-npu-a3, full-test-2-npu-a3, full-test-4-npu-a3, full-test-8-npu-a3, full-test-16-npu-a3, full-acc-test-2-npu-a3, full-acc-test-4-npu-a3, full-acc-test-8-npu-a3, full-acc-test-16-npu-a3]
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-perf-test-2-npu-a3,')) }}
+    needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       self_name: full-perf-test-2-npu-a3
@@ -334,8 +304,8 @@ jobs:
 
   full-perf-test-4-npu-a3:
     name: full-perf-test-4-npu-a3
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-perf-test-4-npu-a3,')) }}
-    needs: [set-image-config, full-test-1-npu-a3, full-test-2-npu-a3, full-test-4-npu-a3, full-test-8-npu-a3, full-test-16-npu-a3, full-acc-test-2-npu-a3, full-acc-test-4-npu-a3, full-acc-test-8-npu-a3, full-acc-test-16-npu-a3]
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-perf-test-4-npu-a3,')) }}
+    needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       self_name: full-perf-test-4-npu-a3
@@ -351,8 +321,8 @@ jobs:
 
   full-perf-test-8-npu-a3:
     name: full-perf-test-8-npu-a3
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-perf-test-8-npu-a3,')) }}
-    needs: [set-image-config, full-test-1-npu-a3, full-test-2-npu-a3, full-test-4-npu-a3, full-test-8-npu-a3, full-test-16-npu-a3, full-acc-test-2-npu-a3, full-acc-test-4-npu-a3, full-acc-test-8-npu-a3, full-acc-test-16-npu-a3]
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-perf-test-8-npu-a3,')) }}
+    needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       self_name: full-perf-test-8-npu-a3
@@ -368,8 +338,8 @@ jobs:
 
   full-perf-test-16-npu-a3:
     name: full-perf-test-16-npu-a3
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-perf-test-16-npu-a3,')) }}
-    needs: [set-image-config, full-test-1-npu-a3, full-test-2-npu-a3, full-test-4-npu-a3, full-test-8-npu-a3, full-test-16-npu-a3, full-acc-test-2-npu-a3, full-acc-test-4-npu-a3, full-acc-test-8-npu-a3, full-acc-test-16-npu-a3]
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-perf-test-16-npu-a3,')) }}
+    needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       self_name: full-perf-test-16-npu-a3
@@ -383,31 +353,24 @@ jobs:
       skip_pr_test_health_check: 'true'
     secrets: inherit
 
-  full-multi-node-tests:
+  full-poc-multi-node-mix-tests:
     name: multi-node-mix-poc
-    if: ${{ !cancelled() && needs.set-image-config.result == 'success' && github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-multi-node-tests,')) }}
-    needs: [set-image-config, full-test-1-npu-a3, full-test-2-npu-a3, full-test-4-npu-a3, full-test-8-npu-a3, full-test-16-npu-a3, full-acc-test-2-npu-a3, full-acc-test-4-npu-a3, full-acc-test-8-npu-a3, full-acc-test-16-npu-a3, full-perf-test-2-npu-a3, full-perf-test-4-npu-a3, full-perf-test-8-npu-a3, full-perf-test-16-npu-a3]
+    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-poc-multi-node-mix-tests,')) }}
+    needs: [set-image-config]
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         test_config:
-          # HiCache mooncake cases; topology comes from each case's
-          # NPU_TEST_RESOURCE_INFO (1 prefill + 1 decode + 1 router, PD separation).
-          - name: test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_16p_mooncake
-            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_16p_mooncake.py
-            test_type: 'perf'
-          - name: test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
-            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake.py
-            test_type: 'perf'
-          - name: test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake
-            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake.py
-            test_type: 'perf'
-          - name: test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy
-            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy.py
-            test_type: 'perf'
-          - name: test_npu_kimi_k3_1p1d_mooncake_dummy
-            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_kimi_k3_1p1d_mooncake_dummy.py
+          # kimi_k2_6 performance tests
+          - name: kimi_k2_6_w4a8_16p_in64k_out1k_100ms_aime25
+            node_size: 2
+            test_case: test/registered/npu/accuracy/kimi_k2_6/test_npu_kimi_k2_6_w4a8_16p_in64k_out1k_100ms_aime25.py
+            test_type: 'accuracy'
+          # deepseek_v4_pro performance tests
+          - name: deepseek_v4_pro_16p_in128k_out1k_prefix90_20ms
+            node_size: 2
+            test_case: test/registered/npu/performance/deepseek_v4_pro/test_npu_deepseek_v4_pro_w4a8_16p_in128k_out1k_prefix90_20ms.py
             test_type: 'perf'
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
@@ -416,9 +379,10 @@ jobs:
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'perf' }}
       test_config_name: ${{ matrix.test_config.name }}
+      node_size: ${{ matrix.test_config.node_size }}
       test_case: ${{ matrix.test_config.test_case }}
       image: ${{ needs.set-image-config.outputs.image_a3 }}
-      prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
+      prefill_decode_deployment: 'mix'
       transformers_version: ''
       run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
     secrets: inherit
@@ -441,11 +405,12 @@ jobs:
       - full-perf-test-4-npu-a3
       - full-perf-test-8-npu-a3
       - full-perf-test-16-npu-a3
-      - full-multi-node-tests
+      - full-poc-multi-node-mix-tests
     runs-on: ubuntu-latest
+    container:
+      image: docker.m.daocloud.io/ubuntu:22.04
     steps:
       - name: Check if any job failed
-        shell: bash
         run: |
           if [[ "${{ contains(needs.*.result, 'failure') }}" == "true" ]]; then
             echo "One or more full test jobs failed"

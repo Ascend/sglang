@@ -412,11 +412,10 @@ class TestKVCacheShadow(CustomTestCase):
                 parent_block_hash=None,
                 token_ids=[1, 2, 3, 4],
                 block_size=2,
-                lora_id=7,
+                lora_id=None,
                 medium=GPU,
                 cache_salt="engine",
                 session_id="s1",
-                lora_name="adapter",
                 request_cache_salt=request_salt,
             )
             shadow = KVCacheShadow()

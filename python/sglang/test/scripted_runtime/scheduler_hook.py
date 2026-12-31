@@ -8,11 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Generator, List, Optional, Tuple
 
-import msgspec
 import zmq
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import sock_recv, sock_send, wrap_as_pickle
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.test.scripted_runtime.background_http_poster import BackgroundHttpPoster
@@ -21,7 +21,6 @@ from sglang.test.scripted_runtime.io_struct import (
     HookReady,
     OutOfBandError,
     RunScript,
-    ScriptedCommand,
     ScriptFailed,
     ScriptSucceeded,
     Shutdown,
@@ -155,9 +154,9 @@ class ScriptedSchedulerHook:
         socket = get_zmq_socket(ctx_zmq, zmq.PAIR, endpoint, bind=False)
         try:
             yield from _drive_engine_through_warmup(self._context)
-            socket.send(msgspec.msgpack.encode(HookReady()))
+            sock_send(socket, wrap_as_pickle(HookReady()))
             while True:
-                msg = msgspec.msgpack.decode(socket.recv(), type=ScriptedCommand)
+                msg = sock_recv(socket)
                 match msg:
                     case Shutdown():
                         return
@@ -170,13 +169,14 @@ class ScriptedSchedulerHook:
                         try:
                             yield from sub_gen
                         except Exception:
-                            socket.send(
-                                msgspec.msgpack.encode(
+                            sock_send(
+                                socket,
+                                wrap_as_pickle(
                                     ScriptFailed(traceback=traceback.format_exc())
                                 ),
                             )
                         else:
-                            socket.send(msgspec.msgpack.encode(ScriptSucceeded()))
+                            sock_send(socket, wrap_as_pickle(ScriptSucceeded()))
                     case _:
                         raise ValueError(f"dispatch loop: unknown command {msg!r}")
         finally:

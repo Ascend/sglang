@@ -503,7 +503,7 @@ const generateCommandFromConfig = (config) => {
     command = `${config.env_vars} `;
   }
 
-  command += 'sglang serve \\\n';
+  command += 'python3 -m sglang.launch_server \\\n';
   command += `  --model-path ${config.model_path}`;
 
   for (const [key, value] of Object.entries(config)) {

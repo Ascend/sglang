@@ -9,19 +9,12 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.models.transformers import MultiModalMixin
-from sglang.srt.multimodal.modality import Modality
-
-
-class _LightweightMultiModal(MultiModalMixin):
-    def __init__(self):
-        self.model = torch.nn.Linear(1, 1)
 
 
 def _make_item(modality_name, feature, model_specific_data=None):
-    return MultimodalDataItem(
-        modality=Modality[modality_name],
+    return SimpleNamespace(
+        modality=SimpleNamespace(name=modality_name),
         feature=feature,
         model_specific_data=model_specific_data or {},
     )
@@ -41,8 +34,13 @@ def _make_forward_batch(mm_inputs, is_decode=False, contains_mm_inputs=True):
 
 
 def _make_self():
-    """Lightweight MultiModalMixin instance backed by a minimal torch module."""
-    return _LightweightMultiModal()
+    """Lightweight stand-in for a TransformersForCausalLM instance -- only
+    `.model` (for the device lookup) and the mixin's own feature-key map
+    are actually used by `_collect_mm_kwargs`."""
+    return SimpleNamespace(
+        model=torch.nn.Linear(1, 1),
+        _mm_feature_kwarg=MultiModalMixin._mm_feature_kwarg,
+    )
 
 
 class TestCollectMmKwargs5DPadding(unittest.TestCase):

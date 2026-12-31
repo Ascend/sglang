@@ -273,19 +273,16 @@ mod tests {
                 RustServerEndpoint {
                     dp_rank: 2,
                     endpoint: url_b,
-                    tls_endpoint: None,
                     peer_token: None,
                 },
                 RustServerEndpoint {
                     dp_rank: 1,
                     endpoint: "http://127.0.0.1:1".into(),
-                    tls_endpoint: None,
                     peer_token: None,
                 },
                 RustServerEndpoint {
                     dp_rank: 0,
                     endpoint: url_a,
-                    tls_endpoint: None,
                     peer_token: None,
                 },
             ],
@@ -362,7 +359,6 @@ mod tests {
             rust_server_endpoints: vec![RustServerEndpoint {
                 dp_rank: 1,
                 endpoint: url,
-                tls_endpoint: None,
                 peer_token: None,
             }],
             ..Default::default()

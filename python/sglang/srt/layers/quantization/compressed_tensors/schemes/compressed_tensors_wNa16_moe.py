@@ -78,7 +78,6 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         quant_config: CompressedTensorsConfig,
         weight_quant: QuantizationArgs,
         num_gpu_experts: int = -1,
-        scheme_format: str | None = None,
     ):
         self.quant_config = quant_config
         # Per-layer scheme already resolved by get_moe_scheme(); reuse it directly
@@ -91,14 +90,8 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         self.actorder = _normalize_actorder(config.actorder)
         self.sym = config.symmetric
 
-        effective_format = scheme_format or self.quant_config.quant_format
-        allowed_formats = (
-            (CompressionFormat.pack_quantized.value,)
-            if scheme_format is not None
-            else (CompressionFormat.pack_quantized.value, "mixed-precision")
-        )
         if not (
-            effective_format in allowed_formats
+            self.quant_config.quant_format == CompressionFormat.pack_quantized.value
             and self.num_bits in WNA16_SUPPORTED_BITS
         ):
             raise ValueError(
@@ -605,9 +598,8 @@ class CompressedTensorsWNA16DeepGemmMoE(CompressedTensorsWNA16MoE):
         quant_config: CompressedTensorsConfig,
         weight_quant: QuantizationArgs,
         num_gpu_experts: int = -1,
-        scheme_format: str | None = None,
     ):
-        super().__init__(quant_config, weight_quant, num_gpu_experts, scheme_format)
+        super().__init__(quant_config, weight_quant, num_gpu_experts)
         # ``get_deep_gemm_quant_info`` forwards only the packed weights and
         # scales -- no zero points, g_idx or sort indices -- so anything but a
         # symmetric, non-act-order checkpoint would quietly compute the wrong

@@ -17,17 +17,15 @@ import pytest
 import torch
 import triton
 
-from sglang.multimodal_gen.runtime.layers.attention.backends.h3 import (
-    vsa_kernels as vsa_h3_kernels,
-)
-from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
+from sglang.multimodal_gen.runtime.layers.attention.backends import vsa_h3_kernels
+from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
     VSA_H3_TILE_ELEMS,
     VideoSparseAttentionH3Impl,
     VideoSparseAttentionH3MetadataBuilder,
     _topk_tile_lists,
     vsa_h3_fold_gate,
 )
-from sglang.multimodal_gen.runtime.layers.attention.backends.h3.vsa_kernels import (
+from sglang.multimodal_gen.runtime.layers.attention.backends.vsa_h3_kernels import (
     vsa_h3_topk_lists,
 )
 
@@ -464,7 +462,7 @@ def test_metadata_tile_geometry_accounts_every_row() -> None:
 def test_pointer_load_path_selection() -> None:
     """sm80 (A100) takes the raw-pointer kernel; Hopper and newer take the TMA
     descriptor kernel."""
-    from sglang.multimodal_gen.runtime.layers.attention.backends.h3.vsa_kernels import (
+    from sglang.multimodal_gen.runtime.layers.attention.backends.vsa_h3_kernels import (
         _use_pointer_loads,
     )
 
@@ -481,8 +479,8 @@ def test_vsa_h3_module_imports_without_sm100_symbol() -> None:
     kernel): the dependency is imported lazily inside the sm100 branch only."""
     import importlib
 
-    from sglang.multimodal_gen.runtime.layers.attention.backends.h3 import (
-        vsa_kernels as vsa_h3_kernels,
+    from sglang.multimodal_gen.runtime.layers.attention.backends import (
+        vsa_h3_kernels,
     )
 
     importlib.reload(vsa_h3_kernels)

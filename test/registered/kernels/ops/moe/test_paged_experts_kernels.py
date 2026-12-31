@@ -978,7 +978,7 @@ class _SlotReader:
 
 class _Identity:
     @staticmethod
-    def finish(merged, hidden_states, routed_scaling_factor, topk_output):
+    def finish(merged, hidden_states, routed_scaling_factor):
         return merged
 
 

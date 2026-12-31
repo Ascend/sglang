@@ -21,7 +21,11 @@ from sglang.multimodal_gen.runtime.layers.quantization import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
     ConvRotInt8Config,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+    ConvRotInt8ComfyKitchenLinearMethod,
+    comfy_kitchen_available,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
     ConvRotInt8JitLinearMethod,
     apply_convrot_int8_gelu_input,
     apply_convrot_int8_shared_input,
@@ -29,18 +33,15 @@ from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
     convrot_int8_fuses_gelu_input,
     convrot_int8_shares_input,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
-    ConvRotInt8ComfyKitchenLinearMethod,
-    comfy_kitchen_available,
-)
 
 _CONFIG_MODULE = (
     "sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config"
 )
 _LOAD_JIT_KERNEL = (
-    "sglang.multimodal_gen.runtime.layers.quantization.convrot.jit._load_jit_kernel"
+    "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit."
+    "_load_jit_kernel"
 )
-_LOAD_COMFY_KITCHEN = "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen._load_comfy_kitchen"
+_LOAD_COMFY_KITCHEN = "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen._load_comfy_kitchen"
 
 QWEN_IMAGE_IGNORED_LAYERS = ["img_mod", "txt_mod", "txt_mlp.net.2"]
 
@@ -602,7 +603,7 @@ def test_auto_logs_why_the_jit_backend_is_unavailable(caplog):
     )
     with (
         patch(
-            "sglang.multimodal_gen.runtime.layers.quantization.convrot.jit."
+            "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit."
             "jit_convrot_unavailable_reason",
             return_value=reason,
         ),

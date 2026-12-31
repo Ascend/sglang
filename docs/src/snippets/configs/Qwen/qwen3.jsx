@@ -263,7 +263,7 @@ export const config = (() => {
       modelName = `Qwen/Qwen3-${config.baseName}${quantSuffix}`;
     }
 
-    let cmd = 'sglang serve \\\n';
+    let cmd = 'python -m sglang.launch_server \\\n';
     cmd += `  --model ${modelName}`;
 
     if (hardware === 'xeon') {

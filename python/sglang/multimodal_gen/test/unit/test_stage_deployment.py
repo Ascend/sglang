@@ -7,7 +7,6 @@ import json
 import pickle
 import sys
 import threading
-from dataclasses import dataclass
 from graphlib import CycleError
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -18,7 +17,6 @@ import zmq
 import zmq.asyncio
 
 import sglang.multimodal_gen.runtime.disaggregation.deployment.launch as deployment_launch
-import sglang.multimodal_gen.runtime.disaggregation.deployment.worker as deployment_worker
 import sglang.multimodal_gen.runtime.entrypoints.launch_server as launch_module
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.sample.wan import WanT2V_1_3B_SamplingParams
@@ -28,8 +26,6 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.coordinator import 
 )
 from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
     capture_request,
-    decode_rank_data,
-    encode_rank_data,
     load_reply,
     pack_fields,
     restore_request,
@@ -46,20 +42,13 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import rp
 from sglang.multimodal_gen.runtime.disaggregation.deployment.worker import (
     DeploymentWorker,
     run_partition,
-    run_stage_worker,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
     SlotHandle,
     TransferTensorBuffer,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    decode_message,
-    encode_message,
-    local_types,
-    request_types,
-)
-from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
-    LTX2FlowMatchScheduler,
+    request_pickle_globals,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
@@ -74,7 +63,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.postprocess import (
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
 from sglang.multimodal_gen.runtime.utils.image_io import inline_local_image_paths
-from sglang.srt.utils.network import get_free_port
 
 
 def specs():
@@ -313,23 +301,13 @@ def test_invalid_stage_indices_rejected(selectors):
         )
 
 
-def test_request_context_remaps_the_sender_device_to_the_receiver():
-    # torch.device needs no card, so the remap is checked for every device type.
-    for sender, receiver in (("cuda", "cuda:1"), ("xpu", "xpu:1")):
-        req = Req(prompt="original")
-        req.extra["devices"] = (torch.device(sender, 0), torch.device("cpu"))
-        context = capture_request(req)
-        tensors, scalar = pack_fields({REQUEST_CONTEXT: context})
-        received = unpack_fields(tensors, scalar)[REQUEST_CONTEXT]
-        restored = Req(prompt="receiver")
-        restore_request(restored, received, receiver)
-        assert restored.extra["devices"] == (
-            torch.device(receiver),
-            torch.device("cpu"),
-        )
-
-
-def test_worker_retains_reusable_model_outputs():
+def test_worker_retains_reusable_model_outputs(monkeypatch):
+    for method in ("set_device", "reset_peak_memory_stats"):
+        monkeypatch.setattr(torch.cuda, method, lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 1024**2)
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None)
+    )
     buffer = torch.zeros(2)
 
     def forward(req):
@@ -339,12 +317,6 @@ def test_worker_retains_reusable_model_outputs():
 
     worker = object.__new__(DeploymentWorker)
     worker.device = "cpu"
-    worker.device_module = SimpleNamespace(
-        set_device=lambda *args: None,
-        reset_peak_memory_stats=lambda: None,
-        max_memory_reserved=lambda: 1024**2,
-        Event=lambda: SimpleNamespace(record=lambda: None),
-    )
     worker.role = SimpleNamespace(outputs=("latents",))
     worker.scheduler = SimpleNamespace(
         server_args=None,
@@ -477,7 +449,7 @@ def test_coordinator_parallel_join_and_cleanup():
 
         async def peer(name, socket):
             while True:
-                message = decode_message(await socket.recv(), request_types())
+                message = pickle.loads(await socket.recv())
                 method = message["method"]
                 if method == "execute":
                     if require_join and name in ("text", "image"):
@@ -499,7 +471,7 @@ def test_coordinator_parallel_join_and_cleanup():
                 else:
                     live.discard(message["ticket"])
                     reply = {}
-                await socket.send(encode_message(reply))
+                await socket.send(pickle.dumps(reply))
 
         roles = {}
         for stage in specs():
@@ -541,11 +513,7 @@ def test_coordinator_parallel_join_and_cleanup():
             async def control_peer():
                 while True:
                     frames = await control.recv_multipart()
-                    await server._handle(
-                        control,
-                        frames[:-1],
-                        decode_message(frames[-1], request_types()),
-                    )
+                    await server._handle(control, frames[:-1], pickle.loads(frames[-1]))
 
             tasks.append(asyncio.create_task(control_peer()))
             descriptor = await rpc(
@@ -597,10 +565,9 @@ def test_coordinator_parallel_join_and_cleanup():
     asyncio.run(run())
 
 
-def test_empty_partition_error_is_not_success():
-    device_module = SimpleNamespace(
-        reset_peak_memory_stats=lambda: None, max_memory_reserved=lambda: 0
-    )
+def test_empty_partition_error_is_not_success(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 0)
 
     def fail(*args):
         raise RuntimeError("")
@@ -610,33 +577,7 @@ def test_empty_partition_error_is_not_success():
         server_args=None,
         _is_multi_rank=lambda: False,
     )
-    assert (
-        run_partition(scheduler, SimpleNamespace(extra={}), device_module)
-        == "RuntimeError"
-    )
-
-
-def test_non_root_stage_rank_runs_partition_on_its_device(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        deployment_worker.current_platform, "get_device", lambda local_rank: "cpu"
-    )
-    monkeypatch.setattr(
-        deployment_worker, "broadcast_request", lambda scheduler, req: "req"
-    )
-    monkeypatch.setattr(
-        deployment_worker,
-        "run_partition",
-        lambda scheduler, req, device_module: calls.append((req, device_module)),
-    )
-    pending = iter([object(), None])
-    scheduler = SimpleNamespace(
-        gpu_id=1,
-        worker=SimpleNamespace(local_rank=1),
-        _broadcast_to_all_ranks=lambda _: next(pending),
-    )
-    run_stage_worker(scheduler)
-    assert calls == [("req", torch.cpu)]
+    assert run_partition(scheduler, SimpleNamespace(extra={})) == "RuntimeError"
 
 
 @pytest.mark.parametrize("error", ["invalid encoder input", ""])
@@ -662,7 +603,7 @@ def test_client_failure_cancels_outstanding_rpc(monkeypatch, error):
             first = True
             while True:
                 frames = await socket.recv_multipart()
-                message = decode_message(frames[-1], request_types())
+                message = pickle.loads(frames[-1])
                 if message["method"] == "encode":
                     if not first:
                         continue
@@ -670,7 +611,7 @@ def test_client_failure_cancels_outstanding_rpc(monkeypatch, error):
                     reply = {"error": error}
                 else:
                     reply = {}
-                await socket.send_multipart([*frames[:-1], encode_message(reply)])
+                await socket.send_multipart([*frames[:-1], pickle.dumps(reply)])
 
         task = asyncio.create_task(peer())
         try:
@@ -805,7 +746,6 @@ def test_receive_waits_for_copy_before_freeing_slot(monkeypatch, cancel):
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
-@dataclass
 class _UnknownMetadata:
     pass
 
@@ -814,12 +754,12 @@ class _UnknownMetadata:
 def test_stage_router_rejects_unknown_types_and_keeps_serving(coordinator):
     async def run():
         socket = AsyncMock()
-        allowed = request_types(WanT2V_1_3B_SamplingParams)
+        allowed = request_pickle_globals(WanT2V_1_3B_SamplingParams)
 
         async def decode(message):
             return await transport.decode_request(
                 socket,
-                [b"peer", b"", encode_message(message)],
+                [b"peer", b"", pickle.dumps(message)],
                 allowed,
                 coordinator=coordinator,
             )
@@ -842,70 +782,11 @@ def test_stage_router_rejects_unknown_types_and_keeps_serving(coordinator):
 def test_stage_rpc_rejects_unregistered_reply_and_closes_socket():
     socket = Mock()
     socket.send = AsyncMock()
-    socket.recv = AsyncMock(return_value=encode_message({"values": _UnknownMetadata()}))
+    socket.recv = AsyncMock(return_value=pickle.dumps({"values": _UnknownMetadata()}))
     context = SimpleNamespace(socket=lambda _: socket)
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError, match="Blocked unsafe global"):
         asyncio.run(rpc(context, "tcp://127.0.0.1:1234", {"method": "ping"}, 5))
     socket.close.assert_called_once()
-
-
-def test_rank_broadcast_preserves_ltx_scheduler():
-    req = Req(prompt="ltx")
-    req.scheduler = LTX2FlowMatchScheduler()
-    req.scheduler.set_timesteps(sigmas=[1.0, 0.5], device="cpu")
-
-    (received,) = decode_rank_data(
-        encode_rank_data([req]), local_types(type(req.sampling_params))
-    )
-    assert type(received.scheduler) is LTX2FlowMatchScheduler
-    torch.testing.assert_close(received.scheduler.sigmas, req.scheduler.sigmas)
-    received.scheduler.set_timesteps(sigmas=[0.4, 0.2], device="cpu")
-    torch.testing.assert_close(received.scheduler.sigmas, torch.tensor([0.4, 0.2, 0.0]))
-
-    class UnregisteredScheduler(LTX2FlowMatchScheduler):
-        pass
-
-    req.scheduler = UnregisteredScheduler()
-    with pytest.raises(TypeError, match="Unsupported media field"):
-        encode_rank_data([req])
-
-
-def test_rank_broadcast_supports_local_and_diffusers_schedulers():
-    import diffusers.schedulers as diffusers_schedulers
-    import msgspec
-
-    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_dpm_solver_multistep import (
-        DPMSolverMultistepScheduler,
-    )
-    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_helios import (
-        HeliosScheduler,
-        HeliosSchedulerConfig,
-    )
-    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_self_forcing_flow_match import (
-        SelfForcingFlowMatchScheduler,
-    )
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ideogram import (
-        Ideogram4Scheduler,
-    )
-
-    for scheduler in (
-        HeliosScheduler(num_train_timesteps=100, shift=2.0),
-        DPMSolverMultistepScheduler(),
-        SelfForcingFlowMatchScheduler(),
-        Ideogram4Scheduler(),
-        diffusers_schedulers.DDIMScheduler(),
-    ):
-        req = Req(prompt="sched")
-        req.scheduler = scheduler
-        (received,) = decode_rank_data(encode_rank_data([req]), local_types())
-        assert type(received.scheduler) is type(scheduler)
-        if isinstance(scheduler, HeliosScheduler):
-            assert isinstance(received.scheduler.config, HeliosSchedulerConfig)
-            assert received.scheduler.config.shift == 2.0
-
-    bad = msgspec.msgpack.encode({"version": 1, "value": ["schedule", "os.system", {}]})
-    with pytest.raises(ValueError, match="Unsupported stage scheduler"):
-        decode_rank_data(bad, local_types())
 
 
 def test_nested_stage_context_has_separate_contract():
@@ -919,13 +800,13 @@ def test_nested_stage_context_has_separate_contract():
     torch.testing.assert_close(restored.scheduler.sigmas, req.scheduler.sigmas)
     result = restored.extra["_deployment_result"]
     torch.testing.assert_close(
-        load_reply(encode_message(result)).output[0], torch.ones(2)
+        load_reply(pickle.dumps(result)).output[0], torch.ones(2)
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError, match="Blocked unsafe global"):
         load_reply(pickle.dumps(req.scheduler))
 
     req.extra["unregistered"] = _UnknownMetadata()
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError, match="Blocked unsafe global"):
         restore_request(
             restored, capture_request(req), "cpu", WanT2V_1_3B_SamplingParams
         )
@@ -943,13 +824,12 @@ def test_stage_router_never_binds_wildcard(host):
 def test_coordinator_continues_after_rejecting_message():
     async def run():
         context = zmq.asyncio.Context()
-        endpoint = f"tcp://127.0.0.1:{get_free_port()}"
+        holder = context.socket(zmq.REP)
+        port = holder.bind_to_random_port("tcp://127.0.0.1")
+        holder.close()
+        endpoint = f"tcp://127.0.0.1:{port}"
         coordinator = DeploymentServer(SimpleNamespace(roles={}))
         task = asyncio.create_task(coordinator.serve(endpoint))
-        while not coordinator.ready.is_set():
-            if task.done():
-                task.result()
-            await asyncio.sleep(0.01)
         try:
             with pytest.raises(RuntimeError, match="Invalid stage request"):
                 await rpc(

@@ -14,9 +14,6 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.decode_token_estimator import (
-    DecodeTokenEstimator,
-)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -319,7 +316,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
                 tree_cache=cache,
                 token_to_kv_pool_allocator=allocator,
                 running_batch=ScheduleBatch(reqs=[]),
-                estimator=DecodeTokenEstimator.fixed(0.7),
+                new_token_ratio=0.7,
                 rem_input_tokens=2048,
                 rem_chunk_tokens=None,
                 block_tokens=block_quota(scheduler.dllm_config, input_tokens=2048),

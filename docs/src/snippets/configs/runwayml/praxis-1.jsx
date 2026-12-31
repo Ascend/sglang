@@ -2,6 +2,7 @@ export const config = {
   modelName: "Praxis-1",
   github: { cookbookModel: "Runway/Praxis-1" },
   supportedHardware: ["h100", "h200", "b200"],
+  groupHardware: false,
   runModes: () => ["python"],
   showPlaygroundLink: false,
   matchDims: [],

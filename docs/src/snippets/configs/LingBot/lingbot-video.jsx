@@ -22,9 +22,10 @@ export const config = (() => {
     ring_degree: 1,
   };
   const config = {
-    modelName: "LingBot-Video 1.0",
+    modelName: "LingBot Video MoE",
     supportedHardware: ["cuda"],
     hardware: [{ id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" }],
+    groupHardware: false,
     matchDims: [],
     overlayDims: [],
     commandBuilder: {

@@ -17,6 +17,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 # extension symbols so importing the module remains valid on CPU CI runners.
 _sgl_kernel_stub = ModuleType("sgl_kernel")
 _sgl_kernel_stub.cutlass_w4a8_moe_mm = Mock()
+_sgl_kernel_stub.get_cutlass_w4a8_moe_mm_data = Mock()
 _sgl_kernel_stub.silu_and_mul = Mock()
 # Loaded before the patch.dict stub below, which unloads every module first
 # imported inside it while their torch inductor registrations stay.
@@ -65,7 +66,7 @@ class TestW4AFP8DeepEPNormalPostReorder(CustomTestCase):
         preprocess_result = (
             torch.arange(num_tokens * topk),
             src2dst,
-            torch.tensor([0, 2, 4]),
+            torch.empty(0),
         )
 
         strides = torch.zeros((num_experts, 3), dtype=torch.int64)
@@ -100,9 +101,10 @@ class TestW4AFP8DeepEPNormalPostReorder(CustomTestCase):
             ),
             patch.object(
                 w4a8_moe,
-                "compute_problem_sizes_w4a8",
-                new=Mock(),
-            ) as fill_sizes,
+                "get_cutlass_w4a8_moe_mm_data",
+                new=lambda *args, **kwargs: None,
+                create=True,
+            ),
             patch.object(
                 w4a8_moe,
                 "cutlass_w4a8_moe_mm",
@@ -139,8 +141,6 @@ class TestW4AFP8DeepEPNormalPostReorder(CustomTestCase):
                 layer.w2_input_scale,
             )
 
-        self.assertIs(fill_sizes.call_args.kwargs["offsets_out"], expert_offsets)
-        self.assertIs(fill_sizes.call_args.args[0], preprocess_result[2])
         self.assertEqual(output.shape, (num_tokens, hidden_size))
         self.assertEqual(output.dtype, torch.bfloat16)
 

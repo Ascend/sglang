@@ -399,6 +399,7 @@ class SanaWMRealtimeStage(RealtimeDiffusionStage):
     def _build_refiner_runner(
         self,
         state,
+        batch: Req,
         *,
         device: torch.device,
         spatial_shape: tuple[int, int],

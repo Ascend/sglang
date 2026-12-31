@@ -274,9 +274,8 @@ def _decode_update_kernel(
     pages_ptr,  # [R, NP] int32 64-token page table (row r is request r)
     pages_stride,
     num_pages,
-    raw_ptr,  # [slots, 128] or [req_slots * RING_SIZE, 128] bf16 raw keys
+    raw_ptr,  # [slots, 128] bf16 raw keys
     raw_slots,
-    req_ptr,  # [R] request row indices when RING_SIZE > 0
     wv_ptr,
     wg_ptr,
     ape_ptr,
@@ -284,36 +283,25 @@ def _decode_update_kernel(
     inv_freq_ptr,
     buf_ptr,
     buf_page_stride,
-    xyz_ptr,  # [slots, 3] or [req_slots * RING_SIZE, 3] int32 MRoPE positions
+    xyz_ptr,  # [slots, 3] int32 MRoPE positions per KV slot (MROPE only)
     eps,
     RATIO: tl.constexpr,
     PAGE: tl.constexpr,
     MROPE: tl.constexpr,
     S1: tl.constexpr,
     S2: tl.constexpr,
-    RING_SIZE: tl.constexpr,
 ):
     """Decode: normalize and store each row's raw key, then pool the row's group
     if this token completes it."""
     r = tl.program_id(0)
-    out_slot = tl.load(out_loc_ptr + r).to(tl.int64)
-    if RING_SIZE > 0:
-        if out_slot <= 0:
-            return
     d = tl.arange(0, 128)
     x = tl.load(key_ptr + r * key_stride + d).to(tl.float32)
     w = tl.load(key_norm_ptr + d).to(tl.float32)
     key = x * tl.rsqrt(tl.sum(x * x, axis=0) / 128 + key_eps) * w
-    pos = tl.load(seqlen_ptr + r).to(tl.int64) - 1
-    if RING_SIZE > 0:
-        if pos < 0:
-            return
-        req_slot = tl.load(req_ptr + r).to(tl.int64)
-        req_slot = tl.minimum(tl.maximum(req_slot, 0), raw_slots - 1)
-        slot = req_slot * RING_SIZE + (pos % RING_SIZE)
-    else:
-        slot = tl.minimum(tl.maximum(out_slot, 0), raw_slots - 1)
+    slot = tl.load(out_loc_ptr + r).to(tl.int64)
+    slot = tl.minimum(tl.maximum(slot, 0), raw_slots - 1)
     tl.store(raw_ptr + slot * 128 + d, key.to(tl.bfloat16))
+    pos = tl.load(seqlen_ptr + r).to(tl.int64) - 1
     if (pos >= 0) & (pos % RATIO == RATIO - 1):
         # The other threads re-read this row's key from global memory.
         tl.debug_barrier()
@@ -321,27 +309,18 @@ def _decode_update_kernel(
         live = rows < RATIO
         first = pos - (RATIO - 1)
         tok = first + tl.where(live, rows, 0)
-        if RING_SIZE > 0:
-            first_page = tl.load(
-                pages_ptr + r * pages_stride + tl.minimum(first // 64, num_pages - 1)
-            ).to(tl.int64)
-            dst = first_page * 64 + first % 64
-            slots = req_slot * RING_SIZE + (tok % RING_SIZE)
-            first_xyz = req_slot * RING_SIZE + (first % RING_SIZE)
-        else:
-            page = tl.load(
-                pages_ptr + r * pages_stride + tl.minimum(tok // 64, num_pages - 1),
-                mask=live,
-                other=0,
-            ).to(tl.int64)
-            slots = tl.minimum(tl.maximum(page * 64 + tok % 64, 0), raw_slots - 1)
-            dst = tl.sum(tl.where(rows == 0, slots, 0), axis=0)
-            first_xyz = dst
+        page = tl.load(
+            pages_ptr + r * pages_stride + tl.minimum(tok // 64, num_pages - 1),
+            mask=live,
+            other=0,
+        ).to(tl.int64)
+        slots = tl.minimum(tl.maximum(page * 64 + tok % 64, 0), raw_slots - 1)
+        dst = tl.sum(tl.where(rows == 0, slots, 0), axis=0)
         if MROPE:
             rope_pos = _mrope_positions(
-                tl.load(xyz_ptr + first_xyz * 3),
-                tl.load(xyz_ptr + first_xyz * 3 + 1),
-                tl.load(xyz_ptr + first_xyz * 3 + 2),
+                tl.load(xyz_ptr + dst * 3),
+                tl.load(xyz_ptr + dst * 3 + 1),
+                tl.load(xyz_ptr + dst * 3 + 2),
                 S1,
                 S2,
             )
@@ -383,16 +362,13 @@ def indexpool_decode_update(
     page_size,
     rope_xyz=None,
     mrope_section=None,
-    req_pool_indices=None,
-    ring_size=0,
 ):
     """Decode step of the IndexPool cache: RMSNorm + store of each row's raw key,
     and the pooled FP8 key of every group this step completes.
 
     raw_key_proj: [R, 128] bf16 (row stride free); seq_lens: [R] int32 including
-    this token; pages: [R, NP] int32 64-token page table. When ring_size > 0,
-    raw_keys is [req_slots, ring_size, 128] and rope_xyz is [req_slots, ring_size, 3].
-    """
+    this token; pages: [R, NP] int32 64-token page table. With MRoPE, rope_xyz
+    [slots, 3] int32 holds each KV slot's (t, h, w) position."""
     rows = raw_key_proj.shape[0]
     if rows == 0:
         return
@@ -410,7 +386,6 @@ def indexpool_decode_update(
         pages.shape[1],
         raw_keys,
         raw_keys.shape[0],
-        req_pool_indices if ring_size > 0 else out_loc,
         wv_t,
         wg_t,
         ape,
@@ -425,7 +400,6 @@ def indexpool_decode_update(
         MROPE=mrope,
         S1=mrope_section[1] if mrope else 0,
         S2=mrope_section[2] if mrope else 0,
-        RING_SIZE=ring_size,
         num_warps=4,
     )
 
@@ -441,9 +415,8 @@ def _verify_update_kernel(
     pages_ptr,  # [R, NP] int32 64-token page table (row b * WIDTH is request b)
     pages_stride,
     num_pages,
-    raw_ptr,  # [slots, 128] or [req_slots * RING_SIZE, 128] bf16 raw keys
+    raw_ptr,  # [slots, 128] bf16 raw keys
     raw_slots,
-    req_ptr,  # [B] request row indices when RING_SIZE > 0
     wv_ptr,
     wg_ptr,
     ape_ptr,
@@ -451,7 +424,7 @@ def _verify_update_kernel(
     inv_freq_ptr,
     buf_ptr,
     buf_page_stride,
-    xyz_ptr,  # [slots, 3] or [req_slots * RING_SIZE, 3] int32 MRoPE positions
+    xyz_ptr,  # [slots, 3] int32 MRoPE positions per KV slot (MROPE only)
     eps,
     WIDTH: tl.constexpr,
     BLOCK_W: tl.constexpr,
@@ -460,7 +433,6 @@ def _verify_update_kernel(
     MROPE: tl.constexpr,
     S1: tl.constexpr,
     S2: tl.constexpr,
-    RING_SIZE: tl.constexpr,
 ):
     """Target verify: program (b, i) normalizes and stores the raw keys of
     request b's verify rows in its i-th touched group, then pools that group if
@@ -468,7 +440,7 @@ def _verify_update_kernel(
     b = tl.program_id(0)
     i = tl.program_id(1)
     base_row = b * WIDTH
-    if tl.load(out_loc_ptr + base_row) <= 0:
+    if tl.load(out_loc_ptr + base_row) == 0:
         return
     start = tl.load(start_ptr + b).to(tl.int64)
     group = start // RATIO + i
@@ -482,20 +454,12 @@ def _verify_update_kernel(
     ).to(tl.float32)
     w = tl.load(key_norm_ptr + d).to(tl.float32)
     key = x * tl.rsqrt(tl.sum(x * x, axis=1) / 128 + key_eps)[:, None] * w[None, :]
-    row_out = tl.load(out_loc_ptr + base_row + j, mask=mine, other=0).to(tl.int64)
-    if RING_SIZE > 0:
-        req_slot = tl.load(req_ptr + b).to(tl.int64)
-        req_slot = tl.minimum(tl.maximum(req_slot, 0), raw_slots - 1)
-        pos_j = start + j
-        slot = req_slot * RING_SIZE + (pos_j % RING_SIZE)
-        store_mask = mine & (row_out > 0)
-    else:
-        slot = tl.minimum(tl.maximum(row_out, 0), raw_slots - 1)
-        store_mask = mine
+    slot = tl.load(out_loc_ptr + base_row + j, mask=mine, other=0).to(tl.int64)
+    slot = tl.minimum(tl.maximum(slot, 0), raw_slots - 1)
     tl.store(
         raw_ptr + slot[:, None] * 128 + d[None, :],
         key.to(tl.bfloat16),
-        mask=store_mask[:, None],
+        mask=mine[:, None],
     )
     if (group + 1) * RATIO <= start + WIDTH:
         # The pooling threads re-read the keys stored above from global memory.
@@ -504,31 +468,18 @@ def _verify_update_kernel(
         live = rows < RATIO
         first = group * RATIO
         tok = first + tl.where(live, rows, 0)
-        if RING_SIZE > 0:
-            first_page = tl.load(
-                pages_ptr
-                + base_row * pages_stride
-                + tl.minimum(first // 64, num_pages - 1)
-            ).to(tl.int64)
-            dst = first_page * 64 + first % 64
-            slots = req_slot * RING_SIZE + (tok % RING_SIZE)
-            first_xyz = req_slot * RING_SIZE + (first % RING_SIZE)
-        else:
-            page = tl.load(
-                pages_ptr
-                + base_row * pages_stride
-                + tl.minimum(tok // 64, num_pages - 1),
-                mask=live,
-                other=0,
-            ).to(tl.int64)
-            slots = tl.minimum(tl.maximum(page * 64 + tok % 64, 0), raw_slots - 1)
-            dst = tl.sum(tl.where(rows == 0, slots, 0), axis=0)
-            first_xyz = dst
+        page = tl.load(
+            pages_ptr + base_row * pages_stride + tl.minimum(tok // 64, num_pages - 1),
+            mask=live,
+            other=0,
+        ).to(tl.int64)
+        slots = tl.minimum(tl.maximum(page * 64 + tok % 64, 0), raw_slots - 1)
+        dst = tl.sum(tl.where(rows == 0, slots, 0), axis=0)
         if MROPE:
             rope_pos = _mrope_positions(
-                tl.load(xyz_ptr + first_xyz * 3),
-                tl.load(xyz_ptr + first_xyz * 3 + 1),
-                tl.load(xyz_ptr + first_xyz * 3 + 2),
+                tl.load(xyz_ptr + dst * 3),
+                tl.load(xyz_ptr + dst * 3 + 1),
+                tl.load(xyz_ptr + dst * 3 + 2),
                 S1,
                 S2,
             )
@@ -570,8 +521,6 @@ def indexpool_verify_update(
     page_size,
     rope_xyz=None,
     mrope_section=None,
-    req_pool_indices=None,
-    ring_size=0,
 ):
     """Target-verify step of the IndexPool cache: RMSNorm + store of every verify
     row's raw key, and the pooled FP8 key of every group the block completes.
@@ -579,9 +528,8 @@ def indexpool_verify_update(
     raw_key_proj: [B * W, 128] bf16 (row stride free), W rows per request;
     out_loc: [B * W] KV slots, request b skipped when out_loc[b * W] == 0
     (CUDA-graph padding); block_starts: [B] position of each request's first
-    row; pages: [B * W, NP] int32 64-token page table. When ring_size > 0,
-    raw_keys is [req_slots, ring_size, 128] and rope_xyz is [req_slots, ring_size, 3].
-    """
+    row; pages: [B * W, NP] int32 64-token page table. With MRoPE, rope_xyz
+    [slots, 3] int32 holds each KV slot's (t, h, w) position."""
     bs = block_starts.shape[0]
     if bs == 0:
         return
@@ -601,7 +549,6 @@ def indexpool_verify_update(
         pages.shape[1],
         raw_keys,
         raw_keys.shape[0],
-        req_pool_indices if ring_size > 0 else out_loc,
         wv_t,
         wg_t,
         ape,
@@ -618,7 +565,6 @@ def indexpool_verify_update(
         MROPE=mrope,
         S1=mrope_section[1] if mrope else 0,
         S2=mrope_section[2] if mrope else 0,
-        RING_SIZE=ring_size,
         num_warps=4,
     )
 
@@ -838,131 +784,103 @@ def _logits_rows_kernel(
     """BLOCK_R query rows share each tile of pooled keys (one MMA with
     M = BLOCK_R * H). A row block that spans two requests scores row by row."""
     rb = tl.program_id(0)
-    pid_g = tl.program_id(1)
+    gb = tl.program_id(1)
     rows = rb * BLOCK_R + tl.arange(0, BLOCK_R)
     row_mask = rows < R
     last = tl.minimum(rb * BLOCK_R + BLOCK_R, R) - 1
+    groups = gb * BLOCK_G + tl.arange(0, BLOCK_G)
+    in_range = groups < G
     pos = tl.load(pos_ptr + rows, mask=row_mask, other=-1)
     upper = tl.where(pos >= 0, pos // RATIO, 0)
+    out_offs = rows[:, None].to(tl.int64) * G + groups[None, :]
+    out_mask = row_mask[:, None] & in_range[None, :]
     if WRITE_LENGTHS:
-        # Walk only scored blocks strided across pid_g; length-aware top-k
-        # never reads columns past len_ptr[r].
-        upper = tl.minimum(upper, G)
-        if pid_g == 0:
-            tl.store(len_ptr + rows, upper.to(tl.int32), mask=row_mask)
-        max_upper = tl.max(upper, axis=0)
-        end_gb = tl.cdiv(max_upper, BLOCK_G)
-        if pid_g >= end_gb:
-            return
-    else:
-        max_upper = tl.max(upper, axis=0)
-        if pid_g * BLOCK_G >= max_upper:
-            groups = pid_g * BLOCK_G + tl.arange(0, BLOCK_G)
-            out_offs = rows[:, None].to(tl.int64) * G + groups[None, :]
-            out_mask = row_mask[:, None] & (groups < G)[None, :]
+        if gb == 0:
+            tl.store(len_ptr + rows, tl.minimum(upper, G).to(tl.int32), mask=row_mask)
+    if gb * BLOCK_G >= tl.max(upper, axis=0):
+        if not WRITE_LENGTHS:
             tl.store(out_ptr + out_offs, -float("inf"), mask=out_mask)
-            return
-        end_gb = pid_g + 1
-
+        return
     b_first = tl.load(row_batch_ptr + rb * BLOCK_R)
     b_last = tl.load(row_batch_ptr + last)
     d = tl.arange(0, 128)
     hs = tl.arange(0, H)
     if b_first == b_last:
+        live_g = groups < tl.max(upper, axis=0)
+        tok = groups * RATIO
+        page_col = tl.minimum(tok // 64, num_pages - 1)
+        page = tl.load(
+            pages_ptr + b_first * pages_stride + page_col, mask=live_g, other=0
+        ).to(tl.int64)
+        slot = page * 64 + tok % 64
+        kpage = slot // PAGE
+        krow = slot % PAGE
+        kbase = buf_ptr + kpage * buf_page_stride
+        k = (
+            tl.load(
+                kbase[:, None] + krow[:, None] * 128 + d[None, :],
+                mask=live_g[:, None],
+                other=0,
+            )
+            .to(tl.float8e4nv, bitcast=True)
+            .to(tl.bfloat16)
+        )
+        ks = tl.load(
+            (kbase + PAGE * 128 + krow * 4).to(tl.pointer_type(tl.float32)),
+            mask=live_g,
+            other=0.0,
+        )
         qr = (rows[:, None] * H + hs[None, :]).reshape(BLOCK_R * H)
         qm = tl.broadcast_to(row_mask[:, None], (BLOCK_R, H)).reshape(BLOCK_R * H)
         q = tl.load(
             q_ptr + qr[:, None] * 128 + d[None, :], mask=qm[:, None], other=0.0
         ).to(tl.bfloat16)
         w = tl.load(w_ptr + qr, mask=qm, other=0.0)
-        for gb in tl.range(pid_g, end_gb, tl.num_programs(1)):
-            groups = gb * BLOCK_G + tl.arange(0, BLOCK_G)
-            in_range = groups < G
-            live_g = groups < max_upper
-            tok = groups * RATIO
-            page_col = tl.minimum(tok // 64, num_pages - 1)
-            page = tl.load(
-                pages_ptr + b_first * pages_stride + page_col, mask=live_g, other=0
-            ).to(tl.int64)
-            slot = page * 64 + tok % 64
-            kpage = slot // PAGE
-            krow = slot % PAGE
-            kbase = buf_ptr + kpage * buf_page_stride
-            k = (
-                tl.load(
-                    kbase[:, None] + krow[:, None] * 128 + d[None, :],
-                    mask=live_g[:, None],
-                    other=0,
-                )
-                .to(tl.float8e4nv, bitcast=True)
-                .to(tl.bfloat16)
-            )
-            ks = tl.load(
-                (kbase + PAGE * 128 + krow * 4).to(tl.pointer_type(tl.float32)),
-                mask=live_g,
-                other=0.0,
-            )
-            s = tl.dot(q, tl.trans(k))  # [BLOCK_R * H, BLOCK_G]
-            s = tl.maximum(s, 0.0) * w[:, None]
-            logits = tl.sum(s.reshape(BLOCK_R, H, BLOCK_G), axis=1) * ks[None, :]
-            logits = tl.where(groups[None, :] < upper[:, None], logits, -float("inf"))
-            out_offs = rows[:, None].to(tl.int64) * G + groups[None, :]
-            out_mask = row_mask[:, None] & in_range[None, :]
-            tl.store(out_ptr + out_offs, logits, mask=out_mask)
+        s = tl.dot(q, tl.trans(k))  # [BLOCK_R * H, BLOCK_G]
+        s = tl.maximum(s, 0.0) * w[:, None]
+        logits = tl.sum(s.reshape(BLOCK_R, H, BLOCK_G), axis=1) * ks[None, :]
+        logits = tl.where(groups[None, :] < upper[:, None], logits, -float("inf"))
+        tl.store(out_ptr + out_offs, logits, mask=out_mask)
     else:
-        for gb in tl.range(pid_g, end_gb, tl.num_programs(1)):
-            groups = gb * BLOCK_G + tl.arange(0, BLOCK_G)
-            in_range = groups < G
-            for i in tl.static_range(BLOCK_R):
-                r = rb * BLOCK_R + i
-                if r < R:
-                    p = tl.load(pos_ptr + r)
-                    up = tl.where(p >= 0, p // RATIO, 0)
-                    if WRITE_LENGTHS:
-                        up = tl.minimum(up, G)
-                    if not WRITE_LENGTHS or gb * BLOCK_G < up:
-                        live = groups < up
-                        b = tl.load(row_batch_ptr + r)
-                        tok = groups * RATIO
-                        page = tl.load(
-                            pages_ptr
-                            + b * pages_stride
-                            + tl.minimum(tok // 64, num_pages - 1),
-                            mask=live,
-                            other=0,
-                        ).to(tl.int64)
-                        slot = page * 64 + tok % 64
-                        kbase = buf_ptr + (slot // PAGE) * buf_page_stride
-                        krow = slot % PAGE
-                        k = (
-                            tl.load(
-                                kbase[:, None] + krow[:, None] * 128 + d[None, :],
-                                mask=live[:, None],
-                                other=0,
-                            )
-                            .to(tl.float8e4nv, bitcast=True)
-                            .to(tl.bfloat16)
-                        )
-                        ks = tl.load(
-                            (kbase + PAGE * 128 + krow * 4).to(
-                                tl.pointer_type(tl.float32)
-                            ),
-                            mask=live,
-                            other=0.0,
-                        )
-                        q = tl.load(
-                            q_ptr + (r * H + hs[:, None]) * 128 + d[None, :]
-                        ).to(tl.bfloat16)
-                        w = tl.load(w_ptr + r * H + hs)
-                        s = tl.dot(q, tl.trans(k))
-                        s = tl.maximum(s, 0.0) * w[:, None]
-                        logits = tl.sum(s, axis=0) * ks
-                        logits = tl.where(live, logits, -float("inf"))
-                        tl.store(
-                            out_ptr + r.to(tl.int64) * G + groups,
-                            logits,
-                            mask=in_range,
-                        )
+        for i in tl.static_range(BLOCK_R):
+            r = rb * BLOCK_R + i
+            if r < R:
+                p = tl.load(pos_ptr + r)
+                up = tl.where(p >= 0, p // RATIO, 0)
+                live = groups < up
+                b = tl.load(row_batch_ptr + r)
+                tok = groups * RATIO
+                page = tl.load(
+                    pages_ptr + b * pages_stride + tl.minimum(tok // 64, num_pages - 1),
+                    mask=live,
+                    other=0,
+                ).to(tl.int64)
+                slot = page * 64 + tok % 64
+                kbase = buf_ptr + (slot // PAGE) * buf_page_stride
+                krow = slot % PAGE
+                k = (
+                    tl.load(
+                        kbase[:, None] + krow[:, None] * 128 + d[None, :],
+                        mask=live[:, None],
+                        other=0,
+                    )
+                    .to(tl.float8e4nv, bitcast=True)
+                    .to(tl.bfloat16)
+                )
+                ks = tl.load(
+                    (kbase + PAGE * 128 + krow * 4).to(tl.pointer_type(tl.float32)),
+                    mask=live,
+                    other=0.0,
+                )
+                q = tl.load(q_ptr + (r * H + hs[:, None]) * 128 + d[None, :]).to(
+                    tl.bfloat16
+                )
+                w = tl.load(w_ptr + r * H + hs)
+                s = tl.dot(q, tl.trans(k))
+                s = tl.maximum(s, 0.0) * w[:, None]
+                logits = tl.sum(s, axis=0) * ks
+                logits = tl.where(live, logits, -float("inf"))
+                tl.store(out_ptr + r.to(tl.int64) * G + groups, logits, mask=in_range)
 
 
 # Rows from which scoring shares key tiles across query rows.
@@ -970,8 +888,6 @@ _LOGITS_ROW_BLOCK_MIN_ROWS = 64
 # Programs per row when only the scored blocks are walked; arbitrary, it covers
 # 64 * 64 * 4 = 16K tokens of context in one pass.
 _LOGITS_DECODE_PROGRAMS_PER_ROW = 64
-_LOGITS_ROWS_MIN_DECODE_PROGRAMS = 32
-_LOGITS_ROWS_TARGET_CTAS = 1024
 _LOGITS_ROWS_CONFIG = (8, 128, 4)  # (BLOCK_R, BLOCK_G, num_warps)
 
 
@@ -1001,18 +917,9 @@ def indexpool_logits(
     block = 64
     if rows >= _LOGITS_ROW_BLOCK_MIN_ROWS:
         block_r, block, warps = _LOGITS_ROWS_CONFIG
-        row_blocks = triton.cdiv(rows, block_r)
-        group_blocks = triton.cdiv(num_groups, block)
-        if write_lengths:
-            max_gb = min(
-                _LOGITS_DECODE_PROGRAMS_PER_ROW,
-                max(
-                    _LOGITS_ROWS_MIN_DECODE_PROGRAMS,
-                    _LOGITS_ROWS_TARGET_CTAS // row_blocks,
-                ),
-            )
-            group_blocks = min(group_blocks, max_gb)
-        _logits_rows_kernel[(row_blocks, group_blocks)](
+        _logits_rows_kernel[
+            (triton.cdiv(rows, block_r), triton.cdiv(num_groups, block))
+        ](
             q_fp8,
             weights,
             pages,

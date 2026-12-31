@@ -28,7 +28,7 @@ from sglang.kernels.spec import (
     capabilities_satisfied,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8LinearMethod
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     _linear_nvfp4_scales_to_tma,

@@ -32,9 +32,10 @@ export const config = (() => {
     ring_degree: 1,
   };
   const config = {
-    modelName: "LingBot-World 1.0",
+    modelName: "LingBot World",
     supportedHardware: ["cuda"],
     hardware: [{ id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" }],
+    groupHardware: false,
     matchDims: [],
     overlayDims: [],
     commandBuilder: {

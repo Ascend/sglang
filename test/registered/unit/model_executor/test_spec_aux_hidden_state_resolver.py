@@ -11,8 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Which draft config the EAGLE aux-hidden-state resolver caches, and the target
-layer ids resolved for a DSpark draft.
+"""Which config the EAGLE aux-hidden-state resolver sizes the draft KV from,
+and the stage count it records for a DSpark draft.
 
 python -m pytest test/registered/unit/model_executor/test_spec_aux_hidden_state_resolver.py -v
 """
@@ -66,23 +66,31 @@ class TestEagleResolverDraftConfig(unittest.TestCase):
         self.assertTrue(factory.call_args.kwargs["is_draft_model"])
         return config
 
-    def test_path_less_nextn_caches_draft_mode_config(self):
+    def test_path_less_nextn_fuses_without_resizing_the_private_pool(self):
+        """A path-less MTP head sizes its fused draft KV from the draft-mode
+        config (the only one that names its NEXTN layers), while the private
+        draft pool keeps reading the target config, so its token budget is
+        unchanged."""
         target = _config(num_nextn_predict_layers=None)
         draft = _config(num_nextn_predict_layers=1)
         config = self._resolve_with(draft_path=None, target=target, draft=draft)
         self.assertIs(config.draft_model_config, draft)
+        self.assertEqual(config.draft_kv_num_layers, 1)
+        self.assertIsNone(config.eagle_draft_num_layers)
 
-    def test_draft_path_caches_draft_checkpoint_config(self):
+    def test_draft_path_sizes_both_from_the_draft_checkpoint(self):
         target = _config(num_nextn_predict_layers=None)
         draft = _config(num_nextn_predict_layers=None, num_hidden_layers=2)
         config = self._resolve_with(draft_path="/draft", target=target, draft=draft)
         self.assertIs(config.draft_model_config, draft)
+        self.assertEqual(config.draft_kv_num_layers, 2)
+        self.assertEqual(config.eagle_draft_num_layers, 2)
 
 
-class TestDSparkResolverTargetLayers(unittest.TestCase):
+class TestDSparkResolverStages(unittest.TestCase):
     def _resolve(self, architecture):
         """Run the DFLASH-family resolver for a DSpark draft that inherits a
-        40-layer config and captures three target layers."""
+        40-layer config but captures three target layers."""
         config = _mod.SpecAuxHiddenStateConfig()
         draft = SimpleNamespace(
             hf_config=SimpleNamespace(
@@ -117,13 +125,17 @@ class TestDSparkResolverTargetLayers(unittest.TestCase):
                 ),
                 is_draft_worker=False,
             )
-        self.assertIs(config.draft_model_config, draft)
+        self.assertEqual(config.dflash_draft_num_layers, 40)
         self.assertEqual(config.dflash_target_layer_ids, [1, 20, 39])
         return config
 
-    def test_dspark_draft_resolves_target_layer_ids(self):
+    def test_deepseek_v4_draft_counts_target_layer_stages(self):
         config = self._resolve("DeepseekV4ForCausalLMDSpark")
-        self.assertTrue(config.dflash_use_aux_hidden_state)
+        self.assertEqual(config.dspark_num_stages, 3)
+
+    def test_dense_draft_leaves_stages_unset(self):
+        config = self._resolve("Qwen3DSparkModel")
+        self.assertIsNone(config.dspark_num_stages)
 
 
 if __name__ == "__main__":

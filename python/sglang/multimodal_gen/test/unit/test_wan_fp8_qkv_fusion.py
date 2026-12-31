@@ -164,13 +164,10 @@ def test_wan_fp8_qkv_fusion_packs_dispatches_once_and_invalidates(
         pre_quant_output_dtype=None,
     ):
         calls.append((input.shape, weight.shape, weight_scale.shape, bias.shape))
-        # float64 here and in the references: the CPU BLAS may sum the packed
-        # [K, 3N] GEMM in another order than the three [K, N] ones, and in
-        # float32 that can round an output to a different bf16 value.
-        w_deq = weight.double() * weight_scale.reshape(1, -1).double()
-        out = input.double() @ w_deq
+        w_deq = weight.float() * weight_scale.reshape(1, -1).float()
+        out = input.float() @ w_deq
         if bias is not None:
-            out = out + bias.double()
+            out = out + bias.float()
         return out.to(pre_quant_output_dtype or input.dtype)
 
     monkeypatch.setattr(
@@ -190,7 +187,7 @@ def test_wan_fp8_qkv_fusion_packs_dispatches_once_and_invalidates(
     refs = []
     for w, s, b in orig:
         refs.append(
-            (x.double() @ (w.double() * s.reshape(1, -1).double()) + b.double()).to(
+            (x.float() @ (w.float() * s.reshape(1, -1).float()) + b.float()).to(
                 torch.bfloat16
             )
         )

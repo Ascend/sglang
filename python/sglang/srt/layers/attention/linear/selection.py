@@ -106,12 +106,11 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
     # environment default.
     flashinfer_gdn_prefill_available: Callable[[], bool]
     kda_prefill_backend: Optional[str] = None
-    is_gfx1250: bool = False
 
     @classmethod
     def probe(cls) -> LinearAttnPlatformFacts:
         from sglang.srt.platforms import current_platform
-        from sglang.srt.utils import is_cuda, is_gfx1250_supported, is_npu, is_sail
+        from sglang.srt.utils import is_cuda, is_npu, is_sail
 
         def flashinfer_gdn_prefill_available() -> bool:
             from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
@@ -130,7 +129,6 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
             cuda_version=torch.version.cuda,
             flashinfer_gdn_prefill_available=flashinfer_gdn_prefill_available,
             kda_prefill_backend=current_platform.get_default_kda_prefill_backend(),
-            is_gfx1250=is_gfx1250_supported(),
         )
 
 
@@ -208,13 +206,8 @@ def _gdn_verify_backend(
     platform: LinearAttnPlatformFacts,
 ) -> LinearAttnKernelBackend:
     """Resolve verify to a FlashInfer kernel that can run, else Triton."""
-    if verify.is_aiter() and platform.is_gfx1250:
-        rank0_log(
-            "aiter builds its GDN target-verify kernels for gfx942 and gfx950 only. "
-            "Using Triton for verify."
-        )
-        return LinearAttnKernelBackend.TRITON
-    # An explicit choice holds even with FlashInfer decode.
+    # An explicit triton holds even with FlashInfer decode: SM90 FlashInfer
+    # verify needs an fp32 SSM state.
     if verify.is_triton() or verify.is_intel_xpu() or verify.is_aiter():
         return verify
     if (decode.is_flashinfer() or prefill.is_flashinfer()) and (

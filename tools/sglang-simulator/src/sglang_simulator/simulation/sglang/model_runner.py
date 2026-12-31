@@ -1,6 +1,5 @@
 import logging
 import math
-import sys
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from unittest.mock import patch
@@ -158,9 +157,9 @@ class C_ModelRunnerHook(BaseHook):
             from sglang.srt.runtime_context import get_parallel
 
             with (
-                getattr(self, "model_context", nullcontext)(),
                 model_parallel_layout(self.server_args),
                 _deployment_dcp(self.server_args),
+                getattr(self, "model_context", nullcontext)(),
                 _cpu_meta_quant_compat(self.device),
             ):
                 self.model = build_meta_model(self.model_config, self.device)
@@ -464,10 +463,7 @@ def _deployment_dcp(server_args):
 
 class C_KVCacheConfiguratorHook(BaseHook):
     HOOK_CLASS_NAME = "KVCacheConfigurator"
-    HOOK_MODULE_NAME = (
-        r"^sglang\.srt\.mem_cache\.kv_cache_configurator(?:\.configurator)?$"
-    )
-    REGEX = True
+    HOOK_MODULE_NAME = "sglang.srt.mem_cache.kv_cache_configurator"
 
     @classmethod
     def hook(cls, target):
@@ -492,7 +488,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
             # CPU while modeling the target accelerator's FP8 cache. Suppress the
             # physical-CPU predicate only while native compact pools are built;
             # all other platform capabilities and the logical dtype stay intact.
-            from sglang.srt.platforms import current_platform
+            from sglang.srt.mem_cache.kv_cache_configurator import current_platform
 
             original_is_cpu = current_platform.is_cpu
             current_platform.is_cpu = lambda: False
@@ -505,8 +501,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
             from sglang.srt.eplb.expert_location import (
                 get_global_expert_location_metadata,
             )
-
-            kv_cache_configurator = sys.modules[target.__module__]
+            from sglang.srt.mem_cache import kv_cache_configurator
 
             capacity = ConfigManager.get_platform_config().device.hbm_capacity_gb
             if capacity is None:
@@ -564,7 +559,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
         def config_from_budget(self, budget_bytes, *, cap_tokens=None):
             if budget_bytes is not None:
                 return original_from_budget(self, budget_bytes, cap_tokens=cap_tokens)
-            from sglang.srt.mem_cache.kv_cache_configurator import (
+            from sglang.srt.model_executor.pool_configurator import (
                 create_memory_pool_configurator,
             )
             from sglang.srt.runtime_context import get_schedule

@@ -11,7 +11,7 @@ from sglang.kernels.kda_kernels.norm_scale_shift_jit import (
 from sglang.multimodal_gen.runtime.layers.layernorm import (
     ScaleResidualLayerNormScaleShift,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     _get_fp4_quantize_op,
 )
 

@@ -199,9 +199,8 @@ class FusedRMSNormGate(BaseFusedOp):
         backend: KernelBackend,
         x: torch.Tensor,
         g: torch.Tensor = None,
-        gate_ready: bool = False,
     ) -> bool:
-        if not super().backend_eligible(backend, x, g, gate_ready=gate_ready):
+        if not super().backend_eligible(backend, x, g):
             return False
         if backend is KernelBackend.HELION:
             return self._helion_eligible(x, g)
@@ -218,16 +217,14 @@ class FusedRMSNormGate(BaseFusedOp):
         self,
         x: torch.Tensor,
         g: torch.Tensor = None,
-        gate_ready: bool = False,
     ) -> torch.Tensor:
         """Fused JIT CUDA implementation."""
-        return self._forward_jit(x, g, gate_ready=gate_ready)
+        return self._forward_jit(x, g)
 
     def _forward_jit(
         self,
         x: torch.Tensor,
         g: torch.Tensor = None,
-        gate_ready: bool = False,
     ) -> torch.Tensor:
         """Run JIT CUDA without model-specific dispatch."""
         if x.numel() == 0:
@@ -245,7 +242,6 @@ class FusedRMSNormGate(BaseFusedOp):
             head_dim=self._head_dim,
             eps=self._eps,
             has_norm=self._use_o_norm,
-            gate_ready=gate_ready,
         )
 
     def _helion_eligible(
@@ -280,7 +276,6 @@ class FusedRMSNormGate(BaseFusedOp):
         self,
         x: torch.Tensor,
         g: torch.Tensor = None,
-        gate_ready: bool = False,
     ) -> torch.Tensor:
         """Run Helion behind the existing fused operation boundary."""
         from sglang.kernels.jit.utils import is_arch_support_pdl
@@ -304,7 +299,6 @@ class FusedRMSNormGate(BaseFusedOp):
         self,
         x: torch.Tensor,
         g: torch.Tensor = None,
-        gate_ready: bool = False,
     ) -> torch.Tensor:
         """Reference implementation using existing norm module.
 
@@ -329,7 +323,6 @@ class FusedRMSNormGate(BaseFusedOp):
         self,
         x: torch.Tensor,
         g: torch.Tensor = None,
-        gate_ready: bool = False,
     ) -> torch.Tensor:
         """``forward_native`` with the per-head norm on sgl-kernel."""
         self._ensure_cached_weight()
@@ -359,7 +352,6 @@ class FusedRMSNormGate(BaseFusedOp):
         self,
         x: torch.Tensor,
         g: torch.Tensor = None,
-        gate_ready: bool = False,
     ) -> torch.Tensor:
         """Triton kernel: fused RMS norm + sigmoid gate in a single pass.
 

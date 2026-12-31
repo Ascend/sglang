@@ -166,7 +166,7 @@ print(resp.choices[0].message.content)
 Devstral 2 supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-sglang serve \
+python -m sglang.launch_server \
   --model mistralai/Devstral-2-123B-Instruct-2512 \
   --tp 2 \
   --tool-call-parser mistral
@@ -286,7 +286,7 @@ For basic API usage and request examples, please refer to:
 
 
 ```shell Command
-sglang serve \
+python3 -m sglang.launch_server \
   --model-path mistralai/Devstral-2-123B-Instruct-2512 \
   --tp 8 \
   --trust-remote-code \
@@ -302,7 +302,7 @@ sglang serve \
 - **Model Deployment**
 
 ```bash Command
-sglang serve \
+python3 -m sglang.launch_server \
   --model-path mistralai/Devstral-2-123B-Instruct-2512 \
   --tp 8 \
   --trust-remote-code \

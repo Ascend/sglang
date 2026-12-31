@@ -259,8 +259,7 @@ def triton_expand_qsa_block_indices(
     return output
 
 
-# Both ints vary per batch; do not recompile on them.
-@triton.jit(do_not_specialize=["table_stride", "total_blocks"])
+@triton.jit
 def _gather_qsa_compressed_keys_kernel(
     compressed,
     output,

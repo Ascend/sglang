@@ -392,9 +392,7 @@ class SWAWindowUnderBigramKeyFixtures:
         return full_indices[:need_size]
 
 
-class UnifiedRadixCacheDecoderSwaBoundedReplayHoldBackFixtures(
-    UnifiedRadixCacheFixtures
-):
+class UnifiedRadixCacheDecoderSwaBoundedReplayHoldBackFixtures:
     def _matched_len(self, cache, tokens) -> int:
         req = Req(
             rid="decoder-swa-bounded-replay",

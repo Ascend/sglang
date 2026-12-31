@@ -60,6 +60,7 @@ export const config = (() => {
       { id: "rtx4090", label: "RTX 4090", vram: "24GB", vendor: "consumer" },
       { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
+    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

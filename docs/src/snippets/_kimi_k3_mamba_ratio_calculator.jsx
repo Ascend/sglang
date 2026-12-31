@@ -47,13 +47,7 @@ export const KimiK3MambaRatioCalculator = () => {
     return () => window.removeEventListener("sglang-k3-effective-config", onCfg);
   }, []);
 
-  const parsePositiveInt = (raw) => {
-    const trimmed = String(raw ?? "").trim();
-    if (!/^\d+$/.test(trimmed)) return Number.NaN;
-    const n = Number(trimmed);
-    return Number.isSafeInteger(n) && n > 0 ? n : Number.NaN;
-  };
-  const length = parsePositiveInt(requestLength);
+  const length = Number.parseFloat(requestLength);
 
   // Derive the serving parameters from a flag/env list and evaluate the balance
   // formula (measured dual-pool balance), written as a per-request cost ratio:
@@ -187,7 +181,7 @@ export const KimiK3MambaRatioCalculator = () => {
             },
       })
     );
-  }, [result, valid, baseResult, baseValid, ratioNotApplicable, cfg]);
+  }, [result, valid, baseResult, baseValid, ratioNotApplicable]);
 
   const writeClipboard = async (text) => {
     if (!text) return false;
@@ -288,7 +282,7 @@ export const KimiK3MambaRatioCalculator = () => {
     border: 0,
     background: "transparent",
     color: colors.text,
-    fontFamily: "var(--sg-mono)",
+    fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     fontSize: "12px",
     fontWeight: 400,
     lineHeight: 1.35,
@@ -378,7 +372,6 @@ export const KimiK3MambaRatioCalculator = () => {
             type="number"
             min="1"
             step="1"
-            aria-invalid={length > 0 ? undefined : "true"}
             value={requestLength}
             onChange={(event) => setRequestLength(event.target.value)}
             style={inputStyle}
@@ -423,7 +416,7 @@ export const KimiK3MambaRatioCalculator = () => {
             <div style={{ color: colors.muted, fontSize: "11px" }}>
               Balanced ratio (pinned into the commands above)
             </div>
-            <div style={{ fontSize: "26px", fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>{result}</div>
+            <div style={{ fontSize: "26px", fontWeight: 700, fontVariantNumeric: "tabular-nums", lineHeight: 1.15, marginTop: "2px" }}>{result}</div>
             {baseResult !== result ? (
               <div style={{ color: colors.muted, fontSize: "11px", fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>
                 Deploy command (without Playground overrides): {baseResult}

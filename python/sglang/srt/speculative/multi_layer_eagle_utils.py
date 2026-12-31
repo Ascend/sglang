@@ -22,6 +22,11 @@ from sglang.kernels.ops.speculative.multi_layer_eagle import (
     stash_append_boundary_state_triton,
     wide_row_softmax_triton,
 )
+from sglang.srt.environ import envs
+
+
+def boundary_kv_fix_enabled() -> bool:
+    return envs.SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX.get()
 
 
 def compute_widened_draft_extend_locs_positions(
@@ -47,6 +52,7 @@ def compute_widened_draft_extend_locs_positions(
 
 
 __all__ = [
+    "boundary_kv_fix_enabled",
     "compute_widened_draft_extend_locs_positions",
     "fill_draft_extend_prepare_buffers_native",
     "fill_draft_extend_prepare_buffers_triton",

@@ -36,7 +36,9 @@ def backend(monkeypatch):
     monkeypatch.setitem(sys.modules, "mindiesd", vendor)
     module = importlib.import_module(MODULE)
     monkeypatch.setattr(module, "sparse_attention", vendor.sparse_attention)
-    monkeypatch.setattr(module, "is_ascend_950", lambda: True)
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(get_soc_version=lambda: 260), raising=False
+    )
     executors = []
     dense_metadata = []
 
@@ -149,9 +151,9 @@ def test_explicit_sparse_routes_and_builder_blocks(backend, sparse_type, precisi
     backend.dense.assert_not_called()
 
 
-@pytest.mark.parametrize("is_a5, expected", [(False, 0), (True, 4)])
-def test_soc_controls_inner_precision(backend, monkeypatch, is_a5, expected):
-    monkeypatch.setattr(backend.module, "is_ascend_950", lambda: is_a5)
+@pytest.mark.parametrize("soc, expected", [(220, 0), (250, 0), (260, 4), (270, 4)])
+def test_soc_controls_inner_precision(backend, monkeypatch, soc, expected):
+    monkeypatch.setattr(torch.npu, "get_soc_version", lambda: soc)
     query = torch.zeros(1, 128, 2, 128)
     _impl(backend).forward(query, query, query, _metadata(backend))
     assert backend.sparse.call_args.kwargs["inner_precise"] == expected
@@ -381,8 +383,9 @@ def test_quantized_dense_rejects_causal_cross_attention_and_ring(backend, option
     backend.sparse.assert_not_called()
 
 
-def test_a2_a3_dense_defaults_to_public_laser_backend(backend, monkeypatch):
-    monkeypatch.setattr(backend.module, "is_ascend_950", lambda: False)
+@pytest.mark.parametrize("soc", [220, 250])
+def test_a2_a3_dense_defaults_to_public_laser_backend(backend, monkeypatch, soc):
+    monkeypatch.setattr(torch.npu, "get_soc_version", lambda: soc)
     query = torch.zeros(1, 128, 2, 128)
     _impl(backend).forward(query, query, query, _metadata(backend, video_spans=[]))
     backend.laser.assert_called_once()
@@ -395,7 +398,7 @@ def test_a2_a3_dense_defaults_to_public_laser_backend(backend, monkeypatch):
     "options", [{"causal": True}, {"num_kv_heads": 1}, {"head_size": 40}]
 )
 def test_laser_incompatible_components_use_public_fa(backend, monkeypatch, options):
-    monkeypatch.setattr(backend.module, "is_ascend_950", lambda: False)
+    monkeypatch.setattr(torch.npu, "get_soc_version", lambda: 220)
     query = torch.zeros(1, 128, 2, options.get("head_size", 128))
     _impl(backend, **options).forward(
         query, query, query, _metadata(backend, video_spans=[])
@@ -408,7 +411,7 @@ def test_laser_incompatible_components_use_public_fa(backend, monkeypatch, optio
     "config", [{"precision": "fp8"}, {"precision": "bf16", "head_chunk_size": 4}]
 )
 def test_laser_rejects_unsupported_dense_configuration(backend, monkeypatch, config):
-    monkeypatch.setattr(backend.module, "is_ascend_950", lambda: False)
+    monkeypatch.setattr(torch.npu, "get_soc_version", lambda: 220)
     query = torch.zeros(1, 128, 2, 128)
     with pytest.raises(ValueError, match="Laser|laser|bf16"):
         _impl(backend).forward(

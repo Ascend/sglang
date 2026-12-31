@@ -142,13 +142,7 @@ impl Runnable for TokenizerWorker {
                         g.sampling_params.stop_str_max_len = n;
                     }
                     match g.chat_prompt.take() {
-                        Some(chat) => {
-                            let ids = widen(chat.encode(&*self.tokenizer))?;
-                            if let Some(slot) = &g.chat_prompt_ids {
-                                let _ = slot.set(ids.as_slice().into());
-                            }
-                            Ok(ids)
-                        }
+                        Some(chat) => widen(chat.encode(&*self.tokenizer)),
                         // As Python, an empty prompt is a 400, not a tokenize error's 500.
                         None => match g.text.as_deref().unwrap_or("") {
                             "" => Err(Error::Validation("prompt cannot be empty".into())),
@@ -410,7 +404,6 @@ mod tests {
     #[test]
     fn rendered_prompts_encode_without_specials() {
         let run = |chat_prompt: Option<Box<RenderedChat>>| {
-            let kept = crate::message::request::PromptTokenIdsSlot::default();
             let (req_tx, req_rx) = flume::unbounded::<Request>();
             let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
             req_tx
@@ -424,7 +417,6 @@ mod tests {
                         rid: "1".into(),
                         text: Some("hi".into()),
                         chat_prompt,
-                        chat_prompt_ids: Some(kept.clone()),
                         ..Default::default()
                     })),
                 })
@@ -438,18 +430,18 @@ mod tests {
             let RequestKind::Generate(g) = &req.kind else {
                 panic!("expected generate");
             };
-            (g.input_ids.clone().expect("tokenized"), kept.get().cloned())
+            g.input_ids.clone().expect("tokenized")
+        };
+        assert_eq!(run(None), vec![0, 2], "plain text prompts keep specials");
+        let chat = RenderedChat {
+            prompt: RenderedPrompt::text("hi".into()),
+            continuation: "abc".into(),
+            ids: None,
         };
         assert_eq!(
-            run(None),
-            (vec![0, 2], None),
-            "plain text prompts keep specials"
-        );
-        let chat = RenderedChat::new(RenderedPrompt::text("hi".into()), "abc".into());
-        assert_eq!(
             run(Some(Box::new(chat))),
-            (vec![2, 3], Some([2, 3].into())),
-            "chat and continuation lose it too, and a dump is told the ids"
+            vec![2, 3],
+            "chat and continuation lose it too"
         );
     }
 

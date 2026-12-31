@@ -11,9 +11,6 @@ import torch
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.scheduler_components.decode_token_estimator import (
-    DecodeTokenEstimator,
-)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
 )
@@ -23,7 +20,6 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     TreeLock,
 )
-from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
@@ -246,7 +242,7 @@ class _AdderCase(CustomTestCase):
             tree_cache=self.tree,
             token_to_kv_pool_allocator=allocator,
             running_batch=batch,
-            estimator=DecodeTokenEstimator.fixed(1.0),
+            new_token_ratio=1.0,
             rem_input_tokens=10000,
             rem_chunk_tokens=chunk,
         )
@@ -575,7 +571,7 @@ class TestHostHitChargedAlike(CustomTestCase):
                     tree_cache=tree,
                     token_to_kv_pool_allocator=allocator,
                     running_batch=SimpleNamespace(reqs=[]),
-                    estimator=DecodeTokenEstimator.fixed(1.0),
+                    new_token_ratio=1.0,
                     rem_input_tokens=10000,
                     rem_chunk_tokens=None,
                 )
@@ -598,13 +594,9 @@ class TestDecodeCeiling(CustomTestCase):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.token_to_kv_pool_allocator = storage.allocator
         queue.req_to_token_pool = storage.requests
+        queue.num_reserved_decode_tokens = 0
         queue.max_total_num_tokens = 10**6
-        queue.preallocator = DecodePreallocator(
-            queue.req_to_token_pool,
-            queue.token_to_kv_pool_allocator,
-            0,
-            bind_window_tails=False,
-        )
+        queue._uses_swa_tail_prealloc = lambda: False
         queue.scheduler = SimpleNamespace(
             enable_hisparse=False,
             output_streamer=MagicMock(),

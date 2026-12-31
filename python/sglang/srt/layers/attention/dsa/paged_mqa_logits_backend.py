@@ -8,11 +8,11 @@ from sglang.srt.utils import is_hip
 
 class DSAPagedMQALogitsBackend(Enum):
     DEEPGEMM = "deepgemm"
-    FLASHINFER = "flashinfer"
+    CUTEDSL = "cutedsl"
     AITER = "aiter"
 
-    def is_flashinfer(self) -> bool:
-        return self == DSAPagedMQALogitsBackend.FLASHINFER
+    def is_cutedsl(self) -> bool:
+        return self == DSAPagedMQALogitsBackend.CUTEDSL
 
     def is_aiter(self) -> bool:
         return self == DSAPagedMQALogitsBackend.AITER
@@ -27,14 +27,14 @@ class DSAPagedMQALogitsBackend(Enum):
                 )
             return DSAPagedMQALogitsBackend.AITER
 
-        if value in ("auto", "deepgemm"):
+        if value == "auto" or value == "deepgemm":
             return DSAPagedMQALogitsBackend.DEEPGEMM
         if value == "aiter":
             raise ValueError("dsa_paged_mqa_logits_backend='aiter' requires ROCm.")
-        if value == "flashinfer":
+        if value == "cutedsl":
             if not get_platform().is_sm100:
                 raise ValueError(
-                    f"dsa_paged_mqa_logits_backend={value!r} requires SM100 (Blackwell)."
+                    "dsa_paged_mqa_logits_backend='cutedsl' requires SM100 (Blackwell)."
                 )
-            return DSAPagedMQALogitsBackend.FLASHINFER
+            return DSAPagedMQALogitsBackend.CUTEDSL
         raise ValueError(f"Unknown dsa_paged_mqa_logits_backend: {value!r}")

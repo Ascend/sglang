@@ -26,7 +26,8 @@ def loads_json(raw: Union[str, bytes, bytearray]) -> Any:
     """Decode strict JSON without rounding integers outside the 64-bit range."""
     try:
         return msgspec.json.decode(raw)
-    except (msgspec.DecodeError, ValueError, TypeError, RecursionError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
+        # msgspec.DecodeError and UnicodeError both derive from ValueError.
         # FastAPI and tool parsers expect the stdlib JSON error type.
         raise json.JSONDecodeError(
             str(exc), raw if isinstance(raw, str) else "", 0

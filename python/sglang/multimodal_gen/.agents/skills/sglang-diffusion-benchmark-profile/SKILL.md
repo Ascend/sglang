@@ -1,6 +1,6 @@
 ---
 name: sglang-diffusion-benchmark-profile
-description: Benchmark denoise latency and profile diffusion bottlenecks in sglang.multimodal_gen.
+description: Use when benchmarking denoise latency or profiling a diffusion bottleneck in SGLang.
 ---
 
 # SGLang Diffusion Benchmark and Profile

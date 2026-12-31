@@ -3,7 +3,6 @@ import os
 import tempfile
 import unittest
 from typing import Dict, List
-from unittest.mock import patch
 
 import requests
 from prometheus_client.parser import text_string_to_metric_families
@@ -369,8 +368,13 @@ class _MarkingSchedulerCollector(SchedulerMetricsCollector):
         super().__init__(*args, **kwargs)
 
 
-# pass the per-attempt path to the spawned scheduler
-_DI_RECORDING_MARKER_ENV = "TEST_STAT_LOGGERS_DI_MARKER"
+# Path to the cross-process marker file for the FakeRayMetric-style recording
+# variant below. Distinct from ``_DI_MARKER_PATH`` so the two scheduler
+# collector subclasses (instantiation-marker vs. emission-recording) cannot
+# stomp on each other when both tests run in the same CI shard.
+_DI_RECORDING_MARKER_PATH = os.path.join(
+    tempfile.gettempdir(), "sglang_stat_loggers_di_marker.jsonl"
+)
 
 
 class _FileRecordingMetric:
@@ -383,7 +387,7 @@ class _FileRecordingMetric:
 
     Defined at module level so the scheduler subprocess can unpickle the
     ``_RecordingSchedulerCollector`` reference. Recordings are appended as
-    JSON lines to the per-attempt marker so the test runner can read
+    JSON lines to ``_DI_RECORDING_MARKER_PATH`` so the test runner can read
     them across the process boundary.
     """
 
@@ -414,7 +418,7 @@ class _FileRecordingMetricBound:
     def _record(self, op: str, value):
         self._parent.calls.append((op, value, dict(self._tags)))
         try:
-            with open(os.environ[_DI_RECORDING_MARKER_ENV], "a") as f:
+            with open(_DI_RECORDING_MARKER_PATH, "a") as f:
                 f.write(
                     json.dumps(
                         {
@@ -451,7 +455,7 @@ class _RecordingSchedulerCollector(SchedulerMetricsCollector):
        picked the injected subclass inside the scheduler subprocess
        (the marker file exists).
     2. Each emission lands on the ``_FileRecordingMetric`` double, which
-       writes a JSON line. The test reads the file after generation and
+       writes a JSON line. The test reads the file after shutdown and
        asserts that a few representative metrics received positive values.
 
     Defined at module level so the scheduler subprocess can unpickle it.
@@ -530,38 +534,64 @@ class TestStatLoggersDIRecording(CustomTestCase):
     representative metrics rather than enumerate all of them.
     """
 
-    def _read_marker(self, path):
-        # the scheduler can still be appending the last line
-        with open(path, "rb") as f:
-            return [json.loads(line) for line in f.read().split(b"\n")[:-1]]
+    def setUp(self) -> None:
+        # Avoid stale PROMETHEUS_MULTIPROC_DIR from prior in-process Engine boots.
+        os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+        _clear_sglang_metrics_from_default_registry()
+        try:
+            os.unlink(_DI_RECORDING_MARKER_PATH)
+        except FileNotFoundError:
+            pass
+
+    def tearDown(self) -> None:
+        try:
+            os.unlink(_DI_RECORDING_MARKER_PATH)
+        except FileNotFoundError:
+            pass
+
+    def _read_marker(self):
+        """Return all recorded emissions as a list of dicts.
+
+        Each entry has keys ``name`` (str), ``op`` (one of ``inc``/``set``/
+        ``observe``), ``value`` (numeric) and ``tags`` (dict).
+        """
+        entries = []
+        with open(_DI_RECORDING_MARKER_PATH) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                entries.append(json.loads(line))
+        return entries
 
     def test_engine_custom_scheduler_collector_emits_through_fake_metric(self):
         import sglang as sgl
 
-        # CustomTestCase retries the method without rerunning setUp
-        os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
-        _clear_sglang_metrics_from_default_registry()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            marker = os.path.join(tmpdir, "emissions.jsonl")
-            with patch.dict(os.environ, {_DI_RECORDING_MARKER_ENV: marker}):
-                engine = sgl.Engine(
-                    model_path=_MODEL_NAME,
-                    enable_metrics=True,
-                    stat_loggers={
-                        STAT_LOGGER_ROLE_SCHEDULER: _RecordingSchedulerCollector,
-                    },
-                )
-                try:
-                    engine.generate("Hello", {"max_new_tokens": 4})
-                    self.assertTrue(
-                        os.path.exists(marker),
-                        "Custom SchedulerMetricsCollector was not instantiated; "
-                        "stat_loggers DI did not take effect.",
-                    )
-                    entries = self._read_marker(marker)
-                finally:
-                    engine.shutdown()
+        engine = sgl.Engine(
+            model_path=_MODEL_NAME,
+            enable_metrics=True,
+            stat_loggers={
+                STAT_LOGGER_ROLE_SCHEDULER: _RecordingSchedulerCollector,
+            },
+        )
+        try:
+            # One small generation triggers scheduler init (which is where
+            # resolve_collector_class picks the injected subclass) and is
+            # enough to produce gauge ``.set()`` emissions on the basic
+            # queue-state metrics.
+            engine.generate("Hello", {"max_new_tokens": 4})
+        finally:
+            engine.shutdown()
 
+        # Discrimination: the marker file exists, proving the custom
+        # subclass was instantiated inside the scheduler subprocess.
+        self.assertTrue(
+            os.path.exists(_DI_RECORDING_MARKER_PATH),
+            "Custom SchedulerMetricsCollector was not instantiated; "
+            "stat_loggers DI did not take effect.",
+        )
+
+        entries = self._read_marker()
         self.assertGreater(
             len(entries),
             0,

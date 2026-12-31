@@ -12,9 +12,6 @@ from sglang.srt.multimodal.cache.identity import (
     snapshot_media,
 )
 from sglang.srt.multimodal.cache.preprocess_cache import (
-    ADMIT_ALL,
-    ADMIT_ON_REUSE,
-    CACHE_ADMISSION_POLICIES,
     CacheLookup,
     CacheMiss,
     CacheSizeProvider,
@@ -24,9 +21,6 @@ from sglang.srt.multimodal.cache.preprocess_cache import (
 )
 
 __all__ = [
-    "ADMIT_ALL",
-    "ADMIT_ON_REUSE",
-    "CACHE_ADMISSION_POLICIES",
     "CONTENT_HASH_PREFIX",
     "CacheSizeProvider",
     "CacheLookup",

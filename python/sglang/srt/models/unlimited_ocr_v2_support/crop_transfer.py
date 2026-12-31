@@ -23,6 +23,13 @@ _PREFETCH_MAX_ITEMS = 128
 _PIN_SLOTS = 1
 
 
+class CropTransferConfig(msgspec.Struct, frozen=True):
+    """Store resolved crop-transfer switches and resource limits."""
+
+    enabled: bool
+    max_bytes: int
+
+
 class CropSignature(msgspec.Struct, frozen=True):
     """Describe the identity and mutation state of a crop tensor."""
 
@@ -60,11 +67,14 @@ class PinnedSlot(msgspec.Struct):
     event: object = None
 
 
-def _crop_prefetch_bytes() -> int:
+def _read_config() -> CropTransferConfig:
     megabytes = envs.SGLANG_UOCR_CROP_PREFETCH_MAX_MB.get()
-    if not 0 <= megabytes <= 16384:
-        raise ValueError("SGLANG_UOCR_CROP_PREFETCH_MAX_MB must be between 0 and 16384")
-    return megabytes * 1024 * 1024
+    if not 1 <= megabytes <= 16384:
+        raise ValueError("SGLANG_UOCR_CROP_PREFETCH_MAX_MB must be between 1 and 16384")
+    return CropTransferConfig(
+        enabled=envs.SGLANG_ENABLE_UOCR_CROP_PREFETCH.get(),
+        max_bytes=megabytes * 1024 * 1024,
+    )
 
 
 def _signature(source: torch.Tensor) -> CropSignature:
@@ -144,13 +154,13 @@ class UnlimitedOcrCropTransfer:
     def __init__(self, *, model_dtype: Optional[torch.dtype] = None):
         self.closed = True
         self.model_dtype = model_dtype
-        self.max_bytes = _crop_prefetch_bytes()
+        self.config = _read_config()
         self.executor = (
             ThreadPoolExecutor(
                 max_workers=_PREFETCH_WORKERS,
                 thread_name_prefix="sglang-ocr-crop-prefetch",
             )
-            if self.max_bytes
+            if self.config.enabled
             else None
         )
         self.entries: dict[tuple[int, torch.dtype], CropEntry] = {}
@@ -182,7 +192,7 @@ class UnlimitedOcrCropTransfer:
             return False
         size = source.numel() * torch.empty((), dtype=dtype).element_size()
         if (
-            self.reserved_bytes + size > self.max_bytes
+            self.reserved_bytes + size > self.config.max_bytes
             or self.reserved_items >= _PREFETCH_MAX_ITEMS
         ):
             with operations_nvtx_range("ocr.crop_prefetch_budget_skip"):
@@ -216,7 +226,7 @@ class UnlimitedOcrCropTransfer:
 
     def prefetch_sources(self, sources, dtype: torch.dtype) -> None:
         """Submit all eligible crop tensors from an input sequence."""
-        if self.executor is None or self.closed:
+        if not self.config.enabled or self.closed:
             return
         self.reap()
         eligible = [source for source in sources if self._eligible(source)]
@@ -298,6 +308,7 @@ class UnlimitedOcrCropTransfer:
 
     def _resolve_prepared(
         self,
+        key: tuple[int, torch.dtype],
         source: torch.Tensor,
         entry: Optional[CropEntry],
         dtype: torch.dtype,
@@ -370,7 +381,7 @@ class UnlimitedOcrCropTransfer:
         """Stack prepared crops on the target device when cache entries exist."""
         if self.quarantined:
             raise RuntimeError("Crop prefetch disabled after CUDA stream failure")
-        if self.closed or self.executor is None or not tensors:
+        if self.closed or not self.config.enabled or not tensors:
             return None
         first_shape = tuple(tensors[0].shape)
         if any(
@@ -414,7 +425,7 @@ class UnlimitedOcrCropTransfer:
                         prepared = prepared_by_key.get(key)
                         if prepared is None:
                             prepared = self._resolve_prepared(
-                                source, taken.get(key), dtype
+                                key, source, taken.get(key), dtype
                             )
                         buffers.append(prepared)
                         prepared_by_key[key] = prepared

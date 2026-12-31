@@ -12,9 +12,7 @@ logger = logging.getLogger(__name__)
 COMPRESS_RATIO_NEXTN_LAYER = 0
 
 
-def try_detect_fp4_experts(
-    model_path: str, weights_path: Optional[str] = None
-) -> Optional[bool]:
+def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
     """True = mxfp4-packed (U8/I8/F4), False = converted FP8 (F8_E4M3) or
     unquantized (BF16/F16/F32),
     None when the header isn't readable (HF slug not cached yet, etc.).
@@ -33,7 +31,7 @@ def try_detect_fp4_experts(
             return None
 
     try:
-        dtype = probe_routed_expert_weight_dtype(local_path, weights_path)
+        dtype = probe_routed_expert_weight_dtype(local_path)
     except Exception as e:
         logger.warning("Failed to probe routed-expert dtype for %s: %s", model_path, e)
         return None

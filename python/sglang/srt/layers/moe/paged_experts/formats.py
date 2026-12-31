@@ -27,9 +27,8 @@ import torch
 from sglang.srt.layers.moe.paged_experts.store import (
     ExpertLoads,
     HostExpertStore,
-    accelerator_type,
     rows_like,
-    same_rows,
+    same_bytes,
 )
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
 
@@ -46,17 +45,6 @@ class ExpertFormat(ABC):
     unpaged: Tuple[str, ...] = ()
     #: Per-expert tensors the base method creates for other runners: freed before loading.
     freed: Tuple[str, ...] = ()
-
-    @staticmethod
-    def scheme_for(layer):
-        return getattr(layer, "scheme", None)
-
-    @classmethod
-    def scheme_types(cls, layer):
-        scheme = cls.scheme_for(layer)
-        return (
-            tuple(map(type, scheme)) if isinstance(scheme, tuple) else (type(scheme),)
-        )
 
     @classmethod
     @abstractmethod
@@ -169,13 +157,6 @@ class PostLoad:
             rows_.copy_(given[name])
         return out
 
-    def create_store(self):
-        """Allocate a host store for all experts using the row layout in ``self.rows_like``.
-
-        Override this method when the backend needs its own host memory pool.
-        """
-        return HostExpertStore(self.rows_like, self.loads.num_experts)
-
     def mixing_experts(self) -> List[int]:
         """The experts ``check_mixing`` runs again: 1..K, for a repack of more than K."""
         if not self.repacks or self.loads.num_experts <= self.num_slots:
@@ -189,7 +170,7 @@ class PostLoad:
         if not experts:
             return
         for name, rows in self.run(experts).items():
-            if not same_rows(rows, store.host[name], experts):
+            if not same_bytes(rows.cpu(), store.host[name][experts]):
                 raise RuntimeError(
                     f"Paged experts: {type(self.base_method).__name__}'s post-load step "
                     f"does not treat each expert on its own ({name}), so it cannot run K "
@@ -274,7 +255,7 @@ def build_store(
                 continue
             first = step.run(experts)  # also gives the paged layout
             if store is None:
-                store = step.create_store()
+                store = HostExpertStore(step.rows_like, num_experts)
             for name, rows in first.items():
                 store.host[name][: len(experts)].copy_(rows)
             first = rows = None  # the next chunk's run builds another K-slot table
@@ -473,7 +454,7 @@ class _ThroughMarlinRunner:
         return layer.scheme.runner.run(dispatch_output, quant_info)
 
 
-FORMATS = [
+FORMATS = (
     UnquantizedFormat,
     Fp8BlockFormat,
     W8A8Fp8Format,
@@ -487,23 +468,12 @@ FORMATS = [
     ModelOptNvfp4Format,
     CompressedTensorsWNA16Format,
     CompressedTensorsNvfp4Format,
-]
-
-
-_DEVICE_FORMATS = {}
-
-
-def register_expert_formats(device_type: str, formats: Sequence[type[ExpertFormat]]):
-    """Replace the default format list for one accelerator."""
-    _DEVICE_FORMATS[device_type] = tuple(formats)
-
-
-def supported_formats() -> Sequence[type[ExpertFormat]]:
-    return _DEVICE_FORMATS.get(accelerator_type(), FORMATS)
+)
 
 
 def format_for(layer, base_method) -> Optional[ExpertFormat]:
-    for fmt in supported_formats():
-        if fmt.supports(base_method, fmt.scheme_for(layer)):
+    scheme = getattr(layer, "scheme", None)
+    for fmt in FORMATS:
+        if fmt.supports(base_method, scheme):
             return fmt()
     return None

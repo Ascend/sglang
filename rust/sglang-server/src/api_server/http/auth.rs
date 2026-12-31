@@ -196,7 +196,7 @@ const PROBE_PATHS: [&str; 5] = [
 
 /// Python's `is_probe_path`: an exact match (the metrics route also serves
 /// `/metrics/...`), so a path that only starts like a probe is still checked.
-pub(super) fn is_probe_path(path: &str) -> bool {
+fn is_probe_path(path: &str) -> bool {
     PROBE_PATHS.contains(&path) || path.starts_with("/metrics/")
 }
 
@@ -439,7 +439,6 @@ mod tests {
             rust_server_endpoints: vec![RustServerEndpoint {
                 dp_rank: 1,
                 endpoint: url,
-                tls_endpoint: None,
                 peer_token: None,
             }],
             ..Default::default()

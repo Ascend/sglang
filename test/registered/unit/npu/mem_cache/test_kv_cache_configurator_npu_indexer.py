@@ -12,10 +12,8 @@ from sglang.srt.hardware_backend.npu import memory_pool_npu
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
     _quantize_npu_indexer_activation,
 )
-from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
+from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.kv_cache_dtype import (
-    QUANT_MODE_MXFP8,
-    QUANT_MODE_TOKEN_FP8,
     QUANT_MODE_TOKEN_INT8,
     resolve_indexer_quant_mode,
 )
@@ -63,7 +61,7 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                 get_parallel().override(attn_dcp_rank=0),
                 envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(not prefill),
                 envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(not prefill),
-                patch.object(kcc.sizing_helpers, "_is_npu", True),
+                patch.object(kcc, "_is_npu", True),
                 patch(
                     "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                     return_value=True,
@@ -150,10 +148,10 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
             enable_unified_cache_external_linker=False,
         )
         with (
-            patch.object(kcc.sizing_helpers, "_is_npu", True),
-            patch.object(kcc.sizing_helpers, "get_memory", return_value=memory),
-            patch.object(kcc.sizing_helpers, "get_disagg") as disagg,
-            patch.object(kcc.sizing_helpers, "get_parallel") as parallel,
+            patch.object(kcc, "_is_npu", True),
+            patch.object(kcc, "get_memory", return_value=memory),
+            patch.object(kcc, "get_disagg") as disagg,
+            patch.object(kcc, "get_parallel") as parallel,
             patch("sglang.srt.hardware_backend.npu.utils.is_npu_arch35") as arch35,
         ):
             for role, backend in product(("prefill", "decode"), ("ascend", "mooncake")):
@@ -198,13 +196,13 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                             pp_size=pp, attn_dcp_size=dcp
                         )
                         self.assertEqual(
-                            kcc.sizing_helpers.should_elide_dsa_index_k(
+                            kcc._should_elide_dsa_index_k(
                                 is_draft_worker=False, kv_cache_dtype=dtype
                             ),
                             compact,
                         )
                         self.assertFalse(
-                            kcc.sizing_helpers.should_elide_dsa_index_k(
+                            kcc._should_elide_dsa_index_k(
                                 is_draft_worker=True, kv_cache_dtype=dtype
                             )
                         )
@@ -252,9 +250,7 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                     features=SimpleNamespace(enable_memory_saver=False)
                 ),
             ),
-            patch.object(
-                kcc.sizing_helpers, "should_elide_dsa_index_k", return_value=True
-            ),
+            patch.object(kcc, "_should_elide_dsa_index_k", return_value=True),
             patch.object(
                 kcc,
                 "dsa_layer_skips_topk",
@@ -286,7 +282,7 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
 
 class TestNPUIndexerMemorySizing(CustomTestCase):
     def test_npu_indexer_cell_size_matches_storage(self):
-        from sglang.srt.mem_cache.kv_cache_configurator import pool_sizing as pc
+        from sglang.srt.model_executor import pool_configurator as pc
 
         configurator = pc.DefaultPoolConfigurator.__new__(pc.DefaultPoolConfigurator)
         cases = [
@@ -317,12 +313,8 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
                     is_draft_worker=False,
                 )
                 with (
-                    patch.object(kcc.sizing_helpers, "_is_npu", True),
-                    patch.object(
-                        kcc.sizing_helpers,
-                        "should_elide_dsa_index_k",
-                        return_value=False,
-                    ),
+                    patch.object(pc, "_is_npu", True),
+                    patch.object(kcc, "_should_elide_dsa_index_k", return_value=False),
                     patch.object(
                         pc,
                         "get_exec",
@@ -475,30 +467,20 @@ class TestNPUIndexerInt8Cache(CustomTestCase):
 
     def test_resolve_indexer_quant_mode(self):
         self.assertIsNone(resolve_indexer_quant_mode(None, torch.bfloat16))
-        # An FP8 DSA main inherits the MXFP8 quantized-indexer recipe when no
-        # explicit --indexer-kv-cache-dtype is given.
-        self.assertEqual(
-            resolve_indexer_quant_mode(None, torch.float8_e4m3fn), QUANT_MODE_MXFP8
-        )
+        self.assertIsNone(resolve_indexer_quant_mode(None, torch.float8_e4m3fn))
         self.assertEqual(
             resolve_indexer_quant_mode("int8", torch.bfloat16), QUANT_MODE_TOKEN_INT8
         )
         with self.assertRaises(ValueError):
             resolve_indexer_quant_mode("int8", torch.float8_e4m3fn)
-        # An explicit v2 recipe may quantize the indexer cache over a BF16
-        # main store (arch35; enforced at argument-resolution time).
-        self.assertEqual(
-            resolve_indexer_quant_mode("fp8_e4m3", torch.bfloat16),
-            QUANT_MODE_TOKEN_FP8,
-        )
+        with self.assertRaises(ValueError):
+            resolve_indexer_quant_mode("fp8_e4m3", torch.bfloat16)
 
     def test_empty_input_scale_matches_int8_cache(self):
         """A batch with no tokens still writes its (empty) scale to the pool,
         whose INT8 scale buffer rejects anything but FP16."""
         x = torch.empty(0, 128, dtype=torch.bfloat16)
-        k, scale = _quantize_npu_indexer_activation(
-            x, None, torch.int8, torch.float16, quant_mode=QUANT_MODE_TOKEN_INT8
-        )
+        k, scale = _quantize_npu_indexer_activation(x, None, torch.int8, torch.float16)
         self.assertEqual((k.dtype, scale.dtype), (torch.int8, torch.float16))
 
 

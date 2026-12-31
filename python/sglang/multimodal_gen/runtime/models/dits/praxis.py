@@ -25,7 +25,7 @@ from sglang.multimodal_gen.configs.models.dits.praxis import (
     PraxisArchConfig,
     PraxisDiTConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
@@ -34,7 +34,6 @@ from sglang.multimodal_gen.runtime.models.dits.praxis_layers import (
     MoEFeedForward,
     Transformer,
     ZeroCenteredRMSNorm,
-    flex_block_size,
     modulate,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
@@ -163,23 +162,15 @@ def window_mask(*, kinds: Tensor, chunks: Tensor) -> Tensor:
     return _may_read(kinds[:, None], kinds[None], chunks[:, None], chunks[None])
 
 
-def window_block_mask(
-    *, kinds: Tensor, chunks: Tensor, block_size: tuple[int, int]
-) -> BlockMask:
-    """The mask of :func:`window_mask` as a flex-attention block mask of (query, key) ``block_size`` tiles."""
+def window_block_mask(*, kinds: Tensor, chunks: Tensor) -> BlockMask:
+    """The mask of :func:`window_mask` as a flex-attention block mask (128 x 128 tiles)."""
 
     def mask_mod(b: Tensor, h: Tensor, q_idx: Tensor, kv_idx: Tensor) -> Tensor:
         return _may_read(kinds[q_idx], kinds[kv_idx], chunks[q_idx], chunks[kv_idx])
 
     n = kinds.numel()
     return create_block_mask(
-        mask_mod,
-        B=None,
-        H=None,
-        Q_LEN=n,
-        KV_LEN=n,
-        device=kinds.device,
-        BLOCK_SIZE=block_size,
+        mask_mod, B=None, H=None, Q_LEN=n, KV_LEN=n, device=kinds.device
     )
 
 
@@ -288,9 +279,9 @@ def _layout_mask(
     tokens_per_frame: int,
     chunk_frames: int,
     num_clean_frames: int,
-    backend: str,
     device: torch.device,
 ) -> Tensor | BlockMask:
+    """Flex block mask on CUDA, dense bool mask elsewhere."""
     kinds, chunks = token_layout(
         num_global=num_global,
         frames=frames,
@@ -299,11 +290,8 @@ def _layout_mask(
         num_clean_frames=num_clean_frames,
         device=device,
     )
-    if device.type != "cuda":
-        return window_mask(kinds=kinds, chunks=chunks)
-    return window_block_mask(
-        kinds=kinds, chunks=chunks, block_size=flex_block_size(backend, device)
-    )
+    build = window_block_mask if device.type == "cuda" else window_mask
+    return build(kinds=kinds, chunks=chunks)
 
 
 def _core(
@@ -429,7 +417,6 @@ class EncoderTower(nn.Module):
                 tokens_per_frame=tpf,
                 chunk_frames=chunk,
                 num_clean_frames=n_clean_frames,
-                backend=self.config.attention_backend,
                 device=x.device,
             ),
         )
@@ -511,7 +498,6 @@ class DecoderTower(nn.Module):
                 tokens_per_frame=tpf,
                 chunk_frames=chunk,
                 num_clean_frames=0,
-                backend=self.config.attention_backend,
                 device=x.device,
             ),
         )

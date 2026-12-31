@@ -41,6 +41,3 @@ register_op(
     spec.CUDA_ONLY,
     module="mean_pool",
 )
-register_op(
-    "embeddings.weighted_position_embedding", KernelBackend.TRITON, spec.CUDA_ONLY
-)
