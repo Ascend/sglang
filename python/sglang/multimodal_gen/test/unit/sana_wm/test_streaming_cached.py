@@ -14,18 +14,16 @@ from __future__ import annotations
 
 import torch
 
-from sglang.multimodal_gen.runtime.models.dits.sana_blocks.attention import (
+from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
     BidirectionalGDNUCPESinglePathLiteLA,
-    _ShortConvolution,
-    _temporal_short_conv_cached,
-)
-from sglang.multimodal_gen.runtime.models.dits.sana_blocks.gdn import (
+    GLUMBConvTemp,
     _gdn_scan_bidirectional,
     _gdn_scan_cached,
+    _ShortConvolution,
     _single_path_delta_scan_bidirectional,
     _single_path_delta_scan_cached,
+    _temporal_short_conv_cached,
 )
-from sglang.multimodal_gen.runtime.models.dits.sana_blocks.layers import GLUMBConvTemp
 
 B, H, D, T, S = 1, 2, 4, 6, 3
 N = T * S

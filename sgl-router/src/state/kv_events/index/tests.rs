@@ -797,7 +797,6 @@ async fn add_worker_rejects_block_size_mismatch() {
         dp_size: 1,
         is_bigram: false,
         rank_endpoints: None,
-        dp_rank_hosts: Vec::new(),
     };
     index
         .add_worker("http://127.0.0.1:30100", Some(bad_cfg))
@@ -831,7 +830,6 @@ async fn add_worker_seeds_oracle_with_first_block_size() {
         dp_size: 0,
         is_bigram: false,
         rank_endpoints: None,
-        dp_rank_hosts: Vec::new(),
     };
     index.add_worker("http://127.0.0.1:30200", Some(cfg)).await;
     assert_eq!(index.block_size_oracle().get(), Some(64));
@@ -857,7 +855,6 @@ async fn add_worker_seeds_bigram_flag_from_event_config() {
         dp_size: 0,
         is_bigram: true,
         rank_endpoints: None,
-        dp_rank_hosts: Vec::new(),
     };
     index.add_worker("http://127.0.0.1:30300", Some(cfg)).await;
     assert!(
@@ -885,7 +882,6 @@ async fn metadata_only_mode_keeps_the_load_subscriber() {
         dp_size: 2,
         is_bigram: true,
         rank_endpoints: None,
-        dp_rank_hosts: Vec::new(),
     };
 
     index.add_worker("http://127.0.0.1:30400", Some(cfg)).await;
@@ -916,7 +912,6 @@ async fn remove_worker_clears_engine_load() {
         dp_size: 1,
         is_bigram: false,
         rank_endpoints: None,
-        dp_rank_hosts: Vec::new(),
     };
     index.add_worker(url, Some(cfg)).await;
     assert_eq!(index.engine_reported_load().expected_count(), 1);
@@ -971,7 +966,6 @@ async fn remove_worker_clears_every_rank_before_returning() {
         dp_size: 2,
         is_bigram: false,
         rank_endpoints: None,
-        dp_rank_hosts: Vec::new(),
     };
     index.add_worker(url, Some(cfg)).await;
 
@@ -1091,7 +1085,6 @@ async fn partial_multinode_rank_endpoints_suppress_engine_load_aggregate() {
                 load_endpoint: Some("tcp://10.0.1.10:59720".into()),
             },
         )])),
-        dp_rank_hosts: Vec::new(),
     };
     index.add_worker(url, Some(cfg)).await;
 
@@ -1139,7 +1132,6 @@ async fn decode_worker_skips_oracle_and_kv_but_keeps_load_stream() {
         dp_size: 1,
         is_bigram: true,
         rank_endpoints: None,
-        dp_rank_hosts: Vec::new(),
     };
     index
         .add_worker_with_kv("http://127.0.0.1:30500", Some(decode_cfg), false)
@@ -1168,7 +1160,6 @@ async fn decode_worker_skips_oracle_and_kv_but_keeps_load_stream() {
         dp_size: 1,
         is_bigram: true,
         rank_endpoints: None,
-        dp_rank_hosts: Vec::new(),
     };
     index
         .add_worker_with_kv("http://127.0.0.1:30520", Some(bare_decode), false)
@@ -1187,7 +1178,6 @@ async fn decode_worker_skips_oracle_and_kv_but_keeps_load_stream() {
         dp_size: 1,
         is_bigram: false,
         rank_endpoints: None,
-        dp_rank_hosts: Vec::new(),
     };
     index
         .add_worker("http://127.0.0.1:30530", Some(prefill_cfg))

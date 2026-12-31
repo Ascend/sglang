@@ -73,7 +73,7 @@ export SGLANG_NPU_USE_MULTI_STREAM=0
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-sglang serve \
+python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -100,7 +100,7 @@ sglang serve \
 We tested it based on the `RANDOM-IDS` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random-ids \
     --backend sglang \
     --host 127.0.0.1 \

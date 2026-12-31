@@ -12,12 +12,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HOST_COPY_RESERVE_BYTES,
     host_memory_available_bytes,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
-    release_unused_pinned_memory,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
+    release_unused_pinned_memory,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,

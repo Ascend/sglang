@@ -24,7 +24,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.models import hunyuan_v4_vl
-from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_utils import block_accept_tokens
@@ -206,10 +205,7 @@ def _dfly_server_args(path, **overrides):
     return server_args
 
 
-def test_dfly_bundled_draft_and_strict_thinking(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        "sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform()
-    )
+def test_dfly_bundled_draft_and_strict_thinking(tmp_path):
     HYV4VLConfig(
         text_config=_dfly_text_config().to_dict(), vision_config=VISION_OVERRIDES
     ).save_pretrained(tmp_path)

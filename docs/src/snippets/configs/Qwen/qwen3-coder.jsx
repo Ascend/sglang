@@ -99,7 +99,7 @@ export const config = (() => {
     if (!isNvidia && !isXeon) {
       cmd += 'SGLANG_USE_AITER=0 ';
     }
-    cmd += 'sglang serve \\\n';
+    cmd += 'python -m sglang.launch_server \\\n';
     cmd += `  --model ${modelName}`;
 
     if (isXeon) {

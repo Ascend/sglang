@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import (
+from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import (
     resolve_ffmpeg_exe,
 )
 from sglang.multimodal_gen.runtime.realtime.session import BaseRealtimeState

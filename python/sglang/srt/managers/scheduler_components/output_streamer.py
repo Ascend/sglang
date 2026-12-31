@@ -26,7 +26,6 @@ from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
     current_disaggregation_mode,
 )
-from sglang.srt.elastic_ep.topology import response_dp_rank
 from sglang.srt.environ import envs
 from sglang.srt.managers.incremental_detokenize import build_detokenize_header
 from sglang.srt.managers.io_struct import (
@@ -35,7 +34,7 @@ from sglang.srt.managers.io_struct import (
     CachedTokensDetails,
     DetokenizeReleaseReq,
     RequestOutputStats,
-    encode_customized_info,
+    wrap_as_pickle,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import BaseFinishReason
@@ -338,7 +337,7 @@ class SchedulerOutputStreamer:
 
         # Send to detokenizer
         payload = acc.to_payload(
-            dp_rank=response_dp_rank(),
+            dp_rank=get_parallel().dp_rank,
             is_idle_batch=is_idle_batch,
         )
         if payload is not None:
@@ -986,7 +985,7 @@ class _GenerationStreamAccumulator:
                 (
                     customized_info
                     if self.output_sink is OutputSink.RUST
-                    else encode_customized_info(customized_info)
+                    else wrap_as_pickle(customized_info)
                 )
                 if customized_info
                 else None

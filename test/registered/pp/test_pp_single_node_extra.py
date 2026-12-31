@@ -11,6 +11,7 @@ python3 -m unittest test_pp_single_node_extra.TestGLM41VPPAccuracy.test_mmmu
 import time
 import unittest
 
+from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
@@ -19,7 +20,6 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     is_in_amd_ci,
     popen_launch_server,
-    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(est_time=293, stage="extra-b", runner_config="4-gpu-h100")
@@ -61,7 +61,7 @@ class TestQwenVLPPAccuracy(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        terminate_and_kill_process_tree(cls.process)
+        kill_process_tree(cls.process.pid)
 
 
 @unittest.skipIf(is_in_amd_ci(), "PP consistency too flaky on AMD 4-GPU runners")
@@ -94,7 +94,7 @@ class TestQwenPPTieWeightsAccuracy(unittest.TestCase):
             time.sleep(5)
             return metrics
         finally:
-            terminate_and_kill_process_tree(process)
+            kill_process_tree(process.pid)
 
     def test_pp_consistency(self):
         baseline = self.run_gsm8k_test(pp_size=1)
@@ -140,7 +140,7 @@ class TestQwenMoePPAccuracy(unittest.TestCase):
             time.sleep(5)
             return metrics
         finally:
-            terminate_and_kill_process_tree(process)
+            kill_process_tree(process.pid)
 
     def test_pp_consistency(self):
         baseline = self.run_gsm8k_test(pp_size=1)

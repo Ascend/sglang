@@ -131,8 +131,6 @@ class ModelOptGGMLMoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs: Any,
     ) -> None:
-        from sglang.srt.layers.quantization.gguf import select_gguf_moe
-
         moe = get_exec().moe
         if (
             layer.moe_ep_size != 1
@@ -184,13 +182,6 @@ class ModelOptGGMLMoEMethod(FusedMoEMethodBase):
                     weight_loader=self.weight_loader,
                 ),
             )
-
-        self._run_experts = select_gguf_moe(
-            layer.w13_weight.flatten(-2),
-            layer.w2_weight.flatten(-2),
-            self.quant_type,
-            self.quant_type,
-        )
 
     def weight_loader(
         self,
@@ -272,6 +263,7 @@ class ModelOptGGMLMoEMethod(FusedMoEMethodBase):
     ) -> CombineInput:
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
         from sglang.srt.layers.moe.topk import BypassedTopKOutput
+        from sglang.srt.layers.quantization.gguf import fused_moe_gguf
 
         topk_output = dispatch_output.topk_output
         if isinstance(topk_output, BypassedTopKOutput):
@@ -280,7 +272,7 @@ class ModelOptGGMLMoEMethod(FusedMoEMethodBase):
         topk_ids = topk_output.topk_ids.to(torch.int32)
 
         def apply_weights(x, weights, ids):
-            return self._run_experts(
+            return fused_moe_gguf(
                 x=x,
                 w1=layer.w13_weight.flatten(-2),
                 w2=layer.w2_weight.flatten(-2),

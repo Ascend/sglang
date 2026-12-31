@@ -432,8 +432,8 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 (root / "text_encoder" / "model.safetensors").unlink(),
                 (root / "text_encoder" / "pytorch_model.bin").write_bytes(b"0"),
             ),
-            "packed quantized": lambda root: safetensors_save_file(
-                {"q": torch.zeros(4, dtype=torch.uint8)},
+            "quantized": lambda root: safetensors_save_file(
+                {"q": torch.zeros(4, dtype=torch.float8_e4m3fn)},
                 root / "text_encoder" / "model.safetensors",
             ),
         }

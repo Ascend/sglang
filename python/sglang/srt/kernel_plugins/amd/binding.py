@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SGLang's binding to the monokernel plugins: the AMD ones behind
 --enable-amd-monokernel, the Intel XPU ones behind --enable-xpu-monokernel and
-the MSA one, which --enable-megakernel routes here. Startup validation and
+the MSA one, which --enable-nvidia-megakernel routes here. Startup validation and
 graph-size alignment, then weight observation and the full-forward dispatch
 installed on the model."""
 
@@ -41,7 +41,6 @@ from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.settings import FLAG as NVIDIA_FLAG
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attention_backends,
     get_context,
@@ -64,7 +63,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The MSA plugin serves NVIDIA Blackwell through the monokernel contract, so
-# --enable-megakernel routes the architectures it registers here.
+# --enable-nvidia-megakernel routes the architectures it registers here.
 MSA_BACKEND = "msa"
 
 
@@ -79,7 +78,7 @@ def selected_monokernel(cfg: Any) -> Optional[tuple[str, str]]:
         return BACKEND, FLAG
     if getattr(cfg, "enable_xpu_monokernel", False):
         return XPU_BACKEND, XPU_FLAG
-    if cfg.enable_megakernel and current_platform.is_cuda():
+    if cfg.enable_nvidia_megakernel:
         return MSA_BACKEND, NVIDIA_FLAG
     return None
 

@@ -4,9 +4,6 @@
 #include <ATen/Dispatch.h>
 #include <ATen/Parallel.h>
 
-#include <atomic>
-#include <exception>
-
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -293,7 +290,7 @@ inline void balance211(T n, T nth, T ith, T& n_start, T& n_end) {
 }
 
 template <typename func_t>
-inline void parallel_for(int64_t n, int64_t threshold, const func_t& f) {
+inline void parallel_for(int64_t n, const func_t& f, int64_t threshold = 2) {
   if (n <= 0) {
     return;
   }
@@ -302,8 +299,6 @@ inline void parallel_for(int64_t n, int64_t threshold, const func_t& f) {
     f(0, n);
     return;
   }
-  std::atomic_flag err_flag = ATOMIC_FLAG_INIT;
-  std::exception_ptr eptr;
 #pragma omp parallel
   {
     int64_t nth = omp_get_num_threads();
@@ -311,26 +306,12 @@ inline void parallel_for(int64_t n, int64_t threshold, const func_t& f) {
     int64_t tbegin, tend;
     balance211(n, nth, ith, tbegin, tend);
     if (tbegin < tend) {
-      try {
-        f(tbegin, tend);
-      } catch (...) {
-        if (!err_flag.test_and_set()) {
-          eptr = std::current_exception();
-        }
-      }
+      f(tbegin, tend);
     }
-  }
-  if (eptr) {
-    std::rethrow_exception(eptr);
   }
 #else
   f(0, n);
 #endif
-}
-
-template <typename func_t>
-inline void parallel_for(int64_t n, const func_t& f) {
-  parallel_for(n, 2, f);
 }
 
 // Adaptive 2D/1D partition over [0, m) x [0, n) using the full OpenMP team

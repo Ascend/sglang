@@ -41,6 +41,7 @@ const usesCfg = (s) => s.variant === "standard";
 export const config = {
   modelName: "HunyuanVideo-1.5",
   supportedHardware: ["h200", "b200", "h100"],
+  groupHardware: false,
   matchDims: [],
   overlayDims: [
     {

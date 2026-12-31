@@ -4,11 +4,13 @@ import os
 import tempfile
 import time
 import unittest
+from collections import deque
 from datetime import timedelta
 from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation.utils import pp_sync_polls
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -18,7 +20,7 @@ from sglang.srt.mem_cache.storage.flexkv.flexkv_comm import FlexKVComm
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.utils.process_group import point_to_point_pyobj
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, fork_ranks
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -104,10 +106,7 @@ class TestHostSendsOutsideProfiler(CustomTestCase):
         )
         hicache = object.__new__(UnifiedRadixCache)
         hicache.__dict__.update(
-            pp_size=2,
-            pp_rank=0,
-            pp_group=object(),
-            pp_sync_send_window=PPSyncSendWindow(rounds=1),
+            pp_size=2, pp_rank=0, pp_group=object(), work_rounds=deque([[]])
         )
         with (
             patch.object(dist, "isend", side_effect=_isend_opening_a_record_function),
@@ -130,11 +129,7 @@ class TestHostSendsOutsideProfiler(CustomTestCase):
             dist.isend(torch.zeros(1), 1)
         self.assertEqual([e.name for e in profiler.events()].count("isend"), 1)
         self.assertEqual(
-            (
-                len(works),
-                len(flexkv._async_works),
-                len(hicache.pp_sync_send_window._outstanding[-1]),
-            ),
+            (len(works), len(flexkv._async_works), len(hicache.work_rounds[-1])),
             (5, 6, 3),
         )
 
@@ -186,10 +181,11 @@ class TestHostSendsOutsideProfilerOnGloo(CustomTestCase):
         of them may open a RecordFunction under the profiler, or its end lands after
         the stop; a plain gloo send under the same profiler is recorded."""
         with tempfile.TemporaryDirectory() as tmp:
-            fork_ranks(
+            mp.spawn(
                 _poll_relay_worker,
                 args=(os.path.join(tmp, "store"),),
                 nprocs=2,
+                join=True,
             )
 
 
@@ -220,7 +216,6 @@ class TestPPReceiveAhead(CustomTestCase):
         _wait_until(lambda: len(calls) == 3)
         self.assertEqual([receiver.pop() for _ in range(4)], [1, 2, 3, 4])
         receiver.close()
-        receiver._thread.join(timeout=10)
 
     def test_a_failed_receive_fails_this_and_every_later_pop(self):
         messages = iter([0])
@@ -234,7 +229,6 @@ class TestPPReceiveAhead(CustomTestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 receiver.pop()
             self.assertIsInstance(ctx.exception.__cause__, StopIteration)
-        receiver._thread.join(timeout=10)
 
     def test_close_stops_posting_receives_and_fails_later_pops(self):
         calls = []
@@ -314,10 +308,11 @@ class TestPPReceiveAheadOnGloo(CustomTestCase):
         """Rank 1's thread receives tensor dicts on a gloo group while its main
         thread sends on the same group; messages arrive whole and in order."""
         with tempfile.TemporaryDirectory() as tmp:
-            fork_ranks(
+            mp.spawn(
                 _receive_ahead_worker,
                 args=(os.path.join(tmp, "store"), 20),
                 nprocs=2,
+                join=True,
             )
 
 

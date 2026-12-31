@@ -408,7 +408,6 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         planner.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
         planner.ranker = ShortestPrefillFirstRanker(planner.tree_cache, 0.0)
         planner._forced_skip = ForcedChunkSkip(0.0)
-        planner._chunk_share_min_tokens = 0
         cuts = PrefillCuts(page_size=CHUNK, grid=CHUNK, policy=GridPolicy.RESERVE_ONE)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
@@ -424,17 +423,16 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
             )
-            floor_tokens, allows = planner.plan_chunked_req(
+            chunk_tokens = planner.next_chunk_tokens(
                 chunked, [arrival], 64, 16, processed_tokens=0
             )
-            self.assertIsNotNone(allows)
-            self.assertEqual(floor_tokens, 16)
+            self.assertEqual(chunk_tokens, 32)
             remaining = prompt - prefix
             limit = cuts.continuation_limit(
                 chunked,
                 remaining=remaining,
                 available=64,
-                requested=floor_tokens,
+                requested=chunk_tokens,
                 alignment=None,
             )
             chunk = cuts.continuation_length(limit, remaining)

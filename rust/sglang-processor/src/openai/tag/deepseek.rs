@@ -42,11 +42,7 @@ pub(in crate::openai) fn deepseek_dsml(
     chat_encoding_spec: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> Option<&'static Dsml> {
-    match (
-        tool_parser?,
-        chat_encoding_spec?,
-        reasoning_parser?.to_ascii_lowercase().as_str(),
-    ) {
+    match (tool_parser?, chat_encoding_spec?, reasoning_parser?) {
         ("deepseekv4", "dsv4", "deepseek-v4") => Some(&V4),
         ("deepseekv41", "dsv41", "deepseek-v41") => Some(&V41),
         _ => None,
@@ -235,9 +231,7 @@ mod tests {
 
     #[test]
     fn only_matching_parsers_take_the_tag() {
-        assert!(deepseek_dsml(Some("deepseekv4"), Some("dsv4"), Some("DEEPSEEK-V4")).is_some());
         assert!(deepseek_dsml(Some("deepseekv41"), Some("dsv41"), Some("deepseek-v41")).is_some());
-        assert!(deepseek_dsml(Some("deepseekv41"), Some("dsv41"), Some("DEEPSEEK-V41")).is_some());
         assert!(deepseek_dsml(Some("deepseekv41"), Some("dsv4"), Some("deepseek-v41")).is_none());
         assert!(deepseek_dsml(Some("deepseekv4"), Some("dsv4"), None).is_none());
     }

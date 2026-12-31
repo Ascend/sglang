@@ -3,9 +3,9 @@ import unittest
 import torch
 
 from sglang.srt.hardware_backend.npu.moe.activation import _clipped_swiglu_quant
-from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 
-register_npu_ci(est_time=5, suite="extra-a-test-npu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestClippedSwigluQuant(unittest.TestCase):

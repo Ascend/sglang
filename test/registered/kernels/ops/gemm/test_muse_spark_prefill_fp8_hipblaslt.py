@@ -55,7 +55,7 @@ class TestPrefillFp8Hipblaslt(CustomTestCase):
                     xq, xs = fg.quantize_rows_fp8(
                         torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
                     )
-                    out = fg.fp8_prefill_gemm(xq, xs, weight)
+                    out = fg.fp8_prefill_gemm(xq, xs, weight, hipblaslt=True)
                     ref = _ck(xq, xs, weight)
                     diff = (out.float() - ref.float()).abs()
                     self.assertTrue(bool((diff <= _bf16_ulp(ref)).all()))
@@ -75,10 +75,12 @@ class TestPrefillFp8Hipblaslt(CustomTestCase):
                 result = torch.full(
                     (m + 64, n), 3.0, device="cuda", dtype=torch.bfloat16
                 )
-                fg.fp8_prefill_gemm_into(result[32 : 32 + m], xq, xs, weight)
+                fg.fp8_prefill_gemm_into(
+                    result[32 : 32 + m], xq, xs, weight, hipblaslt=True
+                )
                 torch.testing.assert_close(
                     result[32 : 32 + m],
-                    fg.fp8_prefill_gemm(xq, xs, weight),
+                    fg.fp8_prefill_gemm(xq, xs, weight, hipblaslt=True),
                     rtol=0,
                     atol=0,
                 )

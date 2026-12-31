@@ -34,7 +34,8 @@ def _lfm3_overrides(server_args: Any, hf_config: Any) -> dict:
     if prefill_backend == "flashinfer":
         # FlashInfer's ragged planner ignores SWA within prefill chunks.
         # Use paged prefill until separate SWA/full ragged plans are supported.
-        if envs.SGLANG_FLASHINFER_USE_PAGED.set_if_unset(True):
+        if not envs.SGLANG_FLASHINFER_USE_PAGED.is_set():
+            envs.SGLANG_FLASHINFER_USE_PAGED.set(True)
             logger.info(
                 "Use FlashInfer paged prefill for LFM3 sliding-window attention"
             )

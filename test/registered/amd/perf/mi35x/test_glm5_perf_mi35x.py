@@ -70,6 +70,7 @@ class TestGLM5PerfMI35x(unittest.TestCase):
             },
         }
 
+        os.environ.setdefault("SGLANG_BENCH_TIMEOUT", "3600")
         setup_server_batch(cls, RESULT_DIR)
 
     def test_glm5_perf(self):

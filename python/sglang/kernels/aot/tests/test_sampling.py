@@ -4,9 +4,8 @@ import sys
 
 import flashinfer.sampling
 import pytest
+import sgl_kernel
 import torch
-
-from sglang.kernels.ops.sampling.renorm import top_k_renorm_prob, top_p_renorm_prob
 
 
 @pytest.mark.parametrize("batch_size", [1, 99, 989])
@@ -116,7 +115,7 @@ def test_top_p_renorm_probs(batch_size, vocab_size, p):
         dim=-1, keepdim=True
     )
 
-    renorm_prob = top_p_renorm_prob(normalized_prob, p)
+    renorm_prob = sgl_kernel.top_p_renorm_prob(normalized_prob, p)
     torch.testing.assert_close(
         renorm_prob_ground_truth,
         renorm_prob,
@@ -143,7 +142,7 @@ def test_top_k_renorm_probs(batch_size, vocab_size, k):
         dim=-1, keepdim=True
     )
 
-    renorm_prob = top_k_renorm_prob(normalized_prob, k)
+    renorm_prob = sgl_kernel.top_k_renorm_prob(normalized_prob, k)
     for i in range(batch_size):
         torch.testing.assert_close(
             renorm_prob_ground_truth[i],

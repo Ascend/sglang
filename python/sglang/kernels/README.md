@@ -157,7 +157,7 @@ code is split at the kernel/runtime boundary:
 
 | Hardware | Server flag | Library |
 | --- | --- | --- |
-| `nvidia/` | `--enable-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
+| `nvidia/` | `--enable-nvidia-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
 
 An operator exposed from here registers into its logical group with
@@ -220,7 +220,10 @@ alternatives can be inventoried and compared:
 - `get_kernel(op, backend)` resolves and caches the callable; the public
   wrappers use it, pinned to the backend whose signature they document.
 
-CUDA MoE block alignment uses the JIT implementation. To resolve it explicitly:
+The public wrappers currently default to the AOT `sgl_kernel` implementation
+(the stable wheel boundary, broadest shape support). The JIT CUDA backend is
+registered alongside for inventory; where its signature differs, select it
+explicitly, e.g.:
 
 ```python
 from sglang.kernels import select_kernel, KernelBackend

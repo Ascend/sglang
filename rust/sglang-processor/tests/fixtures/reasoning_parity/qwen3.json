@@ -19,8 +19,7 @@
     {"chunks": ["\n\n</think>\n\n", "Direct answer."]},
     {"chunks": ["No thinking at all."]},
     {"chunks": ["<think>\n\n</think>\n\n", "Thinking disabled."]},
-    {"chunks": ["a", "<", "/", "t", "h", "i", "n", "k", ">", "b"]},
-    {"chunks": ["reason\n<tool_", "call>call</think>"]}
+    {"chunks": ["a", "<", "/", "t", "h", "i", "n", "k", ">", "b"]}
   ],
   "cases": [
     {
@@ -207,14 +206,14 @@
       "force": true,
       "stream": true,
       "steps": [["mention ", "<tool_call> inline"], ["", "</think>"], ["", "ans"], ["", ""]],
-      "unary": ["mention ", "<tool_call> inline</think>ans"]
+      "unary": ["mention <tool_call> inline", "ans"]
     },
     {
       "input": 4,
       "force": true,
       "stream": false,
       "steps": [["mention ", "<tool_call> inline"], ["", "</think>"], ["", "ans"], ["", ""]],
-      "unary": ["mention ", "<tool_call> inline</think>ans"]
+      "unary": ["mention <tool_call> inline", "ans"]
     },
     {
       "input": 4,
@@ -509,34 +508,6 @@
         ["", ""]
       ],
       "unary": ["", "a</think>b"]
-    },
-    {
-      "input": 11,
-      "force": true,
-      "stream": true,
-      "steps": [["reason\n", ""], ["", "<tool_call>call</think>"], ["", ""]],
-      "unary": ["reason\n", "<tool_call>call</think>"]
-    },
-    {
-      "input": 11,
-      "force": true,
-      "stream": false,
-      "steps": [["", ""], ["reason\n", "<tool_call>call</think>"], ["", ""]],
-      "unary": ["reason\n", "<tool_call>call</think>"]
-    },
-    {
-      "input": 11,
-      "force": false,
-      "stream": true,
-      "steps": [["", "reason\n<tool_"], ["", "call>call</think>"], ["", ""]],
-      "unary": ["", "reason\n<tool_call>call</think>"]
-    },
-    {
-      "input": 11,
-      "force": false,
-      "stream": false,
-      "steps": [["", "reason\n<tool_"], ["", "call>call</think>"], ["", ""]],
-      "unary": ["", "reason\n<tool_call>call</think>"]
     }
   ]
 }

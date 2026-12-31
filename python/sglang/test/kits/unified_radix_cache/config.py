@@ -35,7 +35,6 @@ class CacheConfig:
     mamba_conv_kernel: int = 4
     enable_int8_mamba_checkpoint: bool = False
     hybrid_cache_checkpoints_level: int = 3
-    hybrid_cache_checkpoint_policy: str = "both"
 
     kv_size: int = 256
     max_num_reqs: int = 10

@@ -26,6 +26,27 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+RESPONSE_TEMPLATE = {
+    "start_anchor": "<assistant>",
+    "fields": {
+        "content": {"content": "text"},
+        "tool_calls": {
+            "open_pattern": r"<call:(?P<name>\w+)>",
+            "close": "</call>",
+            "content": "json",
+            "repeats": True,
+            "transform": {
+                "type": "function",
+                "function": {
+                    "name": "{name}",
+                    "arguments": "{content}",
+                },
+            },
+        },
+    },
+}
+
+
 class NonHarmonyStreamTestCase(CustomTestCase):
     def test_reasoning_content_part_lifecycle_matches_terminal_output(self):
         for finish_reason, status, suffix in (
@@ -212,6 +233,7 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                 (full_item,) = serving._make_response_output_items(
                     request,
                     raw,
+                    serving.tokenizer_manager.tokenizer,
                     require_reasoning=False,
                 )
                 events = StreamFixture(serving, request).run(
@@ -258,6 +280,7 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                 (full_item,) = serving._make_response_output_items(
                     request,
                     raw,
+                    serving.tokenizer_manager.tokenizer,
                     require_reasoning=False,
                 )
                 events = StreamFixture(serving, request).run(

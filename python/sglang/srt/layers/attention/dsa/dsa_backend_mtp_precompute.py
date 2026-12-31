@@ -76,6 +76,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
         forward_mode: ForwardMode,
     ) -> PrecomputedMetadata:
         """Precompute all shared metadata for multi-step backends.
@@ -88,6 +89,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
             bs: Batch size
             req_pool_indices: Request pool indices [bs]
             seq_lens: Sequence lengths [bs]
+            seq_lens_cpu: Sequence lengths on CPU [bs]
             forward_mode: Forward mode (decode/target_verify)
 
         Returns:
@@ -95,13 +97,19 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         """
         # Slice inputs to batch size
         seq_lens = seq_lens[:bs]
+        if seq_lens_cpu is not None:
+            seq_lens_cpu = seq_lens_cpu[:bs]
         req_pool_indices = req_pool_indices[:bs]
 
         # Dispatch to mode-specific precomputation
         if forward_mode.is_decode_or_idle():
-            return self._precompute_decode_mode(bs, req_pool_indices, seq_lens)
+            return self._precompute_decode_mode(
+                bs, req_pool_indices, seq_lens, seq_lens_cpu
+            )
         elif forward_mode.is_target_verify():
-            return self._precompute_target_verify_mode(bs, req_pool_indices, seq_lens)
+            return self._precompute_target_verify_mode(
+                bs, req_pool_indices, seq_lens, seq_lens_cpu
+            )
         else:
             raise ValueError(f"Unsupported forward mode: {forward_mode}")
 
@@ -110,6 +118,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for normal decode mode."""
         max_len = self._graph_page_table_width(self.decode_cuda_graph_metadata[bs])
@@ -222,6 +231,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for target verify mode."""
         max_seqlen_k = self._graph_page_table_width(self.decode_cuda_graph_metadata[bs])
@@ -279,7 +289,8 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
                 page_indices, repeats=self.speculative_num_draft_tokens, dim=0
             ).contiguous()
 
-            # Keep replay on device even when using the unfused fallback.
+            # Generate expanded seqlens on device. seq_lens_cpu is optional for DSA
+            # CUDA graph replay, so this fallback must not require a host mirror.
             extend_seq_lens = torch.full(
                 (bs,),
                 self.speculative_num_draft_tokens,

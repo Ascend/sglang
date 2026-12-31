@@ -55,6 +55,7 @@ from sglang.srt.models.inkling_common.kernels.comm import (
 from sglang.srt.models.inkling_common.util import (
     bf16_routed_uses_stock_fused_moe,
     lora_compatible_layout_enabled,
+    use_inkling_shared_fused_moe,
 )
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
@@ -405,6 +406,7 @@ class InklingGate(nn.Module):
         # bypass the fused shortcut whenever an experts capturer is active.
         if (
             get_global_experts_capturer() is None
+            and envs.SGLANG_OPT_USE_FUSED_GATE_TOPK.get()
             and self.n_total_experts == _INKLING_FUSED_GATE_OUT_FEATURES
             and self.gate_activation == "sigmoid"
             and self.norm_after_topk
@@ -722,7 +724,11 @@ def _build_inkling_shared_experts(
         shared_sink_serves_fp4 = InklingBatchDenseMLP._resolve_fp4_strategy(
             quant_config, shared_prefix
         ).serves_fp4
-        if not inference_moe_w13_interleaved or shared_sink_serves_fp4:
+        use_fused_shared = use_inkling_shared_fused_moe(
+            inference_moe_w13_interleaved=inference_moe_w13_interleaved,
+            shared_sink_serves_fp4=shared_sink_serves_fp4,
+        )
+        if use_fused_shared:
             return InklingSharedFusedMoE(
                 n_shared_experts=n_shared_experts,
                 hidden_size=hidden_size,
@@ -755,7 +761,13 @@ def _build_inkling_shared_experts(
                 if get_lora().lora_backend == "triton_v2"
                 else InklingBatchDenseMLPWithLoRA
             )
-        return sink_cls(**dense_kwargs, linearized_bf16=True)
+        return sink_cls(
+            **dense_kwargs,
+            linearized_bf16=(
+                lora_compatible_layout_enabled()
+                or envs.SGLANG_OPT_LINEARIZED_SHARED_SINK.get()
+            ),
+        )
     return InklingDenseMLP(
         hidden_size=hidden_size,
         intermediate_size=n_shared_experts * shared_experts_size * intermediate_size,
@@ -886,6 +898,9 @@ class InklingMoE(nn.Module):
         # reduce-scatter (the consumer mlp_sconv runs on the [T, H/P] shard).
 
         self.scattered_sconv = get_exec().comm.enable_scattered_sconv
+        # Fold the shared-expert partials into the custom AR kernels (or their
+        # stage-in copies) instead of a separate torch.add per MoE layer.
+        self._fused_ar_shared = envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SHARED.get()
         # The alt-stream fused sink races with the marlin routed GEMM on the shared
         # input under allocator churn (NaN in MTP draft extend); clone breaks the
         # shared storage. Scoped to the confirmed combo, others stay zero-copy.
@@ -1032,6 +1047,7 @@ class InklingMoE(nn.Module):
             self.alt_stream is not None
             and x.is_cuda
             and x.shape[0] > 0
+            and envs.SGLANG_OPT_USE_INKLING_MULTI_STREAM_OVERLAP.get()
             and get_is_capture_mode()
             and allow_lora_overlap
         )
@@ -1049,13 +1065,24 @@ class InklingMoE(nn.Module):
 
         if not reduce:
             if shared_out is not None:
-                # The consuming fused reduction takes the shared partials from the stash.
-                stash_ar_shared(shared_out)
+                if self._fused_ar_shared:
+                    # Hand the shared partials to the consuming fused-AR call
+                    # (register fold in the decode/verify kernels; pre-add in
+                    # the scattered/extend consumers) -- deletes the separate
+                    # {routed + shared} add on the fold paths.
+                    stash_ar_shared(shared_out)
+                    return out
+                tp = get_parallel().tp_group
+                buf = get_ar_buffer(tp, out.shape[0], out.shape[1], out.dtype)
+                if buf is not None:
+                    torch.add(out, shared_out, out=buf)
+                    return buf
+                return out + shared_out
             return out
 
         tp = get_parallel().tp_group
         if shared_out is not None:
-            if not self.scattered_sconv:
+            if self._fused_ar_shared and not self.scattered_sconv:
                 # The AR dispatch folds in-kernel on the fold paths and pre-adds
                 # during its stage-in otherwise -- never worse than the explicit
                 # add below.
@@ -1063,7 +1090,11 @@ class InklingMoE(nn.Module):
             buf = get_ar_buffer(tp, out.shape[0], out.shape[1], out.dtype)
             if buf is not None:
                 torch.add(out, shared_out, out=buf)
-                return reduce_scatter_hidden(buf, tp, input_is_ar_buffer=True)
+                if self.scattered_sconv:
+                    # Scattered sconv: reduce + scatter hidden -> the [T, H/P]
+                    # shard mlp_sconv consumes; all-gather happens after it.
+                    return reduce_scatter_hidden(buf, tp, input_is_ar_buffer=True)
+                return symm_mem_all_reduce(buf, tp, input_is_ar_buffer=True)
             out = out + shared_out
 
         if self.scattered_sconv:

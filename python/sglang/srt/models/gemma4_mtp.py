@@ -32,7 +32,6 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.gemma4_causal import Gemma4ForCausalLM, Gemma4TextModel
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.frozen_kv_mtp_info import FrozenKVMTPContext
 
@@ -210,7 +209,8 @@ class Gemma4AssistantForCausalLM(Gemma4ForCausalLM):
         """Rebind target embedding; ``head`` ignored (assistant keeps ``lm_head``)."""
         del head
         self.target_embed_weight = embed
-        current_platform.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     @staticmethod
     def sliding_layer_window_size(config) -> int:

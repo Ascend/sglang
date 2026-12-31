@@ -23,10 +23,7 @@ from sglang.srt.runtime_context import (
     get_context,
     install_model_execution_configs,
 )
-from sglang.srt.speculative import draft_worker_common
-from sglang.srt.speculative import eagle_worker_v2 as eagle
 from sglang.srt.speculative import multi_layer_eagle_worker_v2 as multi_layer
-from sglang.srt.speculative import spec_utils
 from sglang.srt.speculative import standalone_worker_v2 as standalone
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -82,29 +79,15 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
             raise _Built
 
         with (
-            mock.patch.object(
-                draft_worker_common,
-                "_build_draft_model_config",
-                return_value=SimpleNamespace(vocab_size=8),
-            ),
-            mock.patch.object(
-                draft_worker_common,
-                "_create_draft_model_runner",
-                side_effect=record_build,
-            ),
+            mock.patch.object(module, "TpModelWorker", side_effect=record_build),
             mock.patch.object(
                 module, "resolve_draft_parallel_layout", return_value=None
             ),
             mock.patch.object(
-                spec_utils, "draft_tp_context", lambda layout: contextlib.nullcontext()
+                module, "draft_tp_context", lambda layout: contextlib.nullcontext()
             ),
-            mock.patch.object(spec_utils, "draft_pp_context", contextlib.nullcontext),
-            mock.patch.object(
-                eagle, "build_topk1_chain_buffers", return_value=(None, None)
-            ),
-            mock.patch.object(
-                multi_layer, "build_topk1_chain_buffers", return_value=(None, None)
-            ),
+            mock.patch.object(module, "draft_pp_context", contextlib.nullcontext),
+            mock.patch.object(worker_cls, "_rebuild_topk1_chain_buffers"),
             self.assertRaises(_Built),
         ):
             worker_cls(
@@ -122,8 +105,8 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
 
     def test_standalone_draft_is_built_with_what_it_runs_with(self):
         self._seed("STANDALONE", False)
-        at_build = self._build(standalone, standalone.StandaloneWorkerV2)
-        # Its captures and forwards are EAGLEWorkerV2's, in the draft scope.
+        at_build = self._build(standalone, standalone.StandaloneDraftWorker)
+        # Its captures and forwards are EagleDraftWorker's, in the draft scope.
         with draft_model_scope():
             at_run = _choices()
         self.assertEqual(at_build, at_run)
@@ -131,7 +114,7 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
 
     def test_multi_layer_eagle_draft_is_built_with_what_it_runs_with(self):
         self._seed("EAGLE", True)
-        at_build = self._build(multi_layer, multi_layer.MultiLayerEagleWorkerV2)
+        at_build = self._build(multi_layer, multi_layer.MultiLayerEagleDraftWorker)
         seen = {}
 
         def record(name, result=None):
@@ -142,6 +125,13 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
             return call
 
         verify_input = SimpleNamespace(is_verify_input=lambda: True, iteration_ids=None)
+        draft_worker = SimpleNamespace(
+            last_draft_extend_staged=False,
+            _draft_extend_for_prefill=record("draft_extend_for_prefill"),
+            draft=record("draft", verify_input),
+            _draft_extend_plan_for_decode=record("draft_extend_plan"),
+            _draft_extend_for_decode=record("draft_extend_for_decode"),
+        )
         target_output = SimpleNamespace(
             iteration_ids=None,
             logits_output=SimpleNamespace(hidden_states=None, mm_input_embeds=None),
@@ -149,12 +139,7 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
             new_seq_lens=None,
         )
         worker = SimpleNamespace(
-            _wait_for_fused_hicache_load=lambda batch: None,
-            last_draft_extend_staged=False,
-            _draft_extend_for_prefill=record("draft_extend_for_prefill"),
-            draft=record("draft", verify_input),
-            _draft_extend_plan_for_decode=record("draft_extend_plan"),
-            _draft_extend_for_decode=record("draft_extend_for_decode"),
+            draft_worker=draft_worker,
             target_worker=SimpleNamespace(
                 forward_batch_generation=record("target", target_output)
             ),

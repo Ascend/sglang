@@ -426,7 +426,7 @@ class PerceptionEncoder(nn.Module):
         x = self.vit_downsampler2(x)
 
         B, C, T, T = x.shape
-        return x.view(B, -1, T * T).transpose(1, 2).contiguous()
+        return x.view(B, -1, T * T).transpose(1, 2)
 
 
 class StepVLForConditionalGeneration(nn.Module):

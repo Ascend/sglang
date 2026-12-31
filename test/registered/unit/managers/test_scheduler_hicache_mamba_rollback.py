@@ -117,6 +117,8 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 has_state_slots=False, pricing_match=nullcontext
             ),
             budget_state=lambda: AddReqResult.CONTINUE,
+            should_defer=Mock(return_value=(trigger == "should_defer")),
+            batch_is_full_after_no_token=Mock(return_value=True),
             add_one_req=Mock(
                 return_value=PrefillOutcome(
                     admitted=False, scan_verdict=AddReqResult.NO_TOKEN
@@ -172,6 +174,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched.dllm_config = None
         sched.lora_drainer = None
         sched.prefill_admission_no_token = False
+        sched.new_token_ratio_tracker = SimpleNamespace(current=0.7)
         sched.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
@@ -180,22 +183,12 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             poll_storage_prefetches=Mock(),
             bounded_lpm_active=False,
             mark_admission_skipped=Mock(),
-            needs_consensus_clock=False,
         )
         sched.req_to_token_pool = req_to_token_pool
         sched.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         sched.get_num_allocatable_reqs = lambda *a, **kw: 16
         self.adder = fake_adder
-        sched._create_prefill_adder = lambda **kw: fake_adder
-        sched.uocr_runtime = (
-            SimpleNamespace(
-                defer_new_document=Mock(return_value=True),
-                free_for_admission=Mock(return_value=False),
-                on_no_token=Mock(return_value=False),
-            )
-            if trigger == "defer_new_document"
-            else None
-        )
+        sched.get_prefill_adder_class = lambda: lambda *a, **kw: fake_adder
 
         buffer_pipeline = SimpleNamespace(
             prepare_staged_prefetch=Mock(
@@ -255,8 +248,8 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         self.assertIsNone(req.kv.mamba_cow_src_index)
         self.assertFalse(req.kv.mamba_needs_clear)
 
-    def test_rollback_on_defer_new_document_with_defer_cow_slot_false(self):
-        self._run_admission_defer_case("defer_new_document")
+    def test_rollback_on_should_defer_with_defer_cow_slot_false(self):
+        self._run_admission_defer_case("should_defer")
 
     def test_rollback_on_device_hit_loss_refetch(self):
         self._run_admission_defer_case("device_hit_loss")
@@ -341,10 +334,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.NO_TOKEN)
 
         self.adder.add_one_req.side_effect = admit_last
-        sched.uocr_runtime = SimpleNamespace(
-            defer_new_document=Mock(return_value=False),
-            on_no_token=Mock(return_value=True),
-        )
+        self.adder.batch_is_full_after_no_token.return_value = False
         with sched.tree_cache.prefill_scan(
             self.adder.memory_budget, num_candidates=1
         ) as scan:
@@ -474,7 +464,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         cache.lock = Mock()
         queue = SimpleNamespace(
             tree_cache=cache,
-            preallocator=Mock(prefix_limit=Mock(return_value=None)),
+            _uses_swa_tail_prealloc=lambda: False,
             _build_decode_prefix_match=Mock(),
         )
         DecodePreallocQueue._match_prefix_and_lock(queue, req)
@@ -614,7 +604,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
 
     def test_attention_only_skips_mamba_snapshot_and_rollback(self):
-        sched, req, _, _ = self._build_fixture(trigger="defer_new_document")
+        sched, req, _, _ = self._build_fixture(trigger="should_defer")
         sched.token_to_kv_pool_allocator.state_slots = None
 
         class _NoHoldsMambaRead:

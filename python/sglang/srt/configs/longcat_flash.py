@@ -1,7 +1,5 @@
 from transformers.configuration_utils import PretrainedConfig
 
-from sglang.srt.configs.draft_model_config import register_draft_model_config
-
 
 class LongcatFlashConfig(PretrainedConfig):
     model_type = "longcat_flash"
@@ -119,13 +117,3 @@ class LongcatFlashConfig(PretrainedConfig):
             self.ngram_embedding_m = int(ngram_vocab_size_ratio * vocab_size)
             self.ngram_embedding_n = emb_neighbor_num
             self.ngram_embedding_k = emb_split_num
-
-
-def _configure_longcat_flash_draft(model_config) -> None:
-    model_config.hf_config.architectures[0] = "LongcatFlashForCausalLMNextN"
-    model_config.hf_config.num_hidden_layers = (
-        model_config.hf_config.num_nextn_predict_layers
-    )
-
-
-register_draft_model_config("LongcatFlashForCausalLM", _configure_longcat_flash_draft)

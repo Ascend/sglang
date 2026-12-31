@@ -10,10 +10,11 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.srt.eplb import expert_location_updater
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, fork_ranks
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=75, suite="base-a-test-cpu")
 
@@ -40,7 +41,7 @@ _UNSUPPORTED_NCCL_DTYPES = (torch.float8_e8m0fnu, torch.int16, torch.uint16)
 
 def _expert_weights(mapping, rank, device, layout):
     local_ids = torch.tensor(mapping[rank * 4 : (rank + 1) * 4], device=device)
-    width = 5 if layout == "strided_byte" else 16
+    width = 5 if layout == "strided_byte" else 128
     weights = [local_ids.clone()]
     for dtype in _WEIGHT_DTYPES:
         # Include arbitrary encodings (including NaNs), so numeric conversions
@@ -184,10 +185,11 @@ class TestExpertLocationUpdater(CustomTestCase):
         with tempfile.TemporaryDirectory() as directory:
             init_method = Path(directory, "rendezvous").as_uri()
             with patch.dict(os.environ, {"GLOO_SOCKET_IFNAME": "lo"}):
-                fork_ranks(
+                mp.spawn(
                     _run_rebalance_regression,
                     args=(2, init_method),
                     nprocs=2,
+                    join=True,
                 )
 
 

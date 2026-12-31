@@ -1907,7 +1907,8 @@ class TestCosmosDreamsEncodedDecode(CustomTestCase):
                 return_value="/tmp/bimanual.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.video.nvenc.supports_nvenc",
+                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "supports_nvenc",
                 return_value=True,
             ),
         ):
@@ -1922,7 +1923,8 @@ class TestCosmosDreamsEncodedDecode(CustomTestCase):
                 return_value="/tmp/bimanual.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.video.nvenc.supports_nvenc",
+                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "supports_nvenc",
                 return_value=False,
             ),
         ):

@@ -45,10 +45,6 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.vision import (
-    VISION_ATTN_QKV_MAPPER,
-    resolve_vision_quant_config,
-)
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
@@ -63,7 +59,6 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4 import Glm4Model
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_mm,
     get_parallel,
@@ -616,15 +611,9 @@ class Glm4vForConditionalGeneration(nn.Module):
         if should_skip_vision_tower(config):
             self.visual = None
         else:
-            vision_quant_config = resolve_vision_quant_config(
-                quant_config,
-                allow_serialized_fp8=True,
-                pass_through_other=True,
-                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
-            )
             self.visual = Glm4vVisionModel(
                 config.vision_config,
-                quant_config=vision_quant_config,
+                quant_config=quant_config,
                 prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
@@ -879,8 +868,8 @@ class Glm4vForConditionalGeneration(nn.Module):
         else:
             del self.lm_head.weight
             self.lm_head.weight = head
-        current_platform.empty_cache()
-        current_platform.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
 
 
 EntryClass = [Glm4vForConditionalGeneration]

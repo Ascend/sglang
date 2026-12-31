@@ -1,10 +1,7 @@
 import pytest
-import sgl_kernel
 import torch
+from sgl_kernel import fused_qk_norm_rope as sgl_fused_qk_norm_rope
 
-from sglang.kernels.ops.attention.fused_qknorm_rope import (
-    fused_qk_norm_rope as jit_fused_qk_norm_rope,
-)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.server_args import (
@@ -126,7 +123,7 @@ dtypes = [torch.bfloat16]
 partial_rotary_factor_list = [1.0, 0.5]
 
 
-@pytest.mark.skipif(not _is_cuda, reason="requires CUDA or SAIL")
+@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
 @pytest.mark.parametrize("head_dim", head_dims)
 @pytest.mark.parametrize("num_heads_group", num_heads_groups)
 @pytest.mark.parametrize("num_tokens", num_tokens_list)
@@ -178,10 +175,7 @@ def test_fused_qk_norm_rope(
 
     factor, low, high, attention_factor = 1.0, 0, 0, 1.0
     # Run the custom fusedQKNormRope operation
-    fused_qk_norm_rope = getattr(
-        sgl_kernel, "fused_qk_norm_rope", jit_fused_qk_norm_rope
-    )
-    fused_qk_norm_rope(
+    sgl_fused_qk_norm_rope(
         qkv,
         num_heads_q,
         num_heads_k,

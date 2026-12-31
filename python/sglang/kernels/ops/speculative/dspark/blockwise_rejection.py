@@ -10,9 +10,6 @@ single-CTA ``speculative_sampling_classic_kernel``:
 3. a block-parallel Gumbel-max resample of the rejected row's residual
    ``max(p - q, 0)`` (or of ``p`` at the bonus row), reduced by a one-program insert.
 
-``forced_len`` (SGLANG_SIMULATE_ACC_LEN) skips the accept: the stop row after c forced
-drafts draws from ``max(p - c/(c+1) q, 0)``, so the c + 1 committed tokens average p.
-
 The draws are counter-based: a request row's accept coins and its resample noise are
 functions of (server key, a device step counter, row, token). Every TP rank holds the
 same key, counter and logits, so ranks agree without a broadcast, and a CUDA graph
@@ -135,7 +132,6 @@ def _global_lse(
 
 @triton.jit
 def _stats_kernel(
-    forced_len_ptr,
     t_max_ptr,
     t_sumexp_ptr,
     d_max_ptr,
@@ -153,7 +149,6 @@ def _stats_kernel(
     NUM_BLOCKS: tl.constexpr,
     BLOCK: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
-    HAS_FORCED_LEN: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     req = row // STRIDE
@@ -161,10 +156,6 @@ def _stats_kernel(
     if step == STRIDE - 1:
         # Bonus row: its resample reads raw logits, no stats.
         return
-    if HAS_FORCED_LEN:
-        # Only the stop row's stats are read.
-        if step != tl.load(forced_len_ptr + req):
-            return
     block_idx = tl.program_id(1)
     offs = block_idx * BLOCK + tl.arange(0, BLOCK)
     t_temp = tl.load(target_temp_ptr + req).to(tl.float32)
@@ -202,7 +193,6 @@ def _stats_kernel(
 
 @triton.jit
 def _rejection_kernel(
-    forced_len_ptr,
     correct_len_ptr,
     raw_len_ptr,
     trim_ptr,
@@ -231,7 +221,6 @@ def _rejection_kernel(
     PADDED_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     HAS_CUTOFF: tl.constexpr,
-    HAS_FORCED_LEN: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     seed = _step_seed(key, counter_ptr)
@@ -241,9 +230,6 @@ def _rejection_kernel(
         d_temp = tl.load(draft_temp_ptr + req).to(tl.float32)
     accepted = tl.zeros((), tl.int32)
     verifying = True
-    if HAS_FORCED_LEN:
-        accepted = tl.load(forced_len_ptr + req).to(tl.int32)
-        verifying = False
     for i in range(STRIDE - 1):
         if verifying:
             row = req * STRIDE + i
@@ -326,7 +312,6 @@ def _resample_kernel(
     NUM_BLOCKS: tl.constexpr,
     BLOCK: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
-    HAS_FORCED_LEN: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -357,9 +342,6 @@ def _resample_kernel(
                 mask=offs < draft_vocab,
                 other=float("-inf"),
             ).to(tl.float32) / d_temp - tl.load(rej_lse_ptr + bs + req)
-            if HAS_FORCED_LEN:
-                # q scaled by r / (r + 1); log 0 = -inf leaves p at r = 0.
-                log_q += tl.log(r.to(tl.float32) / (r + 1).to(tl.float32))
             # log max(p - q, 0) = log p + log1p(-q / p), -inf where q >= p.
             ratio = tl.exp(log_q - log_p)
             residual = tl.where(
@@ -432,11 +414,9 @@ def blockwise_rejection_triton(
     draft_temperatures: torch.Tensor,
     noise: RejectionNoise,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
-    forced_len: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``draft_logits`` is pre-temperature, or None for a one-hot draft. Returns
-    (correct_len int32, bonus int64, cap_trim_lens int32), each [bs]. ``forced_len``
-    ([bs], needs ``draft_logits``) replaces the accept; see the module docstring."""
+    (correct_len int32, bonus int64, cap_trim_lens int32), each [bs]."""
     bs, stride = candidates.shape
     target_vocab = target_logits.shape[-1]
     assert target_logits.stride(-1) == 1 and target_logits.shape[0] == bs * stride
@@ -444,8 +424,6 @@ def blockwise_rejection_triton(
     draft_vocab = draft_logits.shape[-1] if has_draft else target_vocab
     if has_draft:
         assert draft_logits.stride(-1) == 1 and draft_logits.shape[1] >= stride - 1
-    has_forced = forced_len is not None
-    assert has_draft or not has_forced
     device = candidates.device
     target_temperatures = target_temperatures.reshape(-1).contiguous()
     draft_temperatures = draft_temperatures.reshape(-1).contiguous()
@@ -465,22 +443,21 @@ def blockwise_rejection_triton(
     d_ptr = draft_logits if has_draft else target_logits
     d_s0 = draft_logits.stride(0) if has_draft else 0
     d_s1 = draft_logits.stride(1) if has_draft else 0
-    forced = forced_len.contiguous() if has_forced else correct_len
     _stats_kernel[(bs * stride, num_blocks)](
-        forced, t_max, t_sumexp, d_max, d_sumexp,
+        t_max, t_sumexp, d_max, d_sumexp,
         target_logits, target_logits.stride(0),
         d_ptr, d_s0, d_s1,
         target_temperatures, draft_temperatures,
         target_vocab, draft_vocab,
         STRIDE=stride, NUM_BLOCKS=num_blocks, BLOCK=_STATS_BLOCK,
-        HAS_DRAFT_LOGITS=has_draft, HAS_FORCED_LEN=has_forced,
+        HAS_DRAFT_LOGITS=has_draft,
     )  # fmt: skip
     has_cutoff = cutoff_verify_lens is not None
     verify_lens = (
         cutoff_verify_lens.to(device=device).contiguous() if has_cutoff else correct_len
     )
     _rejection_kernel[(bs,)](
-        forced, correct_len, raw_len, trim, rej_lse,
+        correct_len, raw_len, trim, rej_lse,
         candidates, candidates.stride(0), verify_lens,
         t_max, t_sumexp, d_max, d_sumexp,
         target_logits, target_logits.stride(0),
@@ -490,7 +467,7 @@ def blockwise_rejection_triton(
         noise.key, noise.counter,
         STRIDE=stride, NUM_BLOCKS=num_blocks, PADDED_BLOCKS=padded_blocks,
         HAS_DRAFT_LOGITS=has_draft, HAS_CUTOFF=has_cutoff,
-        HAS_FORCED_LEN=has_forced, num_warps=1,
+        num_warps=1,
     )  # fmt: skip
     _resample_kernel[(bs, res_blocks)](
         res_max, res_arg, raw_len, rej_lse,
@@ -501,7 +478,7 @@ def blockwise_rejection_triton(
         target_vocab, draft_vocab, bs,
         noise.key, noise.counter,
         STRIDE=stride, NUM_BLOCKS=res_blocks, BLOCK=_RESAMPLE_BLOCK,
-        HAS_DRAFT_LOGITS=has_draft, HAS_FORCED_LEN=has_forced,
+        HAS_DRAFT_LOGITS=has_draft,
     )  # fmt: skip
     _insert_kernel[(bs,)](
         bonus, correct_len, raw_len, res_max, res_arg,
@@ -521,7 +498,6 @@ def blockwise_rejection_torch(
     draft_temperatures: torch.Tensor,
     noise: RejectionNoise,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
-    forced_len: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reference with the same math; draws from a generator seeded by (key, counter)."""
     bs, stride = candidates.shape
@@ -551,9 +527,6 @@ def blockwise_rejection_torch(
     ok = (lq > float("-inf")) & (lp > torch.log(coins.clamp_min(4.6566127342e-10)) + lq)
     raw = torch.cumprod(ok.int(), dim=-1).sum(-1).int()
     rows = torch.arange(bs, device=candidates.device)
-    if forced_len is not None:
-        raw = forced_len.to(raw.device).int()
-        log_q = log_q + torch.log(raw / (raw + 1)).view(bs, 1, 1)
     lp_rej = log_p[rows, raw.long()]
     lq_rej = torch.cat([log_q, log_q[:, :1]], 1)[rows, raw.long()]
     residual = torch.where(

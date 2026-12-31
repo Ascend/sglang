@@ -59,7 +59,6 @@ def _envelope(
 )
 class TestQwen38MoeSoftmaxTopKGating(CustomTestCase):
     def test_topk_gating_matches_legacy_launcher(self):
-        from aiter import topk_gating
         from aiter.fused_moe import fused_topk as aiter_fused_topk
 
         # aiter switches from the E=512 prefill kernel to its shared-memory
@@ -91,7 +90,7 @@ class TestQwen38MoeSoftmaxTopKGating(CustomTestCase):
 
                 with (
                     patch.object(topk_module, "_use_aiter", True),
-                    patch.object(topk_module, "_aiter_topk_gating", topk_gating),
+                    patch.object(topk_module, "_use_aiter_topk_gating", True),
                     patch.object(topk_module, "_is_gfx95", _IS_GFX95),
                     patch.object(topk_module, "_is_gfx942", not _IS_GFX95),
                     patch.object(
@@ -131,13 +130,11 @@ class TestQwen38MoeSoftmaxTopKGating(CustomTestCase):
                 )
 
     def test_dispatch_envelope_is_narrow(self):
-        from aiter import topk_gating
-
         logits = torch.empty(4, NUM_EXPERTS, device="cuda", dtype=torch.bfloat16)
         packed = torch.empty(1, device="cuda")
         with (
             patch.object(topk_module, "_use_aiter", True),
-            patch.object(topk_module, "_aiter_topk_gating", topk_gating),
+            patch.object(topk_module, "_use_aiter_topk_gating", True),
             patch.object(topk_module, "_is_gfx95", _IS_GFX95),
             patch.object(topk_module, "_is_gfx942", not _IS_GFX95),
         ):
@@ -193,11 +190,7 @@ class TestQwen38MoeSoftmaxTopKGating(CustomTestCase):
         ):
             for hidden_size in HIDDEN_SIZES:
                 self.assertFalse(_envelope(logits, hidden_size))
-        with (
-            patch.object(topk_module, "_use_aiter", True),
-            patch.object(topk_module, "_is_gfx95", True),
-            patch.object(topk_module, "_aiter_topk_gating", None),
-        ):
+        with patch.object(topk_module, "_use_aiter_topk_gating", False):
             for hidden_size in HIDDEN_SIZES:
                 self.assertFalse(_envelope(logits, hidden_size))
 

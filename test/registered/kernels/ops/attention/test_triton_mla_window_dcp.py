@@ -65,7 +65,6 @@ def _layer():
 
 def _backend(rank, req_to_token, kv_shard, ring):
     backend = TritonAttnBackend.__new__(TritonAttnBackend)
-    backend.use_mla = True
     backend.forward_metadata = SimpleNamespace(custom_mask=None)
     backend.mla_dcp_window_verify = MlaDcpWindowVerify(
         SimpleNamespace(

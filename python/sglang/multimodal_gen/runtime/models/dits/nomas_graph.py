@@ -9,9 +9,7 @@ from torch import nn
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     BaseBreakableCudaGraphRunner,
 )
-from sglang.multimodal_gen.runtime.layers.kvcache.nomas_segment_cache import (
-    NomasSegmentContext,
-)
+from sglang.multimodal_gen.runtime.models.dits.nomas import NomasSegmentContext
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
@@ -85,7 +83,12 @@ class NomasGraphRunner(BaseBreakableCudaGraphRunner):
         )
         if cache is None:
             cache = self.transformer.empty_cache
-        context.validate(tuple(hidden_states.shape[2:]), cache)
+        if (
+            context.shape != tuple(hidden_states.shape[2:])
+            or context.history_length != cache.valid_length
+            or context.frame_offset != cache.frame_offset
+        ):
+            raise ValueError("stale Nomas segment context; rebuild after cache changes")
         token = self.transformer.attention.set((context.attention, cache))
         try:
             if warmup:

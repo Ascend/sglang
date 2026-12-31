@@ -5,29 +5,30 @@ import json
 from dataclasses import dataclass
 from typing import Any, Tuple, Union
 
-import msgspec
 
-
-class RunScript(msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=True):
+@dataclass(frozen=True, slots=True)
+class RunScript:
     fn_path: str
     args: Tuple[Any, ...] = ()
 
 
-class Shutdown(msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=True):
+@dataclass(frozen=True, slots=True)
+class Shutdown:
     pass
 
 
-class HookReady(msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=True):
+@dataclass(frozen=True, slots=True)
+class HookReady:
     pass
 
 
-class ScriptSucceeded(
-    msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=True
-):
+@dataclass(frozen=True, slots=True)
+class ScriptSucceeded:
     pass
 
 
-class ScriptFailed(msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=True):
+@dataclass(frozen=True, slots=True)
+class ScriptFailed:
     traceback: str
 
 

@@ -32,7 +32,6 @@ from sglang.srt.layers.attention.vision import (
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.vision import resolve_vision_quant_config
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
@@ -475,11 +474,11 @@ class HYV4VLForConditionalGeneration(HYV4VisionMixin, nn.Module):
         if should_skip_vision_tower(config) or not self.pp_group.is_first_rank:
             self.visual = None
         else:
-            # serialized FP8/MXFP8 checkpoints keep the vision tower unquantized;
-            # online --quantization fp8 quantizes aligned vision linears
+            # The vision tower stays unquantized, including under FP8/MXFP8
+            # checkpoints (same split as the reference implementation).
             self.visual = HYV4VisionTransformer(
                 config.vision_config,
-                quant_config=resolve_vision_quant_config(quant_config),
+                quant_config=None,
                 prefix=add_prefix("visual", prefix),
             )
         self.is_mrope_enabled = (

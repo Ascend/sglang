@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.multimodal_gen.configs.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.configs.models.dits.kandinsky6 import (
     Kandinsky6VideoAudioConfig,
 )
@@ -22,6 +21,7 @@ from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     enable_cache_on_transformer,
     refresh_context_on_transformer,
 )
+from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     global_force_attn_backend_context_manager,
 )

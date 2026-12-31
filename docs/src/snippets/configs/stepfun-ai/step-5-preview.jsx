@@ -8,6 +8,7 @@ export const config = {
     { id: "h200", label: "Hopper", vendor: "hopper" },
   ],
 
+  groupHardware: false,
 
   matchDims: [
     {

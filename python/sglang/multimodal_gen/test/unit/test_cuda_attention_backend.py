@@ -218,9 +218,7 @@ class TestCudaAttentionBackendSelection(unittest.TestCase):
         fa_module = "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn"
         fake_flash_attn = ModuleType(fa_module)
         fake_flash_attn.set_fa_ver = Mock()
-        hybrid_module = (
-            "sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window"
-        )
+        hybrid_module = "sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3"
         fake_hybrid = ModuleType(hybrid_module)
         fake_hybrid.HybridWindowAttentionH3Backend = object
 
@@ -239,9 +237,7 @@ class TestCudaAttentionBackendSelection(unittest.TestCase):
         fa_module = "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn"
         fake_flash_attn = ModuleType(fa_module)
         fake_flash_attn.set_fa_ver = Mock()
-        hybrid_module = (
-            "sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window"
-        )
+        hybrid_module = "sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3"
         fake_hybrid = ModuleType(hybrid_module)
         fake_hybrid.HybridWindowAttentionH3Backend = object
 

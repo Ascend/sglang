@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from flashinfer import top_k as _flashinfer_top_k
 
 from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
@@ -16,10 +17,6 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
 )
 from sglang.srt.speculative.spec_utils import fast_sample
-from sglang.srt.utils import is_cuda
-
-if is_cuda():
-    from flashinfer import top_k as _flashinfer_top_k
 
 _SPARSE_TOP_K_LIMIT = 128
 _FUSED_TOP_P_MASS = envs.SGLANG_OPT_SPEC_FUSED_TOP_P_MASS.get()

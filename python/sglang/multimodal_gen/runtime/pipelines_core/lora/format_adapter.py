@@ -379,6 +379,7 @@ def detect_lora_format_from_state_dict(
 
 def _convert_qwen_image_standard(
     state_dict: Mapping[str, torch.Tensor],
+    log: logging.Logger,
 ) -> Dict[str, torch.Tensor]:
     """Qwen-Image: transformer.*.lora.down/up -> transformer_blocks.*.lora_A/B."""
     out: Dict[str, torch.Tensor] = {}
@@ -1007,7 +1008,7 @@ def convert_lora_state_dict_by_format(
 ) -> Dict[str, torch.Tensor]:
     """Normalize a raw LoRA state_dict into A/B + .weight naming."""
     if fmt == LoRAFormat.QWEN_IMAGE_STANDARD:
-        return _convert_qwen_image_standard(state_dict)
+        return _convert_qwen_image_standard(state_dict, log)
 
     if fmt == LoRAFormat.AI_TOOLKIT_FLUX:
         return _convert_ai_toolkit_flux_lora(state_dict, log)
@@ -1060,7 +1061,7 @@ def convert_lora_state_dict_by_format(
             maybe = dict(state_dict)
 
         if _looks_like_qwen_image(maybe):
-            return _convert_qwen_image_standard(maybe)
+            return _convert_qwen_image_standard(maybe, log)
 
         return maybe
 

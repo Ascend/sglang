@@ -119,11 +119,7 @@ class TestDualStreamOutputs(CustomTestCase):
         with (
             get_context().override_server_args(moe_a2a_backend="none"),
             get_parallel().override(
-                tp_size=2,
-                attn_dp_size=2,
-                attn_tp_size=1,
-                moe_ep_size=2,
-                dp_lane_group=None,
+                tp_size=2, attn_dp_size=2, attn_tp_size=1, moe_ep_size=2
             ),
             patch.multiple(
                 moe_transport,

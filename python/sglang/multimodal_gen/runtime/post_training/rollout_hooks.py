@@ -11,13 +11,14 @@ serving requests.
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.post_training.flow_rollout_controller import (
     FlowRolloutController,
 )
@@ -26,9 +27,9 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDitTrajectory,
     RolloutTrajectoryData,
 )
-
-if TYPE_CHECKING:
-    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.post_training.sp_utils import (
+    gather_stacked_latents_for_sp,
+)
 
 # Key of the image/video latent stream in ``Req.rollout_controllers``.
 VISUAL_STREAM = "visual"
@@ -68,15 +69,7 @@ def _build_scheduler_rollout_controller(
     if not isinstance(scheduler, FlowMatchEulerDiscreteScheduler):
         raise ValueError(f"Scheduler {type(scheduler)} does not support rollout")
 
-    def gather_for_sp(batch: Req, stacked_latents: torch.Tensor) -> torch.Tensor:
-        if not batch.did_sp_shard_latents or stacked_latents.ndim < 2:
-            return stacked_latents
-        # Reuse the pipeline's layout for each step of the [B, T, ...] trajectory.
-        rows = stacked_latents.flatten(0, 1).contiguous()
-        gathered = pipeline_config.gather_latents_for_sp(rows, batch=batch)
-        return gathered.unflatten(0, stacked_latents.shape[:2])
-
-    return FlowRolloutController(
+    current_rollout_controller = FlowRolloutController(
         sde_type=batch.rollout_sde_type,
         noise_level=float(batch.rollout_noise_level),
         log_prob_no_const=batch.rollout_log_prob_no_const,
@@ -88,10 +81,15 @@ def _build_scheduler_rollout_controller(
         shard_for_sp=lambda batch, latents: pipeline_config.shard_latents_for_sp(
             batch=batch, latents=latents
         )[0],
-        gather_for_sp=gather_for_sp,
+        gather_for_sp=lambda batch, stacked_latents: gather_stacked_latents_for_sp(
+            pipeline_config=pipeline_config,
+            batch=batch,
+            stacked_latents=stacked_latents,
+        ),
         sigmas=scheduler.sigmas,
         latents_shape=tuple(batch.latents.shape),
     )
+    return current_rollout_controller
 
 
 def prepare_rollout_if_enabled(*, batch: Req, pipeline_config: Any) -> None:
@@ -101,11 +99,10 @@ def prepare_rollout_if_enabled(*, batch: Req, pipeline_config: Any) -> None:
     """
     if not batch.rollout:
         return
-    batch.rollout_controllers = {
-        VISUAL_STREAM: _build_scheduler_rollout_controller(
-            batch=batch, pipeline_config=pipeline_config
-        )
-    }
+    current_rollout_controller = _build_scheduler_rollout_controller(
+        batch=batch, pipeline_config=pipeline_config
+    )
+    batch.rollout_controllers = {VISUAL_STREAM: current_rollout_controller}
 
 
 def init_rollout_env_if_enabled(
@@ -115,16 +112,38 @@ def init_rollout_env_if_enabled(
     pos_cond_kwargs: dict[str, Any],
     neg_cond_kwargs: dict[str, Any],
     guidance: torch.Tensor | None,
-) -> RolloutDenoisingEnv | None:
-    """Snapshot conditioning; defer the CPU copy of prompt kwargs until finalize."""
-    if not batch.rollout or not batch.rollout_return_denoising_env:
-        return None
-    return RolloutDenoisingEnv(
-        image_kwargs=_kwargs_to_cpu(image_kwargs),
-        pos_cond_kwargs=pos_cond_kwargs,
-        neg_cond_kwargs=neg_cond_kwargs or None,
-        guidance=_kwargs_to_cpu(guidance),
-    )
+) -> None:
+    """Snapshot the DiT conditioning that the trainer replays."""
+    if not batch.rollout:
+        return
+    collect_env = batch.rollout_return_denoising_env
+    collect_traj = batch.rollout_return_dit_trajectory
+    if not (collect_env or collect_traj):
+        batch._rollout_denoising_env_state = None
+        return
+
+    if collect_env:
+        # pos/neg_cond_kwargs are placeholders: finalize_rollout_if_enabled
+        # unconditionally overwrites them with the SP-gathered CPU copy, so
+        # copying them to CPU here would just be a wasted host sync.
+        env = RolloutDenoisingEnv(
+            image_kwargs=_kwargs_to_cpu(image_kwargs),
+            pos_cond_kwargs=pos_cond_kwargs,
+            neg_cond_kwargs=neg_cond_kwargs if neg_cond_kwargs else None,
+            guidance=guidance.detach().cpu() if guidance is not None else None,
+        )
+        pos_src = pos_cond_kwargs
+        neg_src = neg_cond_kwargs
+    else:
+        env = None
+        pos_src = None
+        neg_src = None
+
+    batch._rollout_denoising_env_state = {
+        "env": env,
+        "pos_cond_kwargs_src": pos_src,
+        "neg_cond_kwargs_src": neg_src,
+    }
 
 
 def finalize_rollout_if_enabled(
@@ -134,8 +153,6 @@ def finalize_rollout_if_enabled(
     num_inference_steps: int,
     final_timestep: torch.Tensor,
     pipeline_config: Any,
-    env: RolloutDenoisingEnv | None,
-    rotary_emb=None,
 ) -> None:
     """Finalize rollout-only outputs.
 
@@ -176,17 +193,21 @@ def finalize_rollout_if_enabled(
             sigmas=current_rollout_controller.sigmas.detach().cpu().clone(),
         )
 
-    if env is not None:
-
-        def replay_kwargs(kwargs):
-            if kwargs is not None:
-                kwargs = pipeline_config.prepare_rollout_cond_kwargs(
-                    batch, kwargs, rotary_emb
+    state = batch._rollout_denoising_env_state
+    if state is not None and state["env"] is not None:
+        env: RolloutDenoisingEnv = state["env"]
+        env.pos_cond_kwargs = _kwargs_to_cpu(
+            pipeline_config.gather_denoising_env_static_for_sp(
+                batch, state["pos_cond_kwargs_src"]
+            )
+        )
+        if env.neg_cond_kwargs is not None:
+            env.neg_cond_kwargs = _kwargs_to_cpu(
+                pipeline_config.gather_denoising_env_static_for_sp(
+                    batch, state["neg_cond_kwargs_src"]
                 )
-            return _kwargs_to_cpu(kwargs)
-
-        env.pos_cond_kwargs = replay_kwargs(env.pos_cond_kwargs)
-        env.neg_cond_kwargs = replay_kwargs(env.neg_cond_kwargs)
+            )
         batch.rollout_trajectory_data.denoising_env = env
 
+    batch._rollout_denoising_env_state = None
     batch.rollout_controllers = {}

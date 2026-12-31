@@ -500,11 +500,7 @@ ldconfig() { return 1; }
 apt-get() { echo FORBIDDEN_APT; return 98; }
 """
         result = self.shell(
-            self.function("query_nvidia_smi")
-            + "\n"
-            + self.function("install_gdrcopy")
-            + mocks
-            + "install_gdrcopy\n"
+            self.function("install_gdrcopy") + mocks + "install_gdrcopy\n"
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must provide libgdrapi", result.stdout)

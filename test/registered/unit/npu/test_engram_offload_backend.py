@@ -14,9 +14,9 @@ import numpy as np
 import torch
 from torch import nn
 
-from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 
-register_npu_ci(est_time=15, suite="extra-a-test-npu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.arg_groups.engram_config import (

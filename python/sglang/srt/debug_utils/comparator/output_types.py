@@ -12,6 +12,7 @@ from sglang.srt.debug_utils.comparator.output_formatter import (
     _format_config_rich_body,
     _format_error_body,
     _format_error_rich_body,
+    _format_log_body,
     _format_non_tensor_body,
     _format_non_tensor_rich_body,
     _format_skip_body,
@@ -146,7 +147,7 @@ class ConfigRecord(_OutputRecord):
         return _format_config_body(self)
 
     def _format_rich_body(self, verbosity: Verbosity = "normal") -> RenderableType:
-        return _format_config_rich_body(self)
+        return _format_config_rich_body(self, verbosity=verbosity)
 
 
 class ComparisonSkipRecord(_BaseComparisonRecord):
@@ -199,7 +200,7 @@ class _TableRecord(_OutputRecord):
         return _format_table_body(self)
 
     def _format_rich_body(self, verbosity: Verbosity = "normal") -> RenderableType:
-        return _format_table_rich_body(self)
+        return _format_table_rich_body(self, verbosity=verbosity)
 
 
 class RankInfoRecord(_TableRecord):
@@ -258,7 +259,7 @@ class ComparisonNonTensorRecord(_BaseComparisonRecord):
         return _format_non_tensor_body(self)
 
     def _format_rich_body(self, verbosity: Verbosity = "normal") -> RenderableType:
-        return _format_non_tensor_rich_body(self)
+        return _format_non_tensor_rich_body(self, verbosity=verbosity)
 
 
 class SummaryRecord(_OutputRecord):
@@ -283,14 +284,14 @@ class SummaryRecord(_OutputRecord):
         return _format_summary_body(self)
 
     def _format_rich_body(self, verbosity: Verbosity = "normal") -> RenderableType:
-        return _format_summary_rich_body(self)
+        return _format_summary_rich_body(self, verbosity=verbosity)
 
 
 class LogRecord(_OutputRecord):
     type: Literal["log"] = "log"
 
     def _format_body(self) -> str:
-        return ""
+        return _format_log_body(self)
 
 
 AnyRecord = Annotated[

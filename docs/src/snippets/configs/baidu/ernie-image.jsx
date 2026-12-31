@@ -34,6 +34,7 @@ export const config = (() => {
       { id: "rocm", label: "AMD ROCm", vram: "", vendor: "amd" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
+    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

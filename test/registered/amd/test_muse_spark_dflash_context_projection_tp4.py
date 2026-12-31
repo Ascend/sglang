@@ -93,13 +93,10 @@ def _decoder():
             lambda config, layer_idx, *args: _Layer(layer_idx),
         ),
         mock.patch.object(muse_model, "_install_pre_attn_norm", lambda *args: None),
-        mock.patch.object(
-            muse_model.MuseSpark1xModel,
-            "_build_ffn_boundaries",
-            return_value=[None] * _LAYERS,
-        ),
+        mock.patch.dict(os.environ, {"MUSE_FUSE_FFN_BOUNDARY": "0"}),
     ):
         model = muse_model.MuseSpark1xModel(config, None, "")
+    model._ffn_boundaries = [None] * _LAYERS
     model.layers_to_capture = list(_CAPTURE)
     return model
 

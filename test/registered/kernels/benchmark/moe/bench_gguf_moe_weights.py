@@ -23,25 +23,18 @@ def torch_weight(outputs, weights, ids):
 @marker.parametrize(
     "dtype", [torch.float16, torch.bfloat16, torch.float32], [torch.float16]
 )
-@marker.benchmark("provider", ["aot" if is_musa() else "triton", "torch"], gate=[])
+@marker.benchmark("provider", ["aot", "torch"], gate=[])
 def benchmark(tokens, hidden, dtype, provider):
     device = "musa" if is_musa() else "cuda"
-    if provider == "aot":
-        weight = resolve_gguf_moe_weights(device)
-        if weight is None:
-            marker.skip("Native GGUF weighting requires a rebuilt MUSA provider")
-    elif provider == "triton":
-        from sglang.kernels.ops.moe.gguf_moe_weights import (
-            apply_gguf_moe_weights as weight,
-        )
-    else:
-        weight = torch_weight
+    native = resolve_gguf_moe_weights(device)
+    if provider == "aot" and native is None:
+        marker.skip("Native GGUF weighting requires a rebuilt kernel provider")
     outputs = torch.ones(tokens * 8, hidden, device=device, dtype=dtype)
     # Unit weights keep repeated in-place calls numerically stable.
     weights = torch.ones(tokens, 8, device=device)
     ids = torch.zeros(tokens, 8, dtype=torch.int32, device=device)
     return marker.do_bench(
-        weight,
+        native if provider == "aot" else torch_weight,
         input_args=(outputs, weights, ids),
         memory_output=(outputs,),
     )

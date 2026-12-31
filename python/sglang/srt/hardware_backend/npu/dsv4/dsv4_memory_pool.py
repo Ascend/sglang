@@ -33,7 +33,6 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
     pa_nd_num_pages,
-    uses_full_bf16,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
@@ -47,7 +46,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
 )
-from sglang.srt.runtime_context import get_schedule, process_model_config
+from sglang.srt.runtime_context import get_schedule
 
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
@@ -435,21 +434,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     chain, which the community base leaves as ``NotImplementedError``.
     """
 
-    def __new__(cls, *args, npu_window_generation=None, **kwargs):
-        # The target owns the process model config. Draft pools pin their
-        # generation explicitly and must never inherit the target's layout.
-        if (
-            cls is DSV4NPUTokenToKVPool
-            and (args or kwargs)
-            and npu_window_generation is None
-            and is_npu_arch35()
-            and uses_full_bf16(process_model_config().hf_config)
-        ):
-            from sglang.srt.hardware_backend.npu.dsv4.bf16_pool import BF16TokenToKVPool
-
-            return super().__new__(BF16TokenToKVPool)
-        return super().__new__(cls)
-
     def __init__(
         self,
         *args,
@@ -591,8 +575,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             kernel_page_size = self.c128_page_size
         else:
             kernel_page_size = global_page_size
-        pool_cls = getattr(type(self), "_v4_kv_pool_cls", NPUDeepSeekV4SingleKVPool)
-        return pool_cls(
+        return NPUDeepSeekV4SingleKVPool(
             *pool_args,
             layout=kv_layout,
             kernel_page_size=kernel_page_size,
@@ -705,8 +688,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             pool.index_k_rne = pool.use_fp4_indexer
             return pool
         # Indexer shares C4 addresses and therefore uses the same native page.
-        pool_cls = getattr(type(self), "_v4_indexer_pool_cls", NPUDeepSeekV4IndexerPool)
-        return pool_cls(
+        return NPUDeepSeekV4IndexerPool(
             size,
             page_size,
             dtype,

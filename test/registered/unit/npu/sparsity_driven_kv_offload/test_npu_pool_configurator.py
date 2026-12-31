@@ -12,9 +12,6 @@ from sglang.test.pool_configurator_fixtures import (
     configure_dsa_model as _configure_dsa_model,
 )
 from sglang.test.pool_configurator_fixtures import (
-    make_draft_runner as _make_draft_runner,
-)
-from sglang.test.pool_configurator_fixtures import (
     make_model_runner as _make_model_runner,
 )
 from sglang.test.pool_configurator_fixtures import (
@@ -28,12 +25,7 @@ register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 class TestNPUSparseKVPoolConfigurator(CustomTestCase):
     def test_npu_bf16_dsa_indexer_sizes_match_target_owners_and_draft_layers(self):
-        from sglang.srt.mem_cache.kv_cache_configurator import (
-            pool_sizing as pool_configurator,
-        )
-        from sglang.srt.mem_cache.kv_cache_configurator import (
-            sizing_helpers,
-        )
+        from sglang.srt.model_executor import pool_configurator
 
         _publish_config(
             self,
@@ -74,9 +66,9 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         # Its existing all-layers policy remains independent of target sharing.
         with (
             mock_cpu_env(kv_size=2),
-            patch.object(sizing_helpers, "_is_npu", True),
+            patch.object(pool_configurator, "_is_npu", True),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
                 return_value=True,
             ),
             patch(
@@ -100,7 +92,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
             get_sparse_kv_budget,
         )
-        from sglang.srt.mem_cache.kv_cache_configurator import DefaultPoolConfigurator
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
 
         mr = _make_model_runner(
             self,
@@ -123,7 +115,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_standalone.return_value = False
         mr.spec_algorithm.is_none.return_value = False
-        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
+        mr.spec_aux_config.eagle_draft_num_layers = 1
 
         with (
             get_context().override_server_args(
@@ -143,10 +135,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
                 return_value=True,
             ),
-            patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",
-                True,
-            ),
+            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
             patch(
                 "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_fused_sparse_kv_offload_enabled",
                 return_value=True,
@@ -160,7 +149,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 wraps=get_sparse_kv_budget,
             ) as mock_sparse_budget,
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
                 return_value=True,
             ),
             patch(
@@ -198,7 +187,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
 
     def test_legacy_offload_does_not_reserve_fused_buffers(self):
         from sglang.srt.environ import envs
-        from sglang.srt.mem_cache.kv_cache_configurator import DefaultPoolConfigurator
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
 
         mr = _make_model_runner(self, num_layers=2, use_mla_backend=True)
         _configure_dsa_model(mr)
@@ -236,7 +225,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         from sglang.srt.mem_cache.allocation_sizing import (
             get_req_to_token_row_width,
         )
-        from sglang.srt.mem_cache.kv_cache_configurator import DefaultPoolConfigurator
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
 
         mr = _make_model_runner(
             self,
@@ -253,7 +242,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.kv_cache_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
+        mr.spec_aux_config.eagle_draft_num_layers = 1
         with (
             get_context().override_server_args(
                 attention_backend="ascend",
@@ -272,10 +261,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
                 return_value=True,
             ),
-            patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",
-                True,
-            ),
+            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                 return_value=False,
@@ -340,7 +326,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
             get_sparse_kv_budget,
         )
-        from sglang.srt.mem_cache.kv_cache_configurator import DefaultPoolConfigurator
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
 
         mr = _make_model_runner(
             self,
@@ -356,7 +342,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.kv_cache_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
+        mr.spec_aux_config.eagle_draft_num_layers = 1
 
         cases = (
             # requested, attention-DP, outer DP, PD extras, expected rows
@@ -375,12 +361,9 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
                 return_value=True,
             ),
+            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",
-                True,
-            ),
-            patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
                 return_value=True,
             ),
             patch(
@@ -483,7 +466,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.kv_cache_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
+        mr.spec_aux_config.eagle_draft_num_layers = 1
         mr.config_from_budget.side_effect = lambda budget: (
             KVCacheConfigurator.config_from_budget(mr, budget)
         )
@@ -520,10 +503,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
                 return_value=True,
             ),
-            patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",
-                True,
-            ),
+            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                 return_value=False,

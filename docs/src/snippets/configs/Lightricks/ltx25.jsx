@@ -61,6 +61,7 @@ export const config = (() => {
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
+    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

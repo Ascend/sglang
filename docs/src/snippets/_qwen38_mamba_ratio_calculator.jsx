@@ -197,9 +197,7 @@ export const Qwen38MambaRatioCalculator = () => {
   // the speculative verify buffer separately from D, so the pin is C x S,
   // not C x (S + D).
   const pin = Math.ceil(C * slots);
-  const concurrencyEntered = String(targetConcurrency ?? "").trim().length > 0;
-  const concurrencyValid = Number.isSafeInteger(C) && C > 0 && Number.isSafeInteger(pin) && pin > 0;
-  const pinValid = valid && concurrencyValid;
+  const pinValid = valid && Number.isFinite(pin) && pin > 0 && C > 0;
 
   const formatRatio = (value) => {
     if (value < 1) return Number(value.toPrecision(2)).toString();
@@ -225,7 +223,7 @@ export const Qwen38MambaRatioCalculator = () => {
         },
       })
     );
-  }, [ratioStr, valid, baseRatioStr, baseValid, cfg]);
+  }, [ratioStr, valid, baseRatioStr, baseValid]);
 
   const writeClipboard = async (text) => {
     if (!text) return false;
@@ -326,7 +324,7 @@ export const Qwen38MambaRatioCalculator = () => {
     border: 0,
     background: "transparent",
     color: colors.text,
-    fontFamily: "var(--sg-mono)",
+    fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     fontSize: "12px",
     fontWeight: 400,
     lineHeight: 1.35,
@@ -392,7 +390,6 @@ export const Qwen38MambaRatioCalculator = () => {
             type="number"
             min="1"
             step="1"
-            aria-invalid={L > 0 ? undefined : "true"}
             value={requestLength}
             onChange={(event) => setRequestLength(event.target.value)}
             style={inputStyle}
@@ -409,20 +406,13 @@ export const Qwen38MambaRatioCalculator = () => {
             type="number"
             min="1"
             step="1"
-            aria-invalid={concurrencyEntered && !concurrencyValid ? "true" : undefined}
             value={targetConcurrency}
             onChange={(event) => setTargetConcurrency(event.target.value)}
             style={inputStyle}
           />
-          {concurrencyEntered && !concurrencyValid ? (
-            <span role="alert" style={{ color: colors.error, fontSize: "11px", fontWeight: 400 }}>
-              Enter a positive whole number.
-            </span>
-          ) : (
-            <span style={{ color: colors.muted, fontSize: "11px", fontWeight: 400 }}>
-              Requests in flight (sizes the explicit pin)
-            </span>
-          )}
+          <span style={{ color: colors.muted, fontSize: "11px", fontWeight: 400 }}>
+            Requests in flight (sizes the explicit pin)
+          </span>
         </label>
       </div>
 
@@ -458,7 +448,7 @@ export const Qwen38MambaRatioCalculator = () => {
             <div style={{ color: colors.muted, fontSize: "11px" }}>
               Balanced ratio (pinned into the commands above)
             </div>
-            <div style={{ fontSize: "26px", fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>{ratioStr}</div>
+            <div style={{ fontSize: "26px", fontWeight: 700, fontVariantNumeric: "tabular-nums", lineHeight: 1.15, marginTop: "2px" }}>{ratioStr}</div>
             {baseValid && baseRatioStr !== ratioStr ? (
               <div style={{ color: colors.muted, fontSize: "11px", fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>
                 Deploy command (without Playground overrides): {baseRatioStr}

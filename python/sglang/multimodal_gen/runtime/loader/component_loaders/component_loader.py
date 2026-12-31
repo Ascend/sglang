@@ -154,9 +154,6 @@ class ComponentLoader(ABC):
     # diffusers or transformers (a tuple lists several accepted spellings)
     expected_library: str | tuple[str, ...] = ""
 
-    allow_global_backend_fallback = True
-    cpu_first_for_mps_layerwise_offload = False
-
     _loaders_registered = False
 
     def __init_subclass__(cls, **kwargs):
@@ -192,19 +189,8 @@ class ComponentLoader(ABC):
         return get_local_torch_device()
 
     def customized_load_kwargs_for_component(
-        self, server_args: ServerArgs, component_name: str
+        self, _server_args: ServerArgs, _component_name: str
     ) -> dict[str, Any]:
-        if (
-            self.cpu_first_for_mps_layerwise_offload
-            and current_platform.is_mps()
-            and server_args.should_configure_layerwise_offload_for_lazy_component(
-                component_name
-            )
-        ):
-            logger.info(
-                "Loading %s on CPU first for MPS layerwise offload", component_name
-            )
-            return {"cpu_offload_flag": True}
         return {}
 
     def component_load_precision(
@@ -268,7 +254,7 @@ class ComponentLoader(ABC):
             attn_backend,
             component_name=component_attn_name,
             backend_by_role=backend_by_role,
-            allow_global_backend_fallback=self.allow_global_backend_fallback,
+            allow_global_backend_fallback=True,
             require_backend_selection=require_backend_selection,
         )
 
@@ -295,6 +281,54 @@ class ComponentLoader(ABC):
     ) -> None:
         """Validate that fallback preserves the exact component's runtime contract."""
         pass
+
+    def _load_customized_with_context(
+        self,
+        component_model_path: str,
+        server_args: ServerArgs,
+        component_name: str,
+        attn_backend: Any,
+        component_attn_name: str | None,
+        require_backend_selection: bool,
+        backend_by_role: dict[AttentionRole, AttentionBackendEnum] | None = None,
+    ) -> AutoModel:
+        with self.component_attention_backend_context(
+            attn_backend,
+            component_attn_name,
+            require_backend_selection,
+            backend_by_role,
+        ):
+            load_kwargs = self.customized_load_kwargs_for_component(
+                server_args, component_name
+            )
+            return self.load_customized(
+                component_model_path, server_args, component_name, **load_kwargs
+            )
+
+    def _load_native_with_context(
+        self,
+        component_model_path: str,
+        server_args: ServerArgs,
+        component_name: str,
+        transformers_or_diffusers: str,
+        attn_backend: Any,
+        component_attn_name: str | None,
+        require_backend_selection: bool,
+        backend_by_role: dict[AttentionRole, AttentionBackendEnum] | None = None,
+    ) -> AutoModel:
+        with self.component_attention_backend_context(
+            attn_backend,
+            component_attn_name,
+            require_backend_selection,
+            backend_by_role,
+        ):
+            component = self.load_native(
+                component_model_path,
+                server_args,
+                transformers_or_diffusers,
+                component_name,
+            )
+        return component
 
     def load(
         self,
@@ -376,21 +410,16 @@ class ComponentLoader(ABC):
                 f"Component attention backend for {component_attn_name!r} no longer "
                 f"matches the explicit request {requested_backend!r}"
             )
-        # Give each attempt a fresh context so failed selections cannot leak into fallback.
-        context_args = (
-            component_attn_backend,
-            component_attn_name,
-            require_backend_selection,
-            component_backend_by_role,
-        )
         try:
-            with self.component_attention_backend_context(*context_args):
-                load_kwargs = self.customized_load_kwargs_for_component(
-                    server_args, component_name
-                )
-                component = self.load_customized(
-                    component_model_path, server_args, component_name, **load_kwargs
-                )
+            component = self._load_customized_with_context(
+                component_model_path,
+                server_args,
+                component_name,
+                component_attn_backend,
+                component_attn_name,
+                require_backend_selection,
+                component_backend_by_role,
+            )
             source = "sgl-diffusion"
         except (
             ComponentAttentionBackendNotAppliedError,
@@ -445,13 +474,17 @@ class ComponentLoader(ABC):
                 logger.error(
                     f"Error while loading customized {component_name}, falling back to native version"
                 )
-            with self.component_attention_backend_context(*context_args):
-                component = self.load_native(
-                    component_model_path,
-                    server_args,
-                    transformers_or_diffusers,
-                    component_name,
-                )
+            # fallback to native version
+            component = self._load_native_with_context(
+                component_model_path,
+                server_args,
+                component_name,
+                transformers_or_diffusers,
+                component_attn_backend,
+                component_attn_name,
+                require_backend_selection,
+                component_backend_by_role,
+            )
             source = "native"
             logger.warning(
                 "Native component %s: %s is loaded, performance may be sub-optimal",
@@ -984,14 +1017,28 @@ class TokenizerLoader(ComponentLoader):
 class GenericComponentLoader(ComponentLoader):
     """Generic loader for components that don't have a specific loader."""
 
-    # An unknown out-of-tree component may itself be the primary transformer.
-    allow_global_backend_fallback = False
-
     def __init__(
         self, library="transformers", component_architecture: str | None = None
     ) -> None:
         super().__init__()
         self.component_architecture = component_architecture
+
+    def component_attention_backend_context(
+        self,
+        attn_backend: Any,
+        component_attn_name: str | None,
+        require_backend_selection: bool,
+        backend_by_role: dict[AttentionRole, AttentionBackendEnum] | None = None,
+    ):
+        # An unknown out-of-tree component may itself be the primary transformer.
+        # Require it to opt into fallback through a registered component loader.
+        return component_attn_backend_context_manager(
+            attn_backend,
+            component_name=component_attn_name,
+            backend_by_role=backend_by_role,
+            allow_global_backend_fallback=False,
+            require_backend_selection=require_backend_selection,
+        )
 
 
 class PipelineComponentLoader:

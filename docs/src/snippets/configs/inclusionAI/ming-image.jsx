@@ -4,6 +4,7 @@ export const config = {
   hardware: [
     { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
+  groupHardware: false,
   matchDims: [],
   overlayDims: [
     {
@@ -85,7 +86,6 @@ export const config = {
       title: "Layers",
       scope: "request",
       kind: "number",
-      unit: "layers",
       min: 1,
       max: 8,
       default: 4,

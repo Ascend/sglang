@@ -7,6 +7,7 @@ SGLANG_GEN_GT=1 like the other server cases.
 """
 
 import tempfile
+import urllib.request
 
 import pytest
 import torch
@@ -15,7 +16,6 @@ from sglang.multimodal_gen.test.server.test_server_common import (  # noqa: F401
     DiffusionServerBase,
     diffusion_server,
 )
-from sglang.multimodal_gen.test.server.test_server_utils import _urlopen_with_retry
 from sglang.multimodal_gen.test.server.testcase_configs import (
     DiffusionSamplingParams,
     DiffusionServerArgs,
@@ -50,7 +50,7 @@ def media(tmp_path_factory):
         "editing_example_background.png",
         "editing_example_prompt.txt",
     ):
-        (out / name).write_bytes(_urlopen_with_retry(f"{ASSETS}/{name}", timeout=60))
+        urllib.request.urlretrieve(f"{ASSETS}/{name}", out / name)
     return out
 
 

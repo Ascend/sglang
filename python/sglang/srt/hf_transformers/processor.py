@@ -26,7 +26,6 @@ from transformers import (
 from transformers.utils import cached_file
 
 from sglang.srt.configs.jina_ocr import JinaOCRConfig, is_jina_ocr_config
-from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_MODEL_TYPE
 from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
 from sglang.srt.utils import logger
 
@@ -263,7 +262,7 @@ def _is_phi4mm_audio_processor_type_error(error: TypeError) -> bool:
     )
 
 
-def _get_minimax_m31_processor(model_path, revision):
+def _get_minimax_m31_processor(model_path, config, revision):
     from transformers import MiniMaxM3VLProcessor
 
     from sglang.srt.multimodal.processors.minimax_m31_media import (
@@ -459,7 +458,7 @@ def _get_processor(
 
     try:
         if config.model_type == "minimax_m3_vl":
-            processor = _get_minimax_m31_processor(tokenizer_name, revision)
+            processor = _get_minimax_m31_processor(tokenizer_name, config, revision)
         elif "InternVL3_5" in tokenizer_name:
             processor = AutoTokenizer.from_pretrained(
                 tokenizer_name,
@@ -553,9 +552,9 @@ def _get_processor(
         image_processor_backend,
         kwargs,
     )
-    if isinstance(processor, PreTrainedTokenizerBase) and config.model_type in (
-        "pixtral",
-        MISTRAL_LARGE_5_MODEL_TYPE,
+    if (
+        isinstance(processor, PreTrainedTokenizerBase)
+        and getattr(config, "model_type", None) == "pixtral"
     ):
         processor = wrap_as_pixtral(processor, config)
 

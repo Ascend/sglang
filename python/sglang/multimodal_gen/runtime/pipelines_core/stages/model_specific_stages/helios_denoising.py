@@ -287,6 +287,7 @@ class HeliosChunkedDenoisingStage(PipelineStage):
         use_zero_init=True,
         zero_steps=1,
         batch=None,
+        server_args=None,
         global_step_offset=0,
         scheduler=None,
     ):
@@ -700,6 +701,7 @@ class HeliosChunkedDenoisingStage(PipelineStage):
                     use_zero_init=True,
                     zero_steps=zero_steps,
                     batch=batch,
+                    server_args=server_args,
                     global_step_offset=global_step_offset,
                     scheduler=scheduler,
                 )

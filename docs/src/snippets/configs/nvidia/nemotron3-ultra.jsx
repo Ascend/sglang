@@ -238,7 +238,7 @@ export const config = (() => {
 
     const modelPath = MODEL_PATHS[model] || MODEL_PATHS['bf16'];
 
-    let cmd = `sglang serve \\\n`;
+    let cmd = `python3 -m sglang.launch_server \\\n`;
     cmd += `  --model-path ${modelPath} \\\n`;
     cmd += `  --trust-remote-code \\\n`;
     cmd += `  --tp ${tp} \\\n`;

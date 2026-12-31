@@ -28,12 +28,12 @@ Simply provide an object storage URI as the model path:
 
 ```bash
 # S3
-sglang serve \
+python -m sglang.launch_server \
   --model-path s3://my-bucket/models/llama-3-8b/ \
   --load-format runai_streamer
 
 # Google Cloud Storage
-sglang serve \
+python -m sglang.launch_server \
   --model-path gs://my-bucket/models/llama-3-8b/ \
   --load-format runai_streamer
 ```
@@ -41,14 +41,14 @@ sglang serve \
 **Note**: The `--load-format runai_streamer` is automatically detected when using object storage URIs, so you can omit it:
 
 ```bash
-sglang serve \
+python -m sglang.launch_server \
   --model-path s3://my-bucket/models/llama-3-8b/
 ```
 
 ### With Tensor Parallelism
 
 ```bash
-sglang serve \
+python -m sglang.launch_server \
   --model-path gs://my-bucket/models/llama-70b/ \
   --tp 4 \
   --model-loader-extra-config '{"distributed": true}'
@@ -61,7 +61,7 @@ sglang serve \
 The `runai_streamer` load format is designed for object storage, SSDs, and shared filesystems.
 
 ```bash
-sglang serve \
+python -m sglang.launch_server \
   --model-path s3://bucket/model/ \
   --load-format runai_streamer
 ```
@@ -71,7 +71,7 @@ sglang serve \
 Use `--model-loader-extra-config` to pass additional configuration as a JSON string:
 
 ```bash
-sglang serve \
+python -m sglang.launch_server \
   --model-path s3://bucket/model/ \
   --model-loader-extra-config '{
     "distributed": true,
@@ -126,7 +126,7 @@ sglang serve \
 For multi-GPU setups, enable distributed streaming to parallelize weight loading across processes:
 
 ```bash
-sglang serve \
+python -m sglang.launch_server \
   --model-path s3://bucket/model/ \
   --tp 8 \
   --model-loader-extra-config '{"distributed": true}'

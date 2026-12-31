@@ -39,10 +39,6 @@ class GPTQLinearScheme(GPTQLinearSchemeBase):
             "quantization='gptq_marlin' (or a Marlin-compatible checkpoint) instead."
         )
 
-    def _is_output_aligned(self, output_partition_sizes: list[int]) -> bool:
-        pack_factor = self.quant_config.pack_factor.numerator
-        return sum(output_partition_sizes) % pack_factor == 0
-
     def _scale_and_zero_layout(
         self, input_size: int, input_size_per_partition: int
     ) -> tuple[int, int | None]:
@@ -82,7 +78,7 @@ class GPTQLinearScheme(GPTQLinearSchemeBase):
                 "tensor parallel size."
             )
         output_size_per_partition = sum(output_partition_sizes)
-        if not self._is_output_aligned(output_partition_sizes):
+        if output_size_per_partition % self.quant_config.pack_factor.numerator != 0:
             raise ValueError(
                 "The output size is not aligned with the quantized "
                 "weight shape. This can be caused by too large "

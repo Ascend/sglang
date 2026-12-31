@@ -94,7 +94,9 @@ def test_shared_step_metadata_is_built_and_filled_once(monkeypatch):
     monkeypatch.setattr(
         forward_batch_info, "build_inner_fb_view", lambda fb, **kwargs: fb
     )
-    batch = SimpleNamespace(batch_size=2, req_pool_indices=None, seq_lens=None)
+    batch = SimpleNamespace(
+        batch_size=2, req_pool_indices=None, seq_lens=None, seq_lens_cpu=None
+    )
     backend.init_forward_metadata_out_graph(batch, in_capture=True)
     steps = backend.attn_backends
     built = steps[0].decode_cuda_graph_metadata[2]

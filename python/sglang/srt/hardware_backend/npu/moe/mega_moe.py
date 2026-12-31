@@ -14,12 +14,7 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
 )
-from sglang.srt.runtime_context import (
-    get_buffer,
-    get_forward,
-    get_parallel,
-    get_resources,
-)
+from sglang.srt.runtime_context import get_buffer, get_parallel, get_resources
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
@@ -262,13 +257,6 @@ def prepare_mega_moe_arch22_weights(
     else:
         for dest, source in zip(previous, experts, strict=True):
             dest.copy_(source)
-    # Derived caches cannot survive in-place online updates; make the
-    # weight updater reject them.
-    layer._derived_weight_cache_error = (
-        "Online weight updates are not supported while MegaMoE fused_op is "
-        "active: the per-expert NZ weights are derived caches that in-place "
-        "loader writes do not refresh; restart to change the weights."
-    )
     return True
 
 
@@ -290,7 +278,6 @@ def _arch22_expert_args(layer, prefix, int4, quantized):
     bias = getattr(layer, f"{prefix}_scale_bias", None)
     if bias is None:
         bias = getattr(layer, f"{prefix}_weight_bias", None)
-
     scales = None
     if quantized:
         if scale is None:
@@ -608,8 +595,6 @@ def run_mega_moe(
             f"on {'arch35' if is_arch35 else 'arch22'}"
         )
 
-    shared_args = get_forward().npu_mega_moe_shared_args if is_arch35 else None
-
     # Skip resolving the count when the fast-prep contract already fails.
     num_token_non_padded = (
         _resolve_num_token_non_padded()
@@ -664,6 +649,5 @@ def run_mega_moe(
         x_active_mask=mask,
         **_activation_args(config),
         **weight_types,
-        **(shared_args or {}),
     )
     return output[:rows]

@@ -34,6 +34,7 @@ class TestPositionsReadWithoutInputIds(CustomTestCase):
         processor = SimpleNamespace(
             _get_logits=lambda states, lm_head, metadata, **kwargs: states,
             input_logprob_processor=SimpleNamespace(
+                enable_logprobs_chunk=True,
                 logprobs_chunk_size=32,
                 enable_fast_input_logprobs=False,
             ),
@@ -80,6 +81,7 @@ class TestPositionsReadWithoutInputIds(CustomTestCase):
                 processor = SimpleNamespace(
                     _get_logits=get_logits,
                     input_logprob_processor=SimpleNamespace(
+                        enable_logprobs_chunk=True,
                         logprobs_chunk_size=3,
                         enable_fast_input_logprobs=fast,
                     ),
@@ -160,7 +162,8 @@ class TestPositionsReadWithoutInputIds(CustomTestCase):
                 processor = SimpleNamespace(
                     _get_logits=get_logits,
                     input_logprob_processor=SimpleNamespace(
-                        logprobs_chunk_size=chunk_size if enabled else 0,
+                        enable_logprobs_chunk=enabled,
+                        logprobs_chunk_size=chunk_size,
                         enable_fast_input_logprobs=False,
                     ),
                 )

@@ -20,14 +20,7 @@ per_token_group_quant_module = importlib.import_module(
 
 
 class TestMxfp4FlashinferSituGuard(CustomTestCase):
-    def _builds_runner(
-        self,
-        fi_kernel,
-        activation="silu",
-        *,
-        backend=MoeRunnerBackend.FLASHINFER_MXFP4,
-        no_combine=False,
-    ):
+    def _builds_runner(self, fi_kernel, activation):
         runner = object()
         method = Mxfp4MoEMethod.__new__(Mxfp4MoEMethod)
         method._fi_kernel = fi_kernel
@@ -35,17 +28,14 @@ class TestMxfp4FlashinferSituGuard(CustomTestCase):
         with (
             patch(
                 "sglang.srt.layers.quantization.mxfp4.get_moe_runner_backend",
-                return_value=backend,
+                return_value=MoeRunnerBackend.FLASHINFER_MXFP4,
             ),
             patch(
                 "sglang.srt.layers.quantization.mxfp4.MoeRunner",
                 return_value=runner,
             ),
         ):
-            method.create_moe_runner(
-                object(),
-                MoeRunnerConfig(activation=activation, no_combine=no_combine),
-            )
+            method.create_moe_runner(object(), MoeRunnerConfig(activation=activation))
         return method.runner is runner
 
     def test_cutlass_runners_reject_situ(self):
@@ -63,15 +53,6 @@ class TestMxfp4FlashinferSituGuard(CustomTestCase):
         ):
             with self.subTest(fi_kernel=fi_kernel, activation=activation):
                 self.assertTrue(self._builds_runner(fi_kernel, activation))
-
-    def test_cutedsl_runner_rejects_no_combine(self):
-        """Uncombined per-expert routes (no_combine=True) must not enter CuTe-DSL."""
-        with self.assertRaisesRegex(NotImplementedError, "no_combine"):
-            self._builds_runner(
-                None,
-                backend=MoeRunnerBackend.FLASHINFER_CUTEDSL,
-                no_combine=True,
-            )
 
 
 if __name__ == "__main__":

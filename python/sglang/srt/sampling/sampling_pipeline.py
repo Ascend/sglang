@@ -83,11 +83,14 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         forward_batch: ForwardBatch,
         *,
         observer: Optional[SamplingObserver],
+        graph_token_ids: Optional[torch.Tensor],
         uncommitted_output_ids: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         """Sample the step's next tokens and commit them; logprobs and the
         observer's output land in `logits_output`.
 
+        `graph_token_ids`: tokens a CUDA graph already sampled from these
+        logits; they replace the stages after the watermark.
         `uncommitted_output_ids`: per row, the output ids the queued results have yet to
         append, read by the custom logit processors.
         """
@@ -120,6 +123,9 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                 sampler_info = _without_request_filters(
                     sampling_info, watermark.request_filtered_rows
                 )
+        if next_token_ids is None:
+            next_token_ids = graph_token_ids
+
         if next_token_ids is None:
             _adjust_after_watermark(
                 logits_output.next_token_logits,

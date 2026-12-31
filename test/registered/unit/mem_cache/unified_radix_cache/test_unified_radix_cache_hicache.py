@@ -314,12 +314,7 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
         for pipeline, write_back in cases:
             with self.subTest(pipeline=pipeline is not None, write_back=write_back):
                 cache = mock.MagicMock(
-                    linker=None,
-                    buffer_pipeline=pipeline,
-                    is_write_back=write_back,
-                    _defer_backups=False,
-                    _l1_only_end=None,
-                    _keep_window_end=None,
+                    linker=None, buffer_pipeline=pipeline, is_write_back=write_back
                 )
                 UnifiedRadixCache._apply_cache_action(cache, action)
                 queue = pipeline is None and not write_back
@@ -908,11 +903,9 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         """Cap 1: the state a longer insert supersedes loses its device value and
         its write-through host copy, and its host slot returns to the Mamba host
         pool."""
-        cfg = replace(
-            self.cfg,
-            hybrid_cache_checkpoints_level=2,
-            hybrid_cache_checkpoint_policy="decode",
-        )
+        # Cap 1 at construction (level 2), which both tree cores read; HiCache init
+        # then turns host counting on.
+        cfg = replace(self.cfg, hybrid_cache_checkpoints_level=2)
         cache, allocator, req_to_token_pool = build_fixture(cfg)
         self._init_hicache(cache, write_policy="write_through")
         cache.write_through_threshold = 1

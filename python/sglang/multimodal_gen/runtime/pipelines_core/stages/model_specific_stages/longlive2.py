@@ -220,6 +220,8 @@ class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
     def _prepare_causal_dmd_neg_cond_kwargs(
         self,
         batch: Req,
+        server_args: ServerArgs,
+        target_dtype: torch.dtype,
     ) -> dict[str, Any]:
         return self.prepare_extra_func_kwargs(
             self.transformer.forward,
@@ -267,7 +269,9 @@ class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
         negative_prompt_embeds = None
         neg_cond_kwargs = None
         if use_cfg:
-            neg_cond_kwargs = self._prepare_causal_dmd_neg_cond_kwargs(batch)
+            neg_cond_kwargs = self._prepare_causal_dmd_neg_cond_kwargs(
+                batch, server_args, target_dtype
+            )
             negative_prompt_embeds = self._get_negative_prompt_embeds(batch)
 
         independent_first_frame = self.transformer.independent_first_frame

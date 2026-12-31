@@ -197,18 +197,15 @@ class NomasLatentSession:
                         "initial latents shape, dtype and device must match model"
                     )
                 latent = initial_latents.clone()
-            context_kwargs = dict(
+            kwargs = dict(
+                encoder_hidden_states=condition.text_states,
                 text_mask=condition.text_mask,
                 cache=self.cache,
+                camera_embedding=condition.camera_embedding,
+                camera_has_mask=condition.camera_has_mask,
                 text_offsets=condition.text_offsets,
                 video_windows=condition.video_windows,
                 hide_cached_action_tails=True,
-            )
-            kwargs = dict(
-                encoder_hidden_states=condition.text_states,
-                camera_embedding=condition.camera_embedding,
-                camera_has_mask=condition.camera_has_mask,
-                **context_kwargs,
             )
             sigmas = self.sigmas
             if sigmas is None:
@@ -221,7 +218,14 @@ class NomasLatentSession:
                 dtype=p.dtype,
                 enabled=p.dtype in (torch.bfloat16, torch.float16),
             ):
-                context = self.model.prepare_segment_context(latent, **context_kwargs)
+                context = self.model.prepare_segment_context(
+                    latent,
+                    condition.text_mask,
+                    self.cache,
+                    text_offsets=condition.text_offsets,
+                    video_windows=condition.video_windows,
+                    hide_cached_action_tails=True,
+                )
                 kwargs["_context"] = context
                 if (
                     graph_predict is None
@@ -251,7 +255,13 @@ class NomasLatentSession:
                         evicted = self._make_room(tokens)
                         if evicted:
                             kwargs["_context"] = self.model.prepare_segment_context(
-                                latent, rope=context.rope, **context_kwargs
+                                latent,
+                                condition.text_mask,
+                                self.cache,
+                                text_offsets=condition.text_offsets,
+                                video_windows=condition.video_windows,
+                                hide_cached_action_tails=True,
+                                rope=context.rope,
                             )
                     sigma = self.cache_noise_sigma
                     cache_latent = latent

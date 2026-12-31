@@ -204,21 +204,18 @@ pub enum DecodePolicyKind {
 /// which in PD mode is every decode rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DpRankPolicy {
-    /// Fewest local in-flight requests. For PD decode with fresh reports from
-    /// all ranks, scan every rank and minimize reported requests plus
-    /// replica-scaled unreported dispatches minus local completions, with a
-    /// replica-staggered tie-break.
+    /// The rank with the fewest requests this router has in flight on it.
     #[default]
     #[value(name = "least_in_flight")]
     LeastInFlight,
-    /// The worker's ranks in turn from a random starting rank.
+    /// The worker's ranks in turn.
     #[value(name = "round_robin")]
     RoundRobin,
     /// The rank expected to hold the fewest KV tokens by the engine's
     /// `--load-publish-endpoint` feed: tokens in use plus queued, with every
     /// request the rank holds charged a typical request's KV. Ties,
     /// and a worker without a fresh reading for every rank, fall back to
-    /// local in-flight counts.
+    /// `least_in_flight`.
     #[value(name = "least_tokens")]
     LeastTokens,
 }
@@ -700,8 +697,6 @@ pub enum BalancedBy {
     PrefillTokens,
     /// Engine-reported running requests.
     RunningRequests,
-    /// Estimated prefill queue time in milliseconds. Requires fresh estimates.
-    QueueMs,
 }
 
 impl BalancedBy {
@@ -710,7 +705,6 @@ impl BalancedBy {
         match self {
             Self::PrefillTokens => 1_024,
             Self::RunningRequests => 4,
-            Self::QueueMs => 1_500,
         }
     }
 }
@@ -787,16 +781,6 @@ pub struct AffinityConfig {
     /// request without one uses every prefill worker whose bucket admits its
     /// context.
     pub route_by_uncached_tokens: bool,
-    /// This replica's 0-based position among `replica_count` identically
-    /// configured router replicas. With both set, cold prefill dispatch reads
-    /// only Router-local in-flight load and breaks ties with a rotating cursor
-    /// offset by `replica_index * pool_len / replica_count` over a URL-stable
-    /// order, so independent replicas stripe a cold burst deterministically
-    /// instead of colliding on the same workers.
-    pub replica_index: Option<usize>,
-    /// See `replica_index`; `None` on either falls back to peer-discovered
-    /// replica coordinates when available, else keeps the sampled fallback.
-    pub replica_count: Option<usize>,
 }
 
 impl Default for AffinityConfig {
@@ -826,8 +810,6 @@ impl Default for AffinityConfig {
             saturation_queue_floor: None,
             min_load_choices: DEFAULT_MIN_LOAD_CHOICES,
             route_by_uncached_tokens: false,
-            replica_index: None,
-            replica_count: None,
         }
     }
 }

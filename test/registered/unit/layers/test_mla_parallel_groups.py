@@ -123,13 +123,7 @@ class TestMLAParallelGroups(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         publish(
-            ServerArgs(
-                model_path="dummy",
-                device="cpu",
-                tp_size=4,
-                attn_dp_size=2,
-                page_size=64,
-            ),
+            ServerArgs(model_path="dummy", device="cpu", tp_size=4, attn_dp_size=2),
             role="test",
             ranks=SpawnRanks(world_rank=3),
         )

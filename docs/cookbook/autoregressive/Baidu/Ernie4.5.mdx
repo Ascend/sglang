@@ -46,7 +46,7 @@ For basic API usage and request examples, please refer to:
 The following example demonstrates deployment using ERNIE-4.5-21B-A3B-PT.
 
 ```shell Command
-sglang serve \
+python -m sglang.launch_server \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --tp 1
 ```
@@ -174,7 +174,7 @@ We use industry-standard benchmark configurations to ensure results are comparab
 - Model Deployment Command:
 
 ```bash Command
-sglang serve \
+python -m sglang.launch_server \
   --model-path baidu/ERNIE-4.5-21B-A3B-PT \
   --tp 1
 ```

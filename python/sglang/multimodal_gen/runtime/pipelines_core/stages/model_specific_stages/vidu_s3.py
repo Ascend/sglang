@@ -374,14 +374,12 @@ class ViduS3VisualEncodingStage(PipelineStage):
             )
         ]
 
-    def _encode(self, pixels, *, image, fast=False):
+    def _encode(self, pixels, *, image):
         deferred = isinstance(pixels, _EditingRGB)
 
         def compute():
             data = pixels.resize() if deferred else pixels
             with self.use_declared_component(component_name="vae", module=self.vae):
-                if fast:
-                    return self.vae.encode(data, image=image, fast=True)
                 return self.vae.encode(data, image=image)
 
         if deferred:
@@ -392,8 +390,6 @@ class ViduS3VisualEncodingStage(PipelineStage):
             cache_inputs = (pixels.permute(0, 2, 3, 4, 1), pixels.stride(), image)
         else:
             cache_inputs = (pixels, image)
-        if fast:
-            cache_inputs = (*cache_inputs, True)
         return cached_vae_call(
             self.vae,
             "vidu_s3_encode",
@@ -406,17 +402,13 @@ class ViduS3VisualEncodingStage(PipelineStage):
         if getattr(batch, "session", None) is not None and batch.block_idx != 0:
             batch.extra["reference_latents"] = []
             return batch
-        fast_encode = quality_allows(batch.quality, "lossless")
-        batch.latents = self._encode(
-            batch.extra.pop("source"), image=self.avatar, fast=fast_encode
-        )
+        batch.latents = self._encode(batch.extra.pop("source"), image=self.avatar)
         batch.extra["reference_latents"] = [
-            self._encode(ref, image=True, fast=fast_encode)
-            for ref in batch.extra.pop("references")
+            self._encode(ref, image=True) for ref in batch.extra.pop("references")
         ]
         if self.avatar:
             batch.extra["avatar_reference_latents"] = {
-                path: self._encode(pixels, image=True, fast=fast_encode)
+                path: self._encode(pixels, image=True)
                 for path, pixels in batch.extra.pop(
                     "avatar_reference_pixels", {}
                 ).items()
@@ -745,11 +737,7 @@ class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
                         z = self.model.infer(req)
                     frames = self.vae.decode_chunk(z, fast=fast_decode)
                     if i + 1 < len(windows):
-                        reference = (
-                            self.vae.encode(frames[:, :, -1:], image=True, fast=True)
-                            if fast_decode
-                            else self.vae.encode(frames[:, :, -1:], image=True)
-                        )
+                        reference = self.vae.encode(frames[:, :, -1:], image=True)
                     if path:
                         replay_latents.append(z.cpu())
                     emit_frames(frames, writer)

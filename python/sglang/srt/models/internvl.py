@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
 from array import array
-from copy import copy
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -14,7 +13,6 @@ from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 
-from sglang.srt.configs.update_config import adjust_vision_config_for_cpu_tp
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.attention import vision_utils
@@ -47,13 +45,12 @@ from sglang.srt.multimodal.internvl_vit_cuda_graph_runner import (
 )
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_vision_model
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import is_cpu, is_cuda, is_xpu
+from sglang.srt.runtime_context import get_mm
+from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
-_is_xpu = is_xpu()
 
 
 class InternAttention(nn.Module):
@@ -313,16 +310,6 @@ class InternVisionEncoder(nn.Module):
         use_data_parallel: bool = False,
     ):
         super().__init__()
-        if is_cpu() and not use_data_parallel:
-            config = copy(config)
-            parallel = get_parallel()
-            adjust_vision_config_for_cpu_tp(
-                config,
-                attn_tp_size=parallel.attn_tp_size,
-                mlp_tp_size=parallel.tp_size,
-                use_dummy_heads=True,
-            )
-
         self.config = config
         # stochastic depth decay rule
         dpr = [
@@ -383,21 +370,15 @@ class InternVisionEncoder(nn.Module):
         encoder_states = () if output_hidden_states else None
         hidden_states = inputs_embeds
 
-        vision_max_seqlen = None
         if cu_seqlens is None:
             bsz, seq_len, _ = inputs_embeds.shape
             cu_seqlens = _get_cu_seqlens_for_shape(
                 bsz, seq_len, device=inputs_embeds.device
             )
-            # XPU only: pass max_seqlen so the backend skips a device->host
-            # .item() on cu_seqlens (that sync deadlocks Level Zero at tp>1).
-            # Other backends recompute it, matching upstream behavior exactly.
-            if _is_xpu:
-                vision_max_seqlen = seq_len
         forward_metadata = None
         if isinstance(cu_seqlens, torch.Tensor):
             forward_metadata = prepare_vision_attention_metadata(
-                cu_seqlens, device=inputs_embeds.device, max_seqlen=vision_max_seqlen
+                cu_seqlens, device=inputs_embeds.device
             )
         elif cu_seqlens is None:
             cu_seqlens = SingletonCache()
@@ -629,19 +610,7 @@ class InternVLChatModel(nn.Module):
         # Normal pixel_values are 4D [N, C, H, W]; precomputed embeddings are 2D or 3D.
         if pixel_values.dim() != 4:
             return pixel_values
-        # XPU: chunk the ViT forward to <= max_tiles for stable tp>1 execution;
-        # tiles are independent, so concat is bit-exact.
-        max_tiles = envs.SGLANG_VIT_MAX_TILES.get()
-        if _is_xpu and max_tiles > 0 and pixel_values.shape[0] > max_tiles:
-            image_features = torch.cat(
-                [
-                    self.extract_feature(pixel_values[i : i + max_tiles])
-                    for i in range(0, pixel_values.shape[0], max_tiles)
-                ],
-                dim=0,
-            )
-        else:
-            image_features = self.extract_feature(pixel_values)
+        image_features = self.extract_feature(pixel_values)
         return image_features
 
     def get_video_feature(self, items: List[MultimodalDataItem]):

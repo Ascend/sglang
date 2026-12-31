@@ -5,7 +5,6 @@ from typing import Optional
 import torch
 from transformers.configuration_utils import PretrainedConfig
 
-from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.linear_attn_model_registry import (
     LinearAttnModelSpec,
     register_linear_attn_model,
@@ -253,5 +252,3 @@ register_linear_attn_model(
         support_mamba_cache=True,
     )
 )
-
-register_draft_model_arch("GigaChat35ForCausalLM", "GigaChat35ForCausalLMNextN")

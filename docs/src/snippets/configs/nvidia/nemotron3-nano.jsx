@@ -69,7 +69,7 @@ export const config = (() => {
 
     const modelName = `${modelFamily}/${baseName}-${variant.toUpperCase()}`;
 
-    let cmd = 'sglang serve \\\n';
+    let cmd = 'python3 -m sglang.launch_server \\\n';
     cmd += `  --model-path ${modelName} \\\n`;
     cmd += `  --trust-remote-code \\\n`;
     cmd += `  --tp ${tp} \\\n`;

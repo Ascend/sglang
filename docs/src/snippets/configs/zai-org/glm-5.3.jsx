@@ -59,7 +59,7 @@ export const config = {
   // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -167,14 +167,18 @@ sgl-eval run aime25 \\
     // CP sizes auto-gate in the engine to the runtime derivation
     // attn_cp_size = tp/dp (a user-passed --attn-cp-size is overridden).
     // CP is single-machine only (tp_size <= 8). Interleave CP + DP-Attention
-    // assigns tp_size / attn_dp_size CP ranks per DP group (e.g. TP8 + DP2 -> CP4).
-    // Zigzag prefill CP is temporarily unavailable for GLM-5.3 on CUDA.
+    // currently fails the runtime's attn_dp_size == 1 assert but is allowed here
+    // with a warning (combined support is planned upstream).
+    // Strategy knob: interleave (ex round-robin-split) is the default;
+    // zigzag (ex in-seq-split) is exposed as an
+    // experiment — the runtime auto-configures deepep + ep=tp for it and
+    // restricts it to batch_size=1 (long-context single-request runs).
     attention: {
       showWhen: (s) => !["a3", "a5"].includes(s.hw),
       knobs: [
         { id: "tp", label: "TP", values: [null, 4, 8] },
         { id: "cp", label: "CP (DSA prefill)",
-          values: [null, { value: 1, label: "Off" }, 2, 4, 8],
+          values: [null, { value: 1, label: "Off" }, 4, 8],
           disable: [
             { when: { hw: ["mi355x", "mi325x", "mi300x"] },
               reason: "The ROCm DSA-CP path is not yet validated on AMD (MI300X/MI325X/MI355X) — keep CP off there for now." },
@@ -185,7 +189,7 @@ sgl-eval run aime25 \\
           values: [
             null,
             "interleave",
-            { value: "zigzag", label: "zigzag (unavailable)", disable: true, reason: "Zigzag prefill CP is temporarily unavailable for GLM-5.3 on CUDA. Use interleave." },
+            { value: "zigzag", label: "zigzag (experimental)" },
           ],
           disable: [
             { when: { hw: ["mi355x", "mi325x", "mi300x"] },
@@ -194,7 +198,7 @@ sgl-eval run aime25 \\
               reason: "Prefill Context Parallel is single-machine only (SGLang asserts tp_size <= 8; cross-machine CP has precision issues)." },
           ] },
         { id: "dpAttn", label: "DP-Attention",
-          values: [null, false, 2, 4, 8],
+          values: [null, false, 4, 8],
           labels: { "auto": "Auto", "false": "Off" } },
       ],
     },

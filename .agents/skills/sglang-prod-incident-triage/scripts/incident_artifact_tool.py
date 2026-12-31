@@ -532,10 +532,10 @@ def iter_dump_files(
 
 def load_dump_payload(path: Path) -> dict[str, Any]:
     # Keep the bundle commands usable without a local SGLang installation.
-    from sglang.srt.observability.request_dump import RequestDumpUnpickler
+    from sglang.srt.utils.serialization import safe_pickle_load
 
     with path.open("rb") as fh:
-        payload = RequestDumpUnpickler(fh).load()
+        payload = safe_pickle_load(fh)
     if isinstance(payload, dict):
         return payload
     return {"requests": payload}
