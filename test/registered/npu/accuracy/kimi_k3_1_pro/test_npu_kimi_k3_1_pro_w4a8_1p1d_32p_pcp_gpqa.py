@@ -167,7 +167,7 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--disaggregation-transfer-backend",
     "mooncake",
     "--shared-experts-tp-size",
-    16,
+    8,
     "--enable-dense-mlp-attn-tp",
     "--enable-dp-lm-head",
     "--moe-a2a-backend",
