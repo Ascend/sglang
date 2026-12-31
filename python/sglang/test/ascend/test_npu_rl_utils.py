@@ -25,7 +25,10 @@ try:
 except Exception:  # pragma: no cover - exercised only off NPU hosts
     torch_npu = None
 
-from sglang.test.ascend.test_ascend_utils import QWEN3_0_6B_WEIGHTS_PATH
+from sglang.test.ascend.test_ascend_utils import (
+    QWEN3_0_6B_WEIGHTS_PATH,
+    _is_ascend_950,
+)
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     find_available_port,
@@ -54,19 +57,6 @@ def _torch_mem(device: int = 0) -> Tuple[int, int]:
     """Device-wide (free, total) HBM in bytes, read in-process."""
     free, total = torch.npu.mem_get_info(device)
     return int(free), int(total)
-
-
-def _is_ascend_950() -> bool:
-    """Return whether the current NPU is an Ascend 950 (A5).
-
-    SOC versions 250-256 are A3; Ascend 950 reports 260.
-    """
-    if torch_npu is None:
-        return False
-    try:
-        return int(torch_npu.npu.get_soc_version()) >= 260
-    except Exception:
-        return False
 
 
 # The memory saver cannot free HBM with expandable segments, which CI enables
