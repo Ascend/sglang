@@ -155,7 +155,7 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--tp-size",
     32,
     "--attn-dp-size",
-    2,
+    4,
     "--ep-size",
     32,
     "--pp-size",
