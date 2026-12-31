@@ -33,9 +33,10 @@ from sglang.test.test_utils import (
 
 register_npu_ci(
     est_time=400,
-    suite="full-4-npu-a3",
+    suite="full-test-4-npu-a3",
     nightly=True,
 )
+
 
 def _data_url_from_image(image_path: str, mime: str = "image/png") -> str:
     """Build an inline data URL for a local image so the OpenAI client can send it."""
@@ -242,9 +243,7 @@ class TestNpuMmGlobalCache(CustomTestCase):
         cls.start_prefill()
         cls.start_decode()
         cls.wait_server_ready(cls.encode_url + "/health", process=cls.process_encode)
-        cls.wait_server_ready(
-            cls.prefill_url + "/health", process=cls.process_prefill
-        )
+        cls.wait_server_ready(cls.prefill_url + "/health", process=cls.process_prefill)
         cls.wait_server_ready(cls.decode_url + "/health", process=cls.process_decode)
         cls.launch_router()
         cls.wait_server_ready(cls.lb_url + "/health", process=cls.process_lb)
@@ -510,9 +509,29 @@ class TestNpuMmGlobalCache(CustomTestCase):
         # tolerating benign rephrasing.
         def _content_words(text: str) -> set:
             stopwords = {
-                "a", "an", "the", "and", "or", "of", "in", "on", "to", "for",
-                "with", "this", "that", "is", "are", "was", "were", "be", "by",
-                "at", "it", "its", "from",
+                "a",
+                "an",
+                "the",
+                "and",
+                "or",
+                "of",
+                "in",
+                "on",
+                "to",
+                "for",
+                "with",
+                "this",
+                "that",
+                "is",
+                "are",
+                "was",
+                "were",
+                "be",
+                "by",
+                "at",
+                "it",
+                "its",
+                "from",
             }
             words = set()
             for w in text.lower().split():
