@@ -1,11 +1,11 @@
 name: Full Test (NPU)
 
 on:
-#  pull_request:
-#    branches:
-#      - main
-#    paths:
-#      - ".github/workflows/full-test-npu.yml"
+  pull_request:
+    branches:
+      - testcases-261230
+    paths:
+      - ".github/workflows/full-test-npu.yml"
   workflow_dispatch:
     inputs:
       ref:
@@ -22,7 +22,7 @@ on:
         description: 'The a3 running docker image of the test task. Must be an image with sglang preinstalled (e.g. lmsysorg/sglang:*a3*).'
         required: false
         type: string
-        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3'
+        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-20261222'
       image_a5:
         description: 'The a5 running docker image of the test task. Must be an image with sglang preinstalled (e.g. lmsysorg/sglang:*950*).'
         required: false
@@ -61,6 +61,10 @@ jobs:
           fi
 
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
+          # pull_request has no dispatch inputs: run only the two NPU parameter suites.
+          if [ -z "${JOB_FILTER}" ] && [ "${{ github.event_name }}" = "pull_request" ]; then
+            JOB_FILTER="full-test-1-npu-a3,full-test-2-npu-a3"
+          fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
 
           # Validate job_filter tokens: "full-*" ids must exist here; "nightly-*"
@@ -88,7 +92,7 @@ jobs:
           echo "nightly_job_filter=${NIGHTLY_JOB_FILTER}" | tee -a $GITHUB_OUTPUT
 
           if [ -z "${{ inputs.image_a3 }}" ]; then
-            echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3" >> $GITHUB_OUTPUT
+            echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-20261222" >> $GITHUB_OUTPUT
           else
             echo "image_a3=${{ inputs.image_a3 }}" >> $GITHUB_OUTPUT
           fi
@@ -126,7 +130,7 @@ jobs:
 
   full-test-1-npu-a3:
     name: full-test-1-npu-a3
-    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-1-npu-a3,')) }}
+    if: ${{ (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-1-npu-a3,')) }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -136,14 +140,22 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
-      use_image_sglang: ${{ inputs.use_image_sglang }}
+      use_image_sglang: ${{ github.event_name == 'pull_request' || inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
+      only_tests: |
+        test/registered/npu/basic_function/http_server/test_npu_grpc_response_timeout.py
+        test/registered/npu/basic_function/http_server/test_npu_http_worker_reuseport.py
+        test/registered/npu/basic_function/memory_and_scheduling/test_npu_shortest_prefill_aging.py
+        test/registered/npu/basic_function/memory_and_scheduling/test_npu_uniboost_gamma.py
+        test/registered/npu/basic_function/model_tokenizer/test_npu_disable_multimodal.py
+        test/registered/npu/basic_function/model_tokenizer/test_npu_disable_normalize_embedding.py
+        test/registered/npu/basic_function/model_tokenizer/test_npu_response_store.py
     secrets: inherit
 
   full-test-2-npu-a3:
     name: full-test-2-npu-a3
-    if: ${{ github.repository == 'sgl-project/sglang' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-2-npu-a3,')) }}
+    if: ${{ (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',full-test-2-npu-a3,')) }}
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -153,9 +165,11 @@ jobs:
       run_timeout_minutes: '240'
       timeout_per_file: '3600'
       ref: ${{ needs.set-image-config.outputs.ref }}
-      use_image_sglang: ${{ inputs.use_image_sglang }}
+      use_image_sglang: ${{ github.event_name == 'pull_request' || inputs.use_image_sglang }}
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
+      only_tests: |
+        test/registered/npu/basic_function/model_tokenizer/test_npu_prefill_delayer_coalesce.py
     secrets: inherit
 
   full-test-4-npu-a3:
