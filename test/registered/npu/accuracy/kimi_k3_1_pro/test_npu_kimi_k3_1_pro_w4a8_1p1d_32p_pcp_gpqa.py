@@ -23,8 +23,9 @@ register_npu_ci(
 
 # Kimi-K3.1-Pro-w4a8 four-node PD separation ported from the historical
 # launch_node.sh/start.sh scripts: prefill and decode each run one instance
-# across two nodes with tp=8 x ep=8 x pp=4 (93 layers split 24,23,23,23).
-# KV transfer uses Mooncake + TENT + MemFabric instead of the ascend backend.
+# across two nodes: prefill runs tp=8 x ep=8 x pp=4 (93 layers split 24,23,23,23),
+# decode runs tp=32 x dp=2 x ep=32 without PP. KV transfer uses Mooncake +
+# TENT + MemFabric instead of the ascend backend.
 KIMI_K3_1_PRO_PD_SEP_COMMON_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TOKENIZERS_PARALLELISM": "false",
@@ -53,11 +54,11 @@ KIMI_K3_1_PRO_PD_SEP_COMMON_ENVS = {
     "MF_PROTOCOL": "device_sdma",
     "MF_TRANSFER_TIMEOUT": "10000",
     "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
-    "SGLANG_PP_LAYER_PARTITION": "24,23,23,23",
 }
 
 KIMI_K3_1_PRO_PD_SEP_PREFILL_ENVS = {
     **KIMI_K3_1_PRO_PD_SEP_COMMON_ENVS,
+    "SGLANG_PP_LAYER_PARTITION": "24,23,23,23",
     "DEEPEP_HCCL_BUFFSIZE": "2048",
     # Prefill uses normal dispatch; 0 disables the low-latency capacity check.
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "0",
@@ -152,11 +153,13 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--quantization",
     "modelslim",
     "--tp-size",
-    8,
+    32,
+    "--attn-dp-size",
+    2,
     "--ep-size",
-    8,
+    32,
     "--pp-size",
-    4,
+    1,
     "--nnodes",
     2,
     "--disaggregation-mode",
@@ -164,7 +167,9 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     "--disaggregation-transfer-backend",
     "mooncake",
     "--shared-experts-tp-size",
-    8,
+    16,
+    "--enable-dense-mlp-attn-tp",
+    "--enable-dp-lm-head",
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
@@ -188,7 +193,6 @@ KIMI_K3_1_PRO_PD_SEP_DECODE_ARGS = [
     1,
     2,
     4,
-    8,
     "--disable-prefill-cuda-graph",
     "--disable-shared-experts-fusion",
     "--random-seed",
