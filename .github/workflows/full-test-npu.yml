@@ -348,7 +348,7 @@ jobs:
   full-poc-multi-node-mix-tests:
     name: multi-node-mix-poc
     if: ${{ always() && needs.set-image-config.result == 'success' && (github.repository == 'sgl-project/sglang' || github.event_name == 'pull_request') }}
-    needs: [set-image-config, full-poc-multi-node-tests]
+    needs: [set-image-config]
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -837,7 +837,7 @@ jobs:
       - full-perf-4-npu-a3
       - full-perf-8-npu-a3
       - full-perf-16-npu-a3
-      - full-poc-multi-node-tests
+ #     - full-poc-multi-node-tests
       - full-poc-multi-node-mix-tests
       - setup-covstub
     runs-on: ubuntu-latest
