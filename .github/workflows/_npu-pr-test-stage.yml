@@ -245,7 +245,9 @@ jobs:
             pip install yt-dlp sentencepiece==0.1.99 nltk av ftfy sqlitedict==2.1.0 "sacrebleu>=1.5.0" pytablewriter "peft>=0.2.0" "accelerate>=0.29.1"
             pip install jsonlines "evaluate>=0.4.0" numexpr dotenv
             pip install websocket-client
-            pip install watchfiles granian whisper_normalizer msgpack
+            # granian 3.0 moved the asyncio embed server to granian.server.embed.asyncio,
+            # which the preinstalled sglang in B092 still imports from granian.server.embed.
+            pip install watchfiles "granian>=2.6.0,<3" whisper_normalizer msgpack
             pip install fastokens
             pip install mindstudio-probe --pre
             pip install "antlr4-python3-runtime==4.9.3" --force-reinstall --no-deps
