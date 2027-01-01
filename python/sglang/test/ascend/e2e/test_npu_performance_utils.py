@@ -200,6 +200,9 @@ KIMI_K2_6_EAGLE3_MODEL_PATH = (
 )
 KIMI_K3_W4A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/sgl-npu/Kimi-K3-W4A8"
 KIMI_K3_DSPARK_MODEL_PATH = "/root/.cache/modelscope/hub/models/RadixArk/Kimi-K3-DSpark"
+KIMI_K3_1_PRO_W4A8_MODEL_PATH = (
+    "/root/.cache/modelscope/hub/models/Eco-Tech/Kimi-K3.1-Pro-w4a8"
+)
 GLM_4_6V_FLASH_MODEL_PATH = "/root/.cache/modelscope/hub/models/ZhipuAI/GLM-4.6V-Flash"
 QWEN3_VL_8B_THINKING_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/Qwen/Qwen3-VL-8B-Thinking"
@@ -1258,6 +1261,7 @@ class TestNpuPerformanceTestCaseBase(CustomTestCase):
     dp = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
+    disable_flush_cache = False
 
     @classmethod
     def _get_tc_name(cls):
@@ -1475,7 +1479,7 @@ class TestNpuPerformanceTestCaseBase(CustomTestCase):
             if (
                 self.dataset_name == "generated-shared-prefix"
                 and self.pop_sglang_is_in_ci_for_gsp
-            ):
+            ) or self.disable_flush_cache:
                 bench_env = os.environ.copy()
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
@@ -1516,6 +1520,7 @@ class TestNpuPerfMultiNodePdMixTestCaseBase(PdMixNodeMixin, CustomTestCase):
     dp = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
+    disable_flush_cache = False
 
     @retry()
     @check_role(allowed_roles=["master", "worker"])
@@ -1566,7 +1571,7 @@ class TestNpuPerfMultiNodePdMixTestCaseBase(PdMixNodeMixin, CustomTestCase):
             if (
                 self.dataset_name == "generated-shared-prefix"
                 and self.pop_sglang_is_in_ci_for_gsp
-            ):
+            ) or self.disable_flush_cache:
                 bench_env = os.environ.copy()
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
@@ -1607,6 +1612,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
     prefix_num = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
+    disable_flush_cache = False
 
     @retry()
     @check_role(allowed_roles=["router"])
@@ -1658,7 +1664,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
             if (
                 self.dataset_name == "generated-shared-prefix"
                 and self.pop_sglang_is_in_ci_for_gsp
-            ):
+            ) or self.disable_flush_cache:
                 bench_env = os.environ.copy()
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:

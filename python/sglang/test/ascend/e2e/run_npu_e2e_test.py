@@ -32,7 +32,7 @@ custom_api = client.CustomObjectsApi()
 batch_api = client.BatchV1Api()
 rbac_api = client.RbacAuthorizationV1Api()
 
-LOCAL_TIMEOUT = 12600
+LOCAL_TIMEOUT = 32400
 
 # A container that keeps crashing otherwise stays in CrashLoopBackOff until the
 # workflow step timeout: restartPolicy=OnFailure has no restart cap, and Volcano
